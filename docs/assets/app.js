@@ -182,9 +182,18 @@ fun main() {
   const showcaseBadgeEl = document.getElementById("showcase-badge");
   const showcaseNoteEl = document.getElementById("showcase-note");
   const showcaseTabs = document.querySelectorAll(".showcase-tab");
+  const showcaseGlider = document.getElementById("showcase-glider");
   const showcaseCopyBtn = document.getElementById("showcase-copy-btn");
 
   let activeShowcaseKey = "gpu_jit";
+
+  function moveGlider(glider, target) {
+    if (!glider || !target) return;
+    glider.style.width = `${target.offsetWidth}px`;
+    glider.style.height = `${target.offsetHeight}px`;
+    glider.style.transform = `translate3d(${target.offsetLeft}px, ${target.offsetTop}px, 0)`;
+    glider.style.opacity = "1";
+  }
 
   function renderShowcase(key, animate = true) {
     const data = SHOWCASES[key];
@@ -198,13 +207,17 @@ fun main() {
     if (animate) {
       triggerCrossFade(showcaseCodeEl);
       triggerCrossFade(showcaseOutputEl);
+      triggerCrossFade(showcaseNoteEl);
     }
 
+    let activeBtn = null;
     showcaseTabs.forEach((btn) => {
       const isMatch = btn.dataset.showcase === key;
       btn.classList.toggle("active", isMatch);
       btn.setAttribute("aria-selected", String(isMatch));
+      if (isMatch) activeBtn = btn;
     });
+    moveGlider(showcaseGlider, activeBtn);
   }
 
   showcaseTabs.forEach((btn) => {
@@ -343,6 +356,7 @@ fun main() {
   const wbCodeEl = document.getElementById("wb-code");
   const wbRuleEl = document.getElementById("wb-rule");
   const wbItems = document.querySelectorAll(".wb-item");
+  const wbGlider = document.getElementById("wb-glider");
   const wbCopyBtn = document.getElementById("wb-copy-btn");
 
   let activeWbKey = "variables";
@@ -357,13 +371,25 @@ fun main() {
     wbRuleEl.textContent = data.rule;
 
     if (animate) {
+      triggerCrossFade(wbTitleEl);
+      triggerCrossFade(wbDescEl);
       triggerCrossFade(wbCodeEl);
+      triggerCrossFade(wbRuleEl);
     }
 
+    let activeBtn = null;
     wbItems.forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.wb === key);
+      const isMatch = btn.dataset.wb === key;
+      btn.classList.toggle("active", isMatch);
+      if (isMatch) activeBtn = btn;
     });
+    moveGlider(wbGlider, activeBtn);
   }
+
+  window.addEventListener("resize", () => {
+    moveGlider(showcaseGlider, document.querySelector(".showcase-tab.active"));
+    moveGlider(wbGlider, document.querySelector(".wb-item.active"));
+  }, { passive: true });
 
   wbItems.forEach((btn) => {
     btn.addEventListener("click", () => renderWorkbench(btn.dataset.wb, true));
