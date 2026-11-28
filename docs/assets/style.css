@@ -1,56 +1,46 @@
 /* ==========================================================================
-   TzdLang Official Website — Claude / Anthropic Editorial Design System
-   Warm Alabaster Canvas, Crisp Hairline Borders, Editorial Serif + Clean Sans
+   TzdLang Official Website — Claude / Anthropic Editorial Design System (v2)
+   Warm Alabaster Canvas, Fluid 60fps Spring Motion, Editorial Split Layout
    ========================================================================== */
 
 :root {
-  /* Warm Editorial Surfaces */
   --bg-page: #FAF9F5;
   --bg-subtle: #F3F1EA;
   --bg-sand: #EAE7DC;
   --bg-card: #FFFFFF;
   --bg-code: #191816;
-  --bg-code-header: #22211E;
 
-  /* Ink & Typography Colors */
   --ink-primary: #141413;
   --ink-secondary: #5E5D59;
   --ink-tertiary: #87857E;
   --ink-inverse: #FAF9F5;
 
-  /* Signature Terracotta Accent */
   --accent: #D97757;
   --accent-hover: #C26142;
   --accent-soft: rgba(217, 119, 87, 0.11);
   --accent-border: rgba(217, 119, 87, 0.28);
 
-  /* Hairline Borders */
   --border: #E5E2D9;
   --border-strong: #D3CFC3;
   --border-code: rgba(255, 255, 255, 0.10);
 
-  /* Typography */
-  --font-serif: "Newsreader", "Noto Serif SC", "Songti SC", Georgia, "Times New Roman", serif;
+  --font-serif: "Newsreader", "Noto Serif SC", "Songti SC", Georgia, serif;
   --font-sans: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
 
-  /* Radii & Spacing */
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
   --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 18px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
   --radius-pill: 9999px;
   --nav-h: 64px;
-  --max-w: 1160px;
+  --max-w: 1120px;
 
-  /* Subtle Warm Shadows */
   --shadow-sm: 0 1px 2px rgba(20, 20, 19, 0.04);
-  --shadow-md: 0 6px 24px rgba(20, 20, 19, 0.06), 0 1px 3px rgba(20, 20, 19, 0.04);
-  --shadow-lg: 0 18px 48px rgba(20, 20, 19, 0.09), 0 2px 6px rgba(20, 20, 19, 0.04);
+  --shadow-md: 0 8px 28px rgba(20, 20, 19, 0.06), 0 1px 3px rgba(20, 20, 19, 0.04);
+  --shadow-lg: 0 22px 54px rgba(20, 20, 19, 0.08), 0 2px 8px rgba(20, 20, 19, 0.04);
 }
 
-/* --------------------------------------------------------------------------
-   Base Reset
-   -------------------------------------------------------------------------- */
 *, *::before, *::after {
   box-sizing: border-box;
   margin: 0;
@@ -77,7 +67,7 @@ body {
 a {
   color: inherit;
   text-decoration: none;
-  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
+  transition: color 0.2s var(--ease-spring), background-color 0.2s var(--ease-spring), border-color 0.2s var(--ease-spring), transform 0.25s var(--ease-spring);
 }
 
 button {
@@ -88,6 +78,15 @@ button {
   color: inherit;
 }
 
+code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  background: var(--bg-subtle);
+  padding: 2px 6px;
+  border-radius: 5px;
+  color: var(--ink-primary);
+}
+
 .container {
   width: 100%;
   max-width: var(--max-w);
@@ -96,16 +95,55 @@ button {
 }
 
 /* --------------------------------------------------------------------------
-   Header Navigation (Warm Translucent Bar)
+   Fluid Scroll Reveal Animations (GPU-composited)
+   -------------------------------------------------------------------------- */
+[data-reveal] {
+  opacity: 0;
+  transform: translateY(22px);
+  transition: opacity 0.72s var(--ease-spring), transform 0.72s var(--ease-spring);
+  will-change: opacity, transform;
+}
+
+[data-reveal].is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-reveal] {
+    opacity: 1;
+    transform: none;
+    transition: none;
+  }
+}
+
+/* Smooth panel cross-fade for interactive tabs */
+.fade-swap {
+  animation: fadeSwap 0.34s var(--ease-spring);
+}
+
+@keyframes fadeSwap {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Header Navigation
    -------------------------------------------------------------------------- */
 .site-header {
   position: sticky;
   top: 0;
   z-index: 100;
   height: var(--nav-h);
-  background: rgba(250, 249, 245, 0.88);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
+  background: rgba(250, 249, 245, 0.86);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   border-bottom: 1px solid var(--border);
 }
 
@@ -117,7 +155,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 24px;
+  gap: 20px;
 }
 
 .brand-link {
@@ -127,25 +165,20 @@ button {
   flex-shrink: 0;
 }
 
-.brand-mark {
+.brand-logo-svg {
   width: 30px;
   height: 30px;
-  border-radius: 8px;
-  background: var(--ink-primary);
-  color: var(--ink-inverse);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  display: block;
+  transition: transform 0.3s var(--ease-spring);
 }
 
-.brand-mark svg {
-  width: 17px;
-  height: 17px;
+.brand-link:hover .brand-logo-svg {
+  transform: scale(1.06);
 }
 
 .brand-name {
   font-family: var(--font-serif);
-  font-size: 1.2rem;
+  font-size: 1.24rem;
   font-weight: 600;
   letter-spacing: -0.02em;
 }
@@ -163,11 +196,11 @@ button {
 .nav-links {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 
 .nav-link {
-  font-size: 0.9rem;
+  font-size: 0.89rem;
   font-weight: 500;
   color: var(--ink-secondary);
   padding: 6px 12px;
@@ -254,6 +287,7 @@ button {
 .btn-outline-lg:hover {
   border-color: var(--ink-primary);
   background: var(--bg-subtle);
+  transform: translateY(-1px);
 }
 
 .mobile-menu-btn {
@@ -286,20 +320,15 @@ button {
   color: var(--ink-secondary);
 }
 
-.mobile-drawer a:hover {
-  background: var(--bg-subtle);
-  color: var(--ink-primary);
-}
-
 /* --------------------------------------------------------------------------
-   Hero Section (Claude Editorial Style)
+   Hero Section
    -------------------------------------------------------------------------- */
 .hero-section {
-  padding: 76px 0 64px;
+  padding: 72px 0 64px;
 }
 
 .hero-header {
-  max-width: 820px;
+  max-width: 780px;
   margin: 0 auto;
   text-align: center;
 }
@@ -315,7 +344,7 @@ button {
   font-size: 0.84rem;
   font-weight: 500;
   color: var(--ink-secondary);
-  margin-bottom: 28px;
+  margin-bottom: 26px;
 }
 
 .hero-badge:hover {
@@ -332,12 +361,12 @@ button {
 
 .hero-title {
   font-family: var(--font-serif);
-  font-size: clamp(2.5rem, 5.2vw, 4.1rem);
+  font-size: clamp(2.55rem, 5.2vw, 4.15rem);
   font-weight: 500;
   line-height: 1.12;
   letter-spacing: -0.025em;
   color: var(--ink-primary);
-  margin-bottom: 22px;
+  margin-bottom: 20px;
 }
 
 .hero-title em {
@@ -346,11 +375,11 @@ button {
 }
 
 .hero-subtitle {
-  font-size: 1.125rem;
+  font-size: 1.12rem;
   line-height: 1.7;
   color: var(--ink-secondary);
-  max-width: 660px;
-  margin: 0 auto 34px;
+  max-width: 640px;
+  margin: 0 auto 32px;
 }
 
 .hero-cta-row {
@@ -362,7 +391,7 @@ button {
   margin-bottom: 52px;
 }
 
-/* Interactive Showcase Card (Artifact / Prompt Style) */
+/* Interactive Showcase Card */
 .showcase-shell {
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -393,9 +422,9 @@ button {
   font-size: 0.84rem;
   font-weight: 500;
   color: var(--ink-secondary);
-  padding: 6px 13px;
+  padding: 6px 14px;
   border-radius: var(--radius-pill);
-  transition: all 0.15s ease;
+  transition: all 0.22s var(--ease-spring);
 }
 
 .showcase-tab:hover {
@@ -419,6 +448,7 @@ button {
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-strong);
   background: var(--bg-card);
+  transition: all 0.2s var(--ease-spring);
 }
 
 .showcase-copy-btn:hover {
@@ -434,7 +464,7 @@ button {
 .showcase-code-pane {
   background: var(--bg-code);
   color: #F4F2EC;
-  padding: 24px;
+  padding: 26px;
   overflow-x: auto;
   border-right: 1px solid var(--border-code);
 }
@@ -442,13 +472,13 @@ button {
 .showcase-code-pane pre {
   font-family: var(--font-mono);
   font-size: 0.855rem;
-  line-height: 1.7;
+  line-height: 1.72;
   margin: 0;
 }
 
 .showcase-output-pane {
   background: #FCFBF8;
-  padding: 24px;
+  padding: 26px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -459,7 +489,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -480,28 +510,27 @@ button {
 
 .output-terminal {
   font-family: var(--font-mono);
-  font-size: 0.82rem;
+  font-size: 0.83rem;
   line-height: 1.65;
   color: var(--ink-primary);
   background: var(--bg-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  padding: 14px 16px;
+  padding: 15px 16px;
   white-space: pre-wrap;
 }
 
 .output-note {
-  font-size: 0.88rem;
+  font-size: 0.89rem;
   color: var(--ink-secondary);
-  line-height: 1.6;
+  line-height: 1.65;
   padding-top: 14px;
   border-top: 1px solid var(--border);
 }
 
-/* Syntax Highlighting (Warm Claude Palette) */
+/* Syntax Highlighting */
 .tok-kw { color: #E58B6D; font-weight: 500; }
 .tok-ann { color: #F0B37E; font-weight: 600; }
-.tok-fn { color: #8AB8E6; }
 .tok-type { color: #D4B5E8; }
 .tok-str { color: #9CC58A; }
 .tok-num { color: #E8C478; }
@@ -514,7 +543,7 @@ button {
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
   background: var(--bg-subtle);
-  padding: 40px 0;
+  padding: 38px 0;
 }
 
 .metrics-grid {
@@ -535,7 +564,7 @@ button {
 
 .metric-val {
   font-family: var(--font-serif);
-  font-size: 2.35rem;
+  font-size: 2.3rem;
   font-weight: 500;
   line-height: 1.1;
   color: var(--ink-primary);
@@ -552,10 +581,10 @@ button {
 }
 
 /* --------------------------------------------------------------------------
-   Section Common Headers
+   Claude-Style Alternating Editorial Feature Splits
    -------------------------------------------------------------------------- */
 .section-block {
-  padding: 88px 0;
+  padding: 92px 0;
 }
 
 .section-block.alt-bg {
@@ -565,12 +594,12 @@ button {
 }
 
 .section-head {
-  max-width: 700px;
-  margin-bottom: 48px;
+  max-width: 680px;
+  margin-bottom: 52px;
 }
 
 .section-eyebrow {
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -580,7 +609,7 @@ button {
 
 .section-title {
   font-family: var(--font-serif);
-  font-size: clamp(1.9rem, 3.3vw, 2.75rem);
+  font-size: clamp(1.9rem, 3.4vw, 2.75rem);
   font-weight: 500;
   line-height: 1.18;
   letter-spacing: -0.02em;
@@ -591,66 +620,133 @@ button {
 .section-lead {
   font-size: 1.05rem;
   color: var(--ink-secondary);
-  line-height: 1.7;
+  line-height: 1.72;
 }
 
-/* --------------------------------------------------------------------------
-   Architecture & Capabilities Grid
-   -------------------------------------------------------------------------- */
-.pillars-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 20px;
-}
-
-.pillar-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 28px;
-  box-shadow: var(--shadow-sm);
+.editorial-splits {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+  gap: 32px;
 }
 
-.pillar-card:hover {
+.split-feature {
+  display: grid;
+  grid-template-columns: 1fr 1.1fr;
+  gap: 36px;
+  align-items: center;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 36px;
+  box-shadow: var(--shadow-sm);
+  transition: box-shadow 0.3s var(--ease-spring), border-color 0.3s var(--ease-spring);
+}
+
+.split-feature:hover {
   border-color: var(--border-strong);
   box-shadow: var(--shadow-md);
-  transform: translateY(-2px);
 }
 
-.pillar-icon {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  background: var(--accent-soft);
+.split-feature.reverse .split-copy {
+  order: 2;
+}
+
+.split-feature.reverse .split-visual {
+  order: 1;
+}
+
+.split-tag {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
   color: var(--accent-hover);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  background: var(--accent-soft);
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  margin-bottom: 14px;
 }
 
-.pillar-title {
+.split-title {
   font-family: var(--font-serif);
-  font-size: 1.3rem;
+  font-size: 1.65rem;
   font-weight: 500;
+  line-height: 1.25;
+  margin-bottom: 12px;
+}
+
+.split-desc {
+  font-size: 0.96rem;
+  color: var(--ink-secondary);
+  line-height: 1.7;
+  margin-bottom: 18px;
+}
+
+.split-bullets {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.9rem;
   color: var(--ink-primary);
 }
 
-.pillar-text {
-  font-size: 0.93rem;
-  color: var(--ink-secondary);
-  line-height: 1.65;
+.split-bullets li {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
 }
 
-.pillar-tag {
-  margin-top: auto;
-  padding-top: 12px;
+.split-bullets li::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-top: 9px;
+  flex-shrink: 0;
+}
+
+.split-visual {
+  background: var(--bg-code);
+  color: #F4F2EC;
+  border-radius: var(--radius-md);
+  padding: 22px;
   font-family: var(--font-mono);
-  font-size: 0.76rem;
-  color: var(--ink-tertiary);
+  font-size: 0.82rem;
+  line-height: 1.68;
+  overflow-x: auto;
+  border: 1px solid var(--border-code);
+}
+
+.split-visual pre {
+  margin: 0;
+}
+
+.split-visual-light {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mini-spec-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 0.88rem;
+}
+
+.mini-spec-row strong {
+  font-family: var(--font-mono);
+  color: var(--accent-hover);
 }
 
 /* --------------------------------------------------------------------------
@@ -663,7 +759,7 @@ button {
   box-shadow: var(--shadow-md);
   overflow: hidden;
   display: grid;
-  grid-template-columns: 260px 1fr;
+  grid-template-columns: 250px 1fr;
 }
 
 .workbench-sidebar {
@@ -691,7 +787,7 @@ button {
   font-size: 0.88rem;
   font-weight: 500;
   color: var(--ink-secondary);
-  transition: all 0.14s ease;
+  transition: all 0.2s var(--ease-spring);
 }
 
 .wb-item:hover {
@@ -755,19 +851,34 @@ button {
 }
 
 /* --------------------------------------------------------------------------
-   Benchmarks Section
+   Benchmarks & Downloads
    -------------------------------------------------------------------------- */
-.bench-grid {
+.bench-grid,
+.download-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
-  gap: 24px;
+  gap: 20px;
 }
 
-.bench-card {
+.bench-card,
+.dl-card {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 28px;
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.25s var(--ease-spring), box-shadow 0.25s var(--ease-spring), border-color 0.25s var(--ease-spring);
+}
+
+.dl-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+  border-color: var(--border-strong);
+}
+
+.dl-card.featured {
+  border-color: var(--accent-border);
+  background: linear-gradient(180deg, #FFFDFB 0%, #FFFFFF 100%);
 }
 
 .bench-card-title {
@@ -810,42 +921,23 @@ button {
   height: 100%;
   border-radius: var(--radius-pill);
   background: #CBC7BC;
+  transition: width 0.8s var(--ease-spring);
 }
 
 .bench-fill.primary {
   background: var(--accent);
 }
 
-/* --------------------------------------------------------------------------
-   Download & Distribution Center (v0.3.0)
-   -------------------------------------------------------------------------- */
-.download-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 20px;
-}
-
 .dl-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 26px;
   display: flex;
   flex-direction: column;
   gap: 14px;
-  box-shadow: var(--shadow-sm);
-}
-
-.dl-card.featured {
-  border-color: var(--accent-border);
-  background: linear-gradient(180deg, #FFFDFB 0%, #FFFFFF 100%);
 }
 
 .dl-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
 }
 
 .dl-badge {
@@ -877,7 +969,7 @@ button {
 .dl-desc {
   font-size: 0.92rem;
   color: var(--ink-secondary);
-  line-height: 1.6;
+  line-height: 1.62;
 }
 
 .dl-file {
@@ -892,9 +984,6 @@ button {
 .dl-actions {
   margin-top: auto;
   padding-top: 6px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 
 /* --------------------------------------------------------------------------
@@ -921,7 +1010,7 @@ button {
 }
 
 .footer-col-title {
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -956,9 +1045,6 @@ button {
   color: var(--ink-tertiary);
 }
 
-/* --------------------------------------------------------------------------
-   Responsive Breakpoints
-   -------------------------------------------------------------------------- */
 @media (max-width: 980px) {
   .nav-links, .header-actions .btn-ghost {
     display: none;
@@ -966,8 +1052,13 @@ button {
   .mobile-menu-btn {
     display: inline-flex;
   }
-  .showcase-grid {
+  .showcase-grid,
+  .split-feature {
     grid-template-columns: 1fr;
+  }
+  .split-feature.reverse .split-copy,
+  .split-feature.reverse .split-visual {
+    order: initial;
   }
   .showcase-code-pane {
     border-right: none;
@@ -979,9 +1070,6 @@ button {
   .metric-item:nth-child(3) {
     padding-left: 0;
     border-left: none;
-  }
-  .pillars-grid {
-    grid-template-columns: repeat(2, 1fr);
   }
   .workbench-box {
     grid-template-columns: 1fr;
@@ -1003,7 +1091,6 @@ button {
 }
 
 @media (max-width: 600px) {
-  .pillars-grid,
   .metrics-grid {
     grid-template-columns: 1fr;
   }

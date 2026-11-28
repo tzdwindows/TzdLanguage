@@ -1,54 +1,41 @@
 /* ==========================================================================
-   TzdLang Official Wiki — "From Beginner to Master" (从入门到精通)
-   Aesthetic: Apple Developer & HIG Dark Minimalism
-   Fluid Physics Motion: cubic-bezier(0.23, 1, 0.32, 1)
+   TzdLang Official Wiki — Claude Editorial Light Theme
+   Warm Alabaster Canvas, Crisp Hairline Borders, Newsreader Serif Headings
    ========================================================================== */
 
 :root {
-  /* Canvas & Elevated Surfaces */
-  --apple-canvas: #0c0e14;
-  --apple-surface: #12151e;
-  --apple-surface-elevated: #161a26;
-  --apple-surface-card: rgba(20, 24, 35, 0.7);
-  --apple-surface-hover: rgba(255, 255, 255, 0.04);
-  --apple-surface-active: rgba(41, 151, 255, 0.1);
-  --apple-code-bg: #10131c;
+  --bg-page: #FAF9F5;
+  --bg-subtle: #F3F1EA;
+  --bg-sand: #EAE7DC;
+  --bg-card: #FFFFFF;
+  --bg-code: #191816;
+  --bg-code-bar: #22211E;
 
-  /* Borders */
-  --apple-border: rgba(255, 255, 255, 0.07);
-  --apple-border-subtle: rgba(255, 255, 255, 0.04);
-  --apple-border-elevated: rgba(255, 255, 255, 0.12);
-  --apple-border-active: rgba(41, 151, 255, 0.4);
+  --ink-primary: #141413;
+  --ink-secondary: #5E5D59;
+  --ink-tertiary: #87857E;
 
-  /* Typography Colors */
-  --apple-text-primary: #f5f5f7;
-  --apple-text-secondary: #9aa1b0;
-  --apple-text-tertiary: #636b7b;
-  --apple-text-accent: #2997ff;
+  --accent: #D97757;
+  --accent-hover: #C26142;
+  --accent-soft: rgba(217, 119, 87, 0.11);
+  --accent-border: rgba(217, 119, 87, 0.30);
 
-  /* Unified Accents */
-  --apple-blue: #2997ff;
-  --apple-blue-hover: #0077ed;
-  --apple-blue-subtle: rgba(41, 151, 255, 0.12);
-  --apple-green: #34d399;
-  --apple-amber: #f59e0b;
-  --apple-purple: #a78bfa;
+  /* Compat alias for any inline styles */
+  --apple-blue: #D97757;
 
-  /* Fonts & Typographic Hierarchy */
-  --apple-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "SF Pro", "Inter", -apple-system, sans-serif;
-  --apple-font-mono: "SF Mono", Menlo, Monaco, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  --border: #E5E2D9;
+  --border-strong: #D3CFC3;
 
-  /* Easing & Physics */
-  --apple-ease: cubic-bezier(0.23, 1, 0.32, 1);
-  --apple-ease-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --font-serif: "Newsreader", "Noto Serif SC", "Songti SC", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
 
-  /* Dimensions */
-  --header-h: 56px;
-  --sidebar-w: 280px;
-  --toc-w: 240px;
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --header-h: 62px;
+  --sidebar-w: 276px;
+  --toc-w: 236px;
 }
 
-/* Base Reset */
 *, *::before, *::after {
   box-sizing: border-box;
   margin: 0;
@@ -56,847 +43,676 @@
 }
 
 html {
+  background-color: var(--bg-page);
+  color: var(--ink-primary);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.72;
   scroll-behavior: smooth;
-  background-color: var(--apple-canvas);
-  color: var(--apple-text-primary);
-  font-family: var(--apple-font-sans);
   -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
 }
 
 body {
-  background-color: var(--apple-canvas);
+  background-color: var(--bg-page);
   min-height: 100vh;
-  position: relative;
-  overflow-x: hidden;
-  line-height: 1.75;
-  color: var(--apple-text-secondary);
 }
 
-/* Top Slim Reading Progress Bar */
+a {
+  color: inherit;
+  text-decoration: none;
+  transition: color 0.18s var(--ease-spring), background-color 0.18s var(--ease-spring), border-color 0.18s var(--ease-spring);
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+  border: none;
+  background: none;
+  color: inherit;
+}
+
+/* Reading Progress Bar */
 #reading-progress-bar {
   position: fixed;
   top: 0;
   left: 0;
-  height: 2px;
   width: 0%;
-  background: linear-gradient(90deg, #2997ff 0%, #5ac8fa 50%, #34d399 100%);
-  z-index: 10000;
-  transition: width 0.12s ease-out;
-  pointer-events: none;
+  height: 2.5px;
+  background: var(--accent);
+  z-index: 200;
+  transition: width 0.1s linear;
 }
 
-/* ==========================================================================
-   Top Sticky Navigation Bar (Apple Frosted Glass)
-   ========================================================================== */
+/* --------------------------------------------------------------------------
+   Top Sticky Header
+   -------------------------------------------------------------------------- */
 .wiki-header {
-  position: fixed;
+  position: sticky;
   top: 0;
-  left: 0;
-  right: 0;
+  z-index: 120;
   height: var(--header-h);
-  background: rgba(12, 14, 20, 0.76);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
-  border-bottom: 1px solid var(--apple-border);
-  z-index: 1000;
+  padding: 0 24px;
+  background: rgba(250, 249, 245, 0.88);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 2rem;
-  transition: background-color 0.3s var(--apple-ease);
+  gap: 16px;
 }
 
 .wiki-header-left {
   display: flex;
   align-items: center;
-  gap: 1.5rem;
+  gap: 12px;
+  min-width: 0;
+}
+
+.btn-mobile-sidebar {
+  display: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-primary);
 }
 
 .brand-wrapper {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 0.65rem;
-  text-decoration: none;
-  color: inherit;
-  transition: opacity 0.2s var(--apple-ease);
+  gap: 10px;
+  flex-shrink: 0;
 }
 
-.brand-wrapper:hover {
-  opacity: 0.88;
-}
-
-.brand-icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  background: linear-gradient(135deg, #0071e3 0%, #0056b3 100%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #fff;
-  box-shadow: 0 2px 8px rgba(0, 113, 227, 0.35);
+.brand-logo-svg {
+  width: 28px;
+  height: 28px;
+  display: block;
 }
 
 .brand-name {
-  font-size: 0.98rem;
+  font-family: var(--font-serif);
+  font-size: 1.15rem;
   font-weight: 600;
-  color: var(--apple-text-primary);
-  letter-spacing: -0.015em;
+  color: var(--ink-primary);
 }
 
 .version-badge {
-  font-size: 0.7rem;
-  font-family: var(--apple-font-mono);
-  padding: 0.15rem 0.55rem;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid var(--apple-border);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 8px;
   border-radius: 9999px;
-  color: var(--apple-text-tertiary);
-  font-weight: 500;
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  border: 1px solid var(--accent-border);
 }
 
 .breadcrumb-nav {
   display: flex;
   align-items: center;
-  gap: 0.45rem;
-  font-size: 0.82rem;
-  color: var(--apple-text-tertiary);
-}
-
-.breadcrumb-nav a {
-  color: var(--apple-text-tertiary);
-  text-decoration: none;
-  transition: color 0.15s var(--apple-ease);
+  gap: 8px;
+  font-size: 0.85rem;
+  color: var(--ink-tertiary);
 }
 
 .breadcrumb-nav a:hover {
-  color: var(--apple-text-primary);
+  color: var(--ink-primary);
 }
 
 .breadcrumb-active {
-  color: var(--apple-text-secondary);
+  color: var(--ink-secondary);
   font-weight: 500;
 }
 
-/* Apple Spotlight Style Search Input */
+/* Search Box */
 .wiki-search-box {
+  flex: 0 1 320px;
   display: flex;
   align-items: center;
-  gap: 0.6rem;
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid var(--apple-border);
-  padding: 0.38rem 0.85rem;
-  border-radius: 10px;
-  width: 290px;
-  transition: width 0.3s var(--apple-ease), background 0.25s var(--apple-ease), border-color 0.25s var(--apple-ease), box-shadow 0.25s var(--apple-ease);
-}
-
-.wiki-search-box svg {
-  color: var(--apple-text-tertiary);
-  flex-shrink: 0;
-  transition: color 0.2s var(--apple-ease);
-}
-
-.wiki-search-box input {
-  background: none;
-  border: none;
-  outline: none;
-  color: var(--apple-text-primary);
-  font-family: var(--apple-font-sans);
-  font-size: 0.825rem;
-  width: 100%;
-}
-
-.wiki-search-box input::placeholder {
-  color: var(--apple-text-tertiary);
-}
-
-.wiki-search-box kbd {
-  font-family: var(--apple-font-mono);
-  font-size: 0.65rem;
-  padding: 0.15rem 0.38rem;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid var(--apple-border);
-  border-radius: 5px;
-  color: var(--apple-text-tertiary);
-  transition: transform 0.2s var(--apple-ease), color 0.2s var(--apple-ease);
+  gap: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 9999px;
+  padding: 6px 12px;
+  color: var(--ink-tertiary);
+  transition: border-color 0.2s var(--ease-spring), box-shadow 0.2s var(--ease-spring);
 }
 
 .wiki-search-box:focus-within {
-  width: 350px;
-  background: rgba(255, 255, 255, 0.07);
-  border-color: rgba(41, 151, 255, 0.45);
-  box-shadow: 0 0 0 3px rgba(41, 151, 255, 0.12), 0 4px 16px rgba(0, 0, 0, 0.3);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.wiki-search-box:focus-within svg {
-  color: var(--apple-blue);
+.wiki-search-box input {
+  width: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 0.86rem;
+  color: var(--ink-primary);
 }
 
-.wiki-search-box:focus-within kbd {
-  transform: scale(0.92);
-  color: var(--apple-text-secondary);
+.wiki-search-box kbd {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
 }
 
-/* Header Right Actions */
 .wiki-header-right {
   display: flex;
   align-items: center;
-  gap: 0.85rem;
+  gap: 12px;
+  flex-shrink: 0;
 }
 
 .header-link {
-  font-size: 0.84rem;
-  color: var(--apple-text-secondary);
-  text-decoration: none;
-  padding: 0.4rem 0.8rem;
-  border-radius: 8px;
+  font-size: 0.86rem;
   font-weight: 500;
-  transition: color 0.18s var(--apple-ease), background 0.18s var(--apple-ease);
+  color: var(--ink-secondary);
+  padding: 6px 10px;
+  border-radius: 8px;
 }
 
 .header-link:hover {
-  color: var(--apple-text-primary);
-  background: var(--apple-surface-hover);
+  color: var(--ink-primary);
+  background: var(--bg-subtle);
 }
 
 .btn-dl-header {
-  background: var(--apple-blue);
-  color: #fff;
-  font-weight: 500;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-  padding: 0.4rem 0.95rem;
-  border-radius: 8px;
-  font-size: 0.82rem;
-  text-decoration: none;
-  box-shadow: 0 1px 4px rgba(41, 151, 255, 0.3);
-  transition: background-color 0.2s var(--apple-ease), transform 0.2s var(--apple-ease), box-shadow 0.2s var(--apple-ease);
+  gap: 7px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  background: var(--ink-primary);
+  color: #FAF9F5;
+  padding: 7px 14px;
+  border-radius: 9999px;
 }
 
 .btn-dl-header:hover {
-  background: var(--apple-blue-hover);
-  transform: translateY(-1px);
-  box-shadow: 0 4px 14px rgba(41, 151, 255, 0.4);
+  background: #2C2B28;
 }
 
-/* Hamburger button for mobile */
-.btn-mobile-sidebar {
-  display: none;
-  background: none;
-  border: none;
-  color: var(--apple-text-primary);
-  cursor: pointer;
-  padding: 0.35rem;
-}
-
-/* ==========================================================================
-   Documentation Grid Layout (Apple Negative Space & Precision)
-   ========================================================================== */
+/* --------------------------------------------------------------------------
+   Three-Column Documentation Layout
+   -------------------------------------------------------------------------- */
 .wiki-layout {
-  display: flex;
-  margin-top: var(--header-h);
-  min-height: calc(100vh - var(--header-h));
-  max-width: 1540px;
-  margin-left: auto;
-  margin-right: auto;
-  position: relative;
+  max-width: 1440px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr) var(--toc-w);
+  gap: 32px;
+  padding: 28px 24px 80px;
 }
 
-/* Left Sidebar (Frosted Glass Navigator) */
+/* Left Sidebar */
 .wiki-sidebar {
-  width: var(--sidebar-w);
-  flex-shrink: 0;
   position: sticky;
-  top: var(--header-h);
-  height: calc(100vh - var(--header-h));
+  top: calc(var(--header-h) + 24px);
+  height: calc(100vh - var(--header-h) - 48px);
   overflow-y: auto;
-  border-right: 1px solid var(--apple-border);
-  background: rgba(12, 14, 20, 0.4);
-  padding: 2rem 1.15rem 4rem 1.5rem;
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.1) transparent;
-}
-
-.wiki-sidebar::-webkit-scrollbar {
-  width: 4px;
-}
-
-.wiki-sidebar::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
-  border-radius: 4px;
+  padding: 14px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 16px;
 }
 
 .sidebar-group-title {
-  font-family: var(--apple-font-sans);
-  font-size: 0.68rem;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  color: var(--apple-text-tertiary);
+  font-size: 0.72rem;
+  font-weight: 700;
   text-transform: uppercase;
-  margin: 1.75rem 0 0.55rem 0.55rem;
+  letter-spacing: 0.07em;
+  color: var(--ink-tertiary);
+  padding: 12px 10px 6px;
 }
 
 .sidebar-group-title:first-child {
-  margin-top: 0.2rem;
+  padding-top: 4px;
 }
 
 .sidebar-nav-list {
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 2px;
 }
 
 .sidebar-link {
   display: flex;
   align-items: center;
-  gap: 0.65rem;
-  padding: 0.52rem 0.75rem;
-  border-radius: 8px;
-  color: var(--apple-text-secondary);
-  font-size: 0.84rem;
-  text-decoration: none;
-  transition: all 0.22s var(--apple-ease);
-  line-height: 1.4;
-  position: relative;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--ink-secondary);
 }
 
 .sidebar-link:hover {
-  color: var(--apple-text-primary);
-  background: var(--apple-surface-hover);
+  background: rgba(20, 20, 19, 0.05);
+  color: var(--ink-primary);
 }
 
 .sidebar-link.active {
-  color: var(--apple-blue);
-  background: var(--apple-blue-subtle);
+  background: var(--bg-card);
+  color: var(--ink-primary);
   font-weight: 600;
-}
-
-.sidebar-link.active::before {
-  content: "";
-  position: absolute;
-  left: -4px;
-  top: 20%;
-  bottom: 20%;
-  width: 3px;
-  border-radius: 3px;
-  background: var(--apple-blue);
-  box-shadow: 0 0 8px rgba(41, 151, 255, 0.5);
+  box-shadow: 0 1px 3px rgba(20, 20, 19, 0.06);
+  border: 1px solid var(--border);
 }
 
 .sidebar-link-num {
-  font-family: var(--apple-font-mono);
-  font-size: 0.72rem;
-  opacity: 0.55;
-  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-tertiary);
+  min-width: 20px;
 }
 
-/* ==========================================================================
-   Center Article Area (Spacious Breathing Room)
-   ========================================================================== */
-.wiki-main {
-  flex: 1;
+.sidebar-link.active .sidebar-link-num {
+  color: var(--accent-hover);
+}
+
+/* --------------------------------------------------------------------------
+   Main Article Content
+   -------------------------------------------------------------------------- */
+.wiki-main,
+.wiki-content {
   min-width: 0;
-  padding: 3.5rem 4.5rem 8rem 4.5rem;
-  max-width: 940px;
+  max-width: 820px;
 }
 
-/* Right TOC Navigator */
-.wiki-toc-wrapper {
-  width: var(--toc-w);
-  flex-shrink: 0;
-  position: sticky;
-  top: var(--header-h);
-  height: calc(100vh - var(--header-h));
-  overflow-y: auto;
-  padding: 2.75rem 1.5rem 2rem 1.5rem;
-  border-left: 1px solid var(--apple-border);
+.wiki-ch-header {
+  margin-bottom: 24px;
 }
 
-.toc-title {
-  font-size: 0.7rem;
+.wiki-ch-pill {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--apple-text-tertiary);
-  margin-bottom: 1rem;
+  letter-spacing: 0.06em;
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  padding: 3px 10px;
+  border-radius: 9999px;
+  margin-bottom: 12px;
+}
+
+.wiki-article-meta,
+.article-meta-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
+  gap: 10px;
+  font-size: 0.84rem;
+  color: var(--ink-tertiary);
+  margin-bottom: 24px;
 }
 
-.toc-nav-container {
-  position: relative;
-}
-
-/* Apple Fluid Active Sliding Track Indicator */
-.toc-track-line {
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 2px;
-  background: rgba(255, 255, 255, 0.06);
-  border-radius: 2px;
-}
-
-.toc-active-pill {
-  position: absolute;
-  left: 0;
-  width: 2px;
-  height: 24px;
-  background: var(--apple-blue);
-  border-radius: 2px;
-  box-shadow: 0 0 10px rgba(41, 151, 255, 0.6);
-  transition: transform 0.3s var(--apple-ease), opacity 0.2s var(--apple-ease);
-  opacity: 0;
-  pointer-events: none;
-}
-
-.toc-list {
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
-  padding-left: 0.85rem;
-}
-
-.toc-item a {
-  font-size: 0.81rem;
-  color: var(--apple-text-tertiary);
-  text-decoration: none;
-  display: block;
-  padding: 0.25rem 0.5rem;
-  border-radius: 6px;
-  transition: color 0.2s var(--apple-ease), background 0.2s var(--apple-ease);
-  line-height: 1.45;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.toc-item a:hover {
-  color: var(--apple-text-primary);
-}
-
-.toc-item.active a {
-  color: var(--apple-blue);
-  font-weight: 500;
-}
-
-/* ==========================================================================
-   Article Hierarchy & Typographic Detail
-   ========================================================================== */
 .wiki-article {
-  margin-bottom: 5.5rem;
-  padding-bottom: 4.5rem;
-  border-bottom: 1px solid var(--apple-border-subtle);
-  position: relative;
+  padding-bottom: 64px;
+  margin-bottom: 64px;
+  border-bottom: 1px solid var(--border);
+  scroll-margin-top: calc(var(--header-h) + 24px);
 }
 
 .wiki-article:last-child {
   border-bottom: none;
-  margin-bottom: 2rem;
-}
-
-.wiki-ch-header {
-  margin-bottom: 2rem;
-}
-
-.wiki-ch-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.25rem 0.75rem;
-  background: rgba(41, 151, 255, 0.08);
-  border: 1px solid rgba(41, 151, 255, 0.2);
-  border-radius: 9999px;
-  font-size: 0.72rem;
-  font-family: var(--apple-font-mono);
-  color: var(--apple-blue);
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  margin-bottom: 1rem;
+  margin-bottom: 0;
 }
 
 .wiki-article h1 {
-  font-size: 2.35rem;
-  font-weight: 700;
-  color: var(--apple-text-primary);
-  letter-spacing: -0.025em;
-  line-height: 1.22;
-  margin-bottom: 0.95rem;
-}
-
-.wiki-article-meta {
-  display: flex;
-  align-items: center;
-  gap: 1.25rem;
-  font-size: 0.8rem;
-  color: var(--apple-text-tertiary);
-  margin-bottom: 2.25rem;
+  font-family: var(--font-serif);
+  font-size: clamp(1.9rem, 3vw, 2.45rem);
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--ink-primary);
+  margin-bottom: 14px;
 }
 
 .wiki-article h2 {
-  font-size: 1.45rem;
-  font-weight: 600;
-  color: var(--apple-text-primary);
-  margin: 3.25rem 0 1.15rem 0;
-  letter-spacing: -0.015em;
-  line-height: 1.35;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
+  font-family: var(--font-serif);
+  font-size: 1.5rem;
+  font-weight: 500;
+  color: var(--ink-primary);
+  margin: 34px 0 14px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
 }
 
 .wiki-article h3 {
   font-size: 1.12rem;
   font-weight: 600;
-  color: #e5e7eb;
-  margin: 2.25rem 0 0.85rem 0;
-  letter-spacing: -0.01em;
+  color: var(--ink-primary);
+  margin: 24px 0 10px;
 }
 
 .wiki-article p {
-  color: var(--apple-text-secondary);
-  font-size: 0.975rem;
-  margin-bottom: 1.35rem;
-  line-height: 1.78;
-}
-
-.wiki-article ul, .wiki-article ol {
-  margin: 1rem 0 1.5rem 1.65rem;
-  color: var(--apple-text-secondary);
-  font-size: 0.96rem;
-}
-
-.wiki-article li {
-  margin-bottom: 0.55rem;
-  line-height: 1.72;
+  color: var(--ink-secondary);
+  margin-bottom: 16px;
 }
 
 .wiki-article strong {
-  color: var(--apple-text-primary);
+  color: var(--ink-primary);
   font-weight: 600;
 }
 
-.wiki-article code:not(pre code) {
-  font-family: var(--apple-font-mono);
-  font-size: 0.84em;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid var(--apple-border);
-  padding: 0.15em 0.45em;
-  border-radius: 5px;
-  color: #e2e8f0;
+.wiki-article ul,
+.wiki-article ol {
+  margin: 0 0 18px 22px;
+  color: var(--ink-secondary);
 }
 
-/* ==========================================================================
-   Apple Admonition Callout Boxes
-   ========================================================================== */
+.wiki-article li {
+  margin-bottom: 7px;
+}
+
+.wiki-article code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+}
+
+.article-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.84rem;
+  color: var(--ink-tertiary);
+  margin-bottom: 24px;
+}
+
+.article-tag {
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 2px 10px;
+  border-radius: 9999px;
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  border: 1px solid var(--accent-border);
+}
+
+/* Callouts */
 .callout {
-  padding: 1.25rem 1.5rem;
+  margin: 22px 0;
+  padding: 18px 20px;
   border-radius: 12px;
-  margin: 2rem 0;
-  border: 1px solid;
-  position: relative;
-  background: var(--apple-surface);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+}
+
+.callout-important {
+  background: #FFFDFB;
+  border-color: var(--accent-border);
+  border-left-color: var(--accent);
+}
+
+.callout-warn {
+  border-left-color: #C97A2E;
 }
 
 .callout-title {
-  font-weight: 600;
-  font-size: 0.88rem;
-  margin-bottom: 0.45rem;
   display: flex;
   align-items: center;
-  gap: 0.55rem;
+  gap: 8px;
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+  margin-bottom: 8px;
 }
 
-.callout p {
-  font-size: 0.91rem;
+.callout p:last-child {
   margin-bottom: 0;
-  color: #cbd5e1;
-  line-height: 1.68;
 }
 
-.callout-note {
-  border-color: rgba(41, 151, 255, 0.25);
-  background: rgba(41, 151, 255, 0.05);
-}
-.callout-note .callout-title { color: var(--apple-blue); }
-
-.callout-tip {
-  border-color: rgba(52, 211, 153, 0.25);
-  background: rgba(52, 211, 153, 0.05);
-}
-.callout-tip .callout-title { color: var(--apple-green); }
-
-.callout-warning {
-  border-color: rgba(245, 158, 11, 0.25);
-  background: rgba(245, 158, 11, 0.05);
-}
-.callout-warning .callout-title { color: var(--apple-amber); }
-
-.callout-important {
-  border-color: rgba(167, 139, 250, 0.25);
-  background: rgba(167, 139, 250, 0.05);
-}
-.callout-important .callout-title { color: var(--apple-purple); }
-
-/* ==========================================================================
-   Apple Cardified Code Blocks (macOS Header + Subtle Highlighting)
-   ========================================================================== */
-.code-block-wrapper {
-  position: relative;
-  background: var(--apple-code-bg);
-  border: 1px solid var(--apple-border);
-  border-radius: 14px;
-  margin: 1.85rem 0;
-  overflow: hidden;
-  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
-  transition: border-color 0.25s var(--apple-ease);
-}
-
-.code-block-wrapper:hover {
-  border-color: var(--apple-border-elevated);
-}
-
-.code-block-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0.65rem 1rem;
-  background: rgba(255, 255, 255, 0.025);
-  border-bottom: 1px solid var(--apple-border);
-}
-
-.code-header-left {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-}
-
-/* macOS Window Dots (Muted, Sophisticated) */
-.macos-dots {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.macos-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  opacity: 0.65;
-  transition: opacity 0.2s var(--apple-ease);
-}
-
-.code-block-wrapper:hover .macos-dot {
-  opacity: 0.9;
-}
-
-.dot-red { background: #ff5f56; }
-.dot-yellow { background: #ffbd2e; }
-.dot-green { background: #27c93f; }
-
-.code-lang-tag {
-  font-family: var(--apple-font-mono);
-  font-size: 0.72rem;
-  color: var(--apple-text-tertiary);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  font-weight: 600;
-}
-
-/* Subtle Copy Button (Hover Fade-in + Physics Feedback) */
-.btn-copy-snippet {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  font-size: 0.74rem;
-  font-family: var(--apple-font-sans);
-  color: var(--apple-text-tertiary);
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid var(--apple-border);
-  padding: 0.25rem 0.65rem;
-  border-radius: 6px;
-  cursor: pointer;
-  opacity: 0.6;
-  transition: all 0.22s var(--apple-ease);
-}
-
-.code-block-wrapper:hover .btn-copy-snippet {
-  opacity: 1;
-}
-
-.btn-copy-snippet:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--apple-text-primary);
-  border-color: rgba(255, 255, 255, 0.15);
-}
-
-.btn-copy-snippet.copied {
-  color: var(--apple-green);
-  border-color: rgba(52, 211, 153, 0.35);
-  background: rgba(52, 211, 153, 0.08);
-}
-
-pre.code-pre {
-  margin: 0;
-  padding: 1.35rem 1.45rem;
+/* Tables */
+.wiki-table-wrap,
+.table-responsive {
   overflow-x: auto;
-  font-family: var(--apple-font-mono);
-  font-size: 0.88rem;
-  line-height: 1.72;
-  color: #e2e8f0;
-}
-
-/* ==========================================================================
-   Syntax Highlighting Palette (Xcode Dark / Solarized Fusion)
-   Harmonious, Soft, Balanced & Zero Eye-Strain
-   ========================================================================== */
-.kw { color: #c792ea; font-weight: 500; }  /* Soft Lilac / Violet */
-.tp { color: #7dd3fc; font-weight: 500; }  /* Gentle Sky / Cyan */
-.fn { color: #82aaff; }                   /* Calm Periwinkle Blue */
-.st { color: #c3e88d; }                   /* Soft Sage / Cream Green */
-.num { color: #ffcb6b; }                  /* Warm Champagne Gold */
-.cm { color: #6272a4; font-style: italic; } /* Muted Slate Gray */
-.op { color: #89ddff; }                   /* Pale Ice Slate */
-
-/* ==========================================================================
-   Minimalist Apple Spec Tables
-   ========================================================================== */
-.wiki-table-wrap {
-  overflow-x: auto;
-  margin: 2rem 0;
+  margin: 20px 0 26px;
+  border: 1px solid var(--border);
   border-radius: 12px;
-  border: 1px solid var(--apple-border);
-  background: var(--apple-surface);
+  background: var(--bg-card);
 }
 
 .wiki-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.88rem;
-  text-align: left;
+  font-size: 0.9rem;
 }
 
 .wiki-table th {
-  background: rgba(255, 255, 255, 0.02);
-  padding: 0.85rem 1.25rem;
-  color: var(--apple-text-primary);
+  text-align: left;
+  padding: 12px 16px;
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
   font-weight: 600;
-  font-size: 0.82rem;
-  letter-spacing: 0.02em;
-  border-bottom: 1px solid var(--apple-border);
+  border-bottom: 1px solid var(--border);
 }
 
 .wiki-table td {
-  padding: 0.95rem 1.25rem;
-  border-bottom: 1px solid var(--apple-border-subtle);
-  color: var(--apple-text-secondary);
+  padding: 12px 16px;
+  color: var(--ink-secondary);
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
 }
 
 .wiki-table tr:last-child td {
   border-bottom: none;
 }
 
-.wiki-table tr:hover td {
-  background: rgba(255, 255, 255, 0.02);
+/* Code Blocks (Dark Espresso Contrast) */
+.code-block-wrapper {
+  margin: 20px 0 24px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--bg-code);
+  border: 1px solid rgba(20, 20, 19, 0.14);
 }
 
-/* ==========================================================================
-   Chapter Pager (Apple Fluid Transition Cards)
-   ========================================================================== */
-.chapter-pager {
+.code-block-header {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  margin-top: 3.5rem;
-  gap: 1.25rem;
+  padding: 9px 16px;
+  background: var(--bg-code-bar);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.code-lang {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: #B4B0A6;
+}
+
+.btn-copy-snippet {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  color: #D5D1C8;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.btn-copy-snippet:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.code-block-wrapper pre {
+  padding: 18px 20px;
+  overflow-x: auto;
+  margin: 0;
+}
+
+.code-block-wrapper pre code {
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  line-height: 1.68;
+  color: #F4F2EC;
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+/* Chapter Pager */
+.chapter-pager {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 14px;
+  margin-top: 32px;
 }
 
 .pager-btn {
   display: flex;
   flex-direction: column;
-  padding: 1rem 1.35rem;
+  gap: 4px;
+  padding: 16px 18px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--apple-surface);
-  border: 1px solid var(--apple-border);
-  text-decoration: none;
-  min-width: 230px;
-  transition: all 0.25s var(--apple-ease);
+  transition: transform 0.2s var(--ease-spring), border-color 0.2s var(--ease-spring);
 }
 
 .pager-btn:hover {
-  background: var(--apple-surface-hover);
-  border-color: var(--apple-border-elevated);
+  border-color: var(--accent-border);
   transform: translateY(-2px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
 }
 
 .pager-btn.next {
   text-align: right;
-  margin-left: auto;
 }
 
 .pager-label {
-  font-size: 0.72rem;
-  font-family: var(--apple-font-mono);
-  color: var(--apple-text-tertiary);
-  margin-bottom: 0.35rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--accent-hover);
 }
 
 .pager-title {
-  font-size: 0.92rem;
+  font-family: var(--font-serif);
+  font-size: 1.05rem;
   font-weight: 500;
-  color: var(--apple-text-primary);
+  color: var(--ink-primary);
 }
 
-/* ==========================================================================
-   Responsive Adaptations
-   ========================================================================== */
-@media (max-width: 1240px) {
+/* --------------------------------------------------------------------------
+   Right Sticky TOC
+   -------------------------------------------------------------------------- */
+.wiki-toc-wrapper {
+  position: sticky;
+  top: calc(var(--header-h) + 24px);
+  height: fit-content;
+}
+
+.toc-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-tertiary);
+  margin-bottom: 12px;
+}
+
+.toc-nav-container {
+  position: relative;
+}
+
+.toc-track-line {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--border);
+  border-radius: 2px;
+}
+
+.toc-active-pill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 2.5px;
+  background: var(--accent);
+  border-radius: 2px;
+  transition: transform 0.28s var(--ease-spring), height 0.28s var(--ease-spring), opacity 0.2s ease;
+}
+
+.toc-list {
+  list-style: none;
+  padding-left: 14px;
+}
+
+.toc-item a {
+  display: block;
+  padding: 5px 0;
+  font-size: 0.82rem;
+  color: var(--ink-tertiary);
+}
+
+.toc-item a:hover,
+.toc-item.active a {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+@media (max-width: 1180px) {
+  .wiki-layout {
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  }
   .wiki-toc-wrapper {
     display: none;
-  }
-  .wiki-main {
-    padding: 3rem 2.5rem 6rem 2.5rem;
   }
 }
 
 @media (max-width: 860px) {
-  .wiki-search-box {
+  .btn-mobile-sidebar {
+    display: inline-flex;
+  }
+  .breadcrumb-nav,
+  .wiki-search-box,
+  .header-link {
     display: none;
   }
-  .btn-mobile-sidebar {
-    display: block;
+  .wiki-layout {
+    grid-template-columns: 1fr;
   }
   .wiki-sidebar {
     position: fixed;
-    left: -100%;
+    left: 0;
     top: var(--header-h);
-    z-index: 999;
-    background: var(--apple-canvas);
+    bottom: 0;
+    height: auto;
     width: 280px;
-    transition: left 0.3s var(--apple-ease);
-    box-shadow: 10px 0 30px rgba(0, 0, 0, 0.5);
+    z-index: 150;
+    border-radius: 0;
+    transform: translateX(-100%);
+    transition: transform 0.28s var(--ease-spring);
   }
   .wiki-sidebar.open {
-    left: 0;
-  }
-  .wiki-main {
-    padding: 2rem 1.25rem 4rem 1.25rem;
+    transform: translateX(0);
   }
   .chapter-pager {
-    flex-direction: column;
-  }
-  .pager-btn.next {
-    text-align: left;
-    margin-left: 0;
+    grid-template-columns: 1fr;
   }
 }

@@ -1,7 +1,6 @@
 /**
  * TzdLang Official Website — Interactive Engine (v0.3.0)
- * Clean, dependency-free interactions for Showcase Tabs, Syntax Workbench,
- * One-Click Copy, and Mobile Drawer.
+ * Smooth Scroll Reveal, Cross-Fade Tab Transitions, Workbench & Copy.
  */
 
 (function () {
@@ -50,8 +49,36 @@
     return out;
   }
 
+  function triggerCrossFade(el) {
+    if (!el) return;
+    el.classList.remove("fade-swap");
+    void el.offsetWidth; // restart CSS animation cleanly
+    el.classList.add("fade-swap");
+  }
+
   // -------------------------------------------------------------------------
-  // 2. Hero Showcase Data (v0.3.0 Core Capabilities)
+  // 2. Fluid Scroll Reveal (IntersectionObserver)
+  // -------------------------------------------------------------------------
+  const revealEls = document.querySelectorAll("[data-reveal]");
+  if ("IntersectionObserver" in window && revealEls.length > 0) {
+    const io = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add("is-visible");
+            io.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.08, rootMargin: "0px 0px -30px 0px" }
+    );
+    revealEls.forEach((el) => io.observe(el));
+  } else {
+    revealEls.forEach((el) => el.classList.add("is-visible"));
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. Hero Showcase Data (v0.3.0 Core Capabilities)
   // -------------------------------------------------------------------------
   const SHOWCASES = {
     gpu_jit: {
@@ -159,7 +186,7 @@ fun main() {
 
   let activeShowcaseKey = "gpu_jit";
 
-  function renderShowcase(key) {
+  function renderShowcase(key, animate = true) {
     const data = SHOWCASES[key];
     if (!data) return;
     activeShowcaseKey = key;
@@ -167,6 +194,11 @@ fun main() {
     showcaseOutputEl.textContent = data.output;
     showcaseBadgeEl.textContent = data.badge;
     showcaseNoteEl.textContent = data.note;
+
+    if (animate) {
+      triggerCrossFade(showcaseCodeEl);
+      triggerCrossFade(showcaseOutputEl);
+    }
 
     showcaseTabs.forEach((btn) => {
       const isMatch = btn.dataset.showcase === key;
@@ -176,7 +208,7 @@ fun main() {
   }
 
   showcaseTabs.forEach((btn) => {
-    btn.addEventListener("click", () => renderShowcase(btn.dataset.showcase));
+    btn.addEventListener("click", () => renderShowcase(btn.dataset.showcase, true));
   });
 
   if (showcaseCopyBtn) {
@@ -188,7 +220,7 @@ fun main() {
   }
 
   // -------------------------------------------------------------------------
-  // 3. Syntax Workbench Data
+  // 4. Syntax Workbench Data
   // -------------------------------------------------------------------------
   const WORKBENCH = {
     variables: {
@@ -315,7 +347,7 @@ fun main() {
 
   let activeWbKey = "variables";
 
-  function renderWorkbench(key) {
+  function renderWorkbench(key, animate = true) {
     const data = WORKBENCH[key];
     if (!data) return;
     activeWbKey = key;
@@ -324,13 +356,17 @@ fun main() {
     wbCodeEl.innerHTML = highlightTzd(data.code);
     wbRuleEl.textContent = data.rule;
 
+    if (animate) {
+      triggerCrossFade(wbCodeEl);
+    }
+
     wbItems.forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.wb === key);
     });
   }
 
   wbItems.forEach((btn) => {
-    btn.addEventListener("click", () => renderWorkbench(btn.dataset.wb));
+    btn.addEventListener("click", () => renderWorkbench(btn.dataset.wb, true));
   });
 
   if (wbCopyBtn) {
@@ -341,8 +377,13 @@ fun main() {
     });
   }
 
+  // Highlight inline split-visual snippets too
+  document.querySelectorAll("[data-highlight]").forEach((el) => {
+    el.innerHTML = highlightTzd(el.textContent.trim());
+  });
+
   // -------------------------------------------------------------------------
-  // 4. Copy Helper & Mobile Drawer
+  // 5. Copy Helper & Mobile Drawer
   // -------------------------------------------------------------------------
   function copyText(text, labelEl, defaultText) {
     if (!navigator.clipboard) return;
@@ -367,7 +408,6 @@ fun main() {
     });
   }
 
-  // Initialize default views
-  renderShowcase("gpu_jit");
-  renderWorkbench("variables");
+  renderShowcase("gpu_jit", false);
+  renderWorkbench("variables", false);
 })();

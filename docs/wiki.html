@@ -7,9 +7,10 @@
   <meta name="description" content="TzdLang 官方权威知识库：从零起步到系统级高性能精通，全面覆盖语法规范、面向对象、LibTorch 深度学习、多线程并发、GPU NTT 数论变换与 JIT/GC 底层机理。">
 
   <!-- Apple & Modern System Fonts -->
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg viewBox='0 0 32 32' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Crect width='32' height='32' rx='8' fill='%23141413'/%3E%3Cpath d='M8 9.5H24' stroke='%23FAF9F5' stroke-width='2.5' stroke-linecap='round'/%3E%3Cpath d='M16 9.5V23.5' stroke='%23FAF9F5' stroke-width='2.5' stroke-linecap='round'/%3E%3Cpath d='M11.5 16.5L16 23.5L20.5 16.5' stroke='%23D97757' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='24' cy='9.5' r='2.2' fill='%23D97757'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Noto+Serif+SC:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 
   <!-- Wiki Stylesheet -->
   <link rel="stylesheet" href="assets/wiki.css">
@@ -27,11 +28,15 @@
       </button>
 
       <a href="index.html" class="brand-wrapper" title="返回 TzdLang 官网">
-        <div class="brand-icon">
-          <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-        </div>
+        <svg class="brand-logo-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#141413"/>
+          <path d="M8 9.5H24" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round"/>
+          <path d="M16 9.5V23.5" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round"/>
+          <path d="M11.5 16.5L16 23.5L20.5 16.5" stroke="#D97757" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="24" cy="9.5" r="2.2" fill="#D97757"/>
+        </svg>
         <span class="brand-name">TzdLang Wiki</span>
-        <span class="version-badge">v0.2.11 权威指南</span>
+        <span class="version-badge">v0.3.0 权威指南</span>
       </a>
 
       <nav class="breadcrumb-nav">
@@ -152,6 +157,12 @@
             <span>AOT 独立原生机器码编译器</span>
           </a>
         </li>
+        <li>
+          <a href="#ch14" class="sidebar-link">
+            <span class="sidebar-link-num">14</span>
+            <span>@JitToGpu、GPU 断点与多返回</span>
+          </a>
+        </li>
       </ul>
     </aside>
 
@@ -166,7 +177,7 @@
           <div class="wiki-article-meta">
             <span>预计阅读时间：8 分钟</span>
             <span>•</span>
-            <span>适用版本：v0.2.11+</span>
+            <span>适用版本：v0.3.0</span>
             <span>•</span>
             <span>作者：TzdLang 核心设计组</span>
           </div>
@@ -1307,16 +1318,107 @@ tzd --build app.tzd -o debug_app.exe -O0</code></pre>
             <span class="pager-label">上一章</span>
             <span class="pager-title">← 12 综合工程实战项目演练</span>
           </a>
-          <a href="index.html#download" class="pager-btn next" style="background: rgba(255, 255, 255, 0.05); border-color: rgba(255, 255, 255, 0.15);">
-            <span class="pager-label" style="color:var(--apple-blue);">立即下载使用</span>
-            <span class="pager-title" style="color:#fff;">获取 TzdTools v0.2.11 安装包</span>
+          <a href="#ch14" class="pager-btn next">
+            <span class="pager-label">下一章</span>
+            <span class="pager-title">14 @JitToGpu、GPU 断点与多返回 →</span>
+          </a>
+        </div>
+      </article>
+
+      <!-- CHAPTER 14 -->
+      <article class="wiki-article" id="ch14">
+        <div class="wiki-ch-header">
+          <span class="wiki-ch-pill">CHAPTER 14 · GPU JIT &amp; MULTI-RETURN (v0.3.0)</span>
+          <h1>@JitToGpu CUDA JIT、GPU 断点调试与多返回值解构</h1>
+          <div class="wiki-article-meta">
+            <span>预计阅读时间：10 分钟</span>
+            <span>•</span>
+            <span>适用版本：v0.3.0</span>
+            <span>•</span>
+            <span>主题：NVRTC JIT · debugCuKernel · ret (...)</span>
+          </div>
+        </div>
+
+        <p><strong>TzdTools v0.3.0</strong> 引入了面向异构计算的 <code>@JitToGpu</code> CUDA/NVRTC 实时编译引擎、零开销 GPU 断点调试器以及跨 CPU/GPU 的多返回值元组解构语法，无需手写任何 <code>.cu</code> 胶水代码即可将 Tzd 函数部署至 NVIDIA GPU 并行执行。</p>
+
+        <h2>14.1 @JitToGpu 编译管线与调用语法</h2>
+        <p>标记了 <code>@JitToGpu</code> 的函数在首次调用时，会由 <code>TzdGpuJit</code> 将 AST 降维生成 CUDA C++ 源码，经 NVRTC 编译为 PTX 并通过 <code>cuModuleLoadDataEx</code> 加载缓存。支持显式 <code>&lt;&lt;&lt;grid: G, block: B&gt;&gt;&gt;</code> 启动与自动分派调用。</p>
+
+        <div class="code-block-wrapper">
+          <div class="code-block-header">
+            <span class="code-lang">tzd · @JitToGpu &amp; gpu.inject</span>
+            <button class="btn-copy-snippet">复制</button>
+          </div>
+          <pre><code>@JitToGpu
+fun gpu_scale_add(x: f32, y: f32) -> f32 {
+    return x * 2.0 + y;
+}
+
+@JitToGpu
+fun apply_injected(gpu, a: f32[], b: f32[]) -> f32 {
+    var i = gpu.global_id();
+    return gpu_scale_add(a[i], b[i]) + gpu.cfg.bias;
+}
+
+fun main() {
+    gpu.inject("cfg", { "bias": 1.5 });
+    var out = apply_injected&lt;&lt;&lt;grid: 1, block: 64&gt;&gt;&gt;([1.0, 2.0], [10.0, 20.0]);
+    print("out[0]=" + toString(out[0]));
+}</code></pre>
+        </div>
+
+        <h2>14.2 底层核心原理与性能优化</h2>
+        <ul>
+          <li><strong>延迟编译注入 (<code>GpuDeferredCompileException</code>)</strong>：当核函数引用 <code>gpu.inject</code> 注入的变量或 <code>Class</code> 实例时，首次编译推迟至运行时获取实际字段布局后生成结构化上下文 <code>__TzdGpuInjCtx</code>，并在设备函数调用链间自动透传。</li>
+          <li><strong>显存池与批量传参</strong>：<code>m_devPool</code> 复用设备端显存，结合 <code>ScalarSlot[64]</code> 与 <code>thread_local</code> staging 缓冲区消除高频 <code>cuMemAlloc</code> 开销。</li>
+          <li><strong>无锁 <code>gpu.call_cpu</code> 桥接</strong>：核函数可通过无锁 Device-to-Host 队列异步回调宿主 CPU 函数，同时支持设备端 <code>print</code> 输出。</li>
+          <li><strong>严格 GPU 隔离与 CPU 风格异常</strong>：编译期拒绝在 <code>@JitToGpu</code> 中调用未标记的普通 CPU 函数或非内建对象方法，并通过 <code>failAt</code> 抛出与 CPU 端一致的带源行列号 <code>TzdRuntimeException</code> 堆栈。</li>
+        </ul>
+
+        <h2>14.3 零开销 GPU 断点调试 (debugCuKernel)</h2>
+        <p>在 VS Code <code>tzdlang-0.3.0.vsix</code> 中对 <code>@JitToGpu</code> 函数行号设置断点后，调试器通过 <code>debugCuKernel</code> 在命中断点时精确捕获线程寄存器与局部变量；<strong>当未设置断点时，核函数以原生全速路径执行，零额外性能损耗。</strong></p>
+
+        <h2>14.4 多返回值与元组解构 (CPU &amp; GPU)</h2>
+        <p>支持在函数中使用 <code>ret (a, b, c);</code> 一次返回多个值，并在调用端使用 <code>(x, y, z) = fn();</code> 直接解构赋值。CPU 端以轻量元组返回，GPU 端自动生成结构体打包返回。</p>
+
+        <div class="code-block-wrapper">
+          <div class="code-block-header">
+            <span class="code-lang">tzd · Multi-Return</span>
+            <button class="btn-copy-snippet">复制</button>
+          </div>
+          <pre><code>fun div_mod(a: int, b: int) {
+    ret (a / b, a % b);
+}
+
+fun main() {
+    (q, r) = div_mod(29, 5);
+    print("q=" + toString(q) + ", r=" + toString(r));
+}</code></pre>
+        </div>
+
+        <div class="callout callout-important">
+          <div class="callout-title">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 14 14"></polyline></svg>
+            <span>深入原理与 C/C++ SDK API</span>
+          </div>
+          <p>更多关于 <code>tzd_gpu_*</code> C/C++ SDK 接口与完整原理图解，请参阅仓库文档：<a href="https://github.com/tzdwindows/TzdLanguage/blob/master/wiki/Gpu-Jit-and-MultiReturn-zh.md" target="_blank" style="color:var(--accent); font-weight:600;">Gpu-Jit-and-MultiReturn-zh.md</a>。</p>
+        </div>
+
+        <div class="chapter-pager">
+          <a href="#ch13" class="pager-btn">
+            <span class="pager-label">上一章</span>
+            <span class="pager-title">← 13 AOT 原生机器码编译器</span>
+          </a>
+          <a href="index.html#download" class="pager-btn next">
+            <span class="pager-label">立即下载使用</span>
+            <span class="pager-title">获取 TzdTools v0.3.0 安装包 →</span>
           </a>
         </div>
       </article>
 
     </main>
 
-    <!-- Right Sticky Table of Contents (Apple Sliding Pill Track) -->
+    <!-- Right Sticky Table of Contents -->
     <aside class="wiki-toc-wrapper">
       <div class="toc-title">
         <svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
@@ -1339,6 +1441,7 @@ tzd --build app.tzd -o debug_app.exe -O0</code></pre>
           <li class="toc-item"><a href="#ch11">11. 虚拟机底层机理与调优</a></li>
           <li class="toc-item"><a href="#ch12">12. 综合工程实战项目演练</a></li>
           <li class="toc-item"><a href="#ch13">13. AOT 原生机器码编译器</a></li>
+          <li class="toc-item"><a href="#ch14">14. @JitToGpu、断点与多返回</a></li>
         </ul>
       </div>
     </aside>

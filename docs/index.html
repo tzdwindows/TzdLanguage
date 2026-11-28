@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TzdLang — 为极致性能与智能计算而生的现代系统级语言</title>
   <meta name="description" content="TzdLang v0.3.0：融合静态强类型、LLVM CPU JIT 与 @JitToGpu CUDA/NVRTC GPU JIT 编译、零开销 GPU 断点调试、多返回值解构与 LibTorch 深度学习原生内核。">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg viewBox='0 0 32 32' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Crect width='32' height='32' rx='8' fill='%23141413'/%3E%3Cpath d='M8 9.5H24' stroke='%23FAF9F5' stroke-width='2.5' stroke-linecap='round'/%3E%3Cpath d='M16 9.5V23.5' stroke='%23FAF9F5' stroke-width='2.5' stroke-linecap='round'/%3E%3Cpath d='M11.5 16.5L16 23.5L20.5 16.5' stroke='%23D97757' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='24' cy='9.5' r='2.2' fill='%23D97757'/%3E%3C/svg%3E">
 
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -18,13 +19,13 @@
   <header class="site-header">
     <div class="header-inner">
       <a href="#hero" class="brand-link">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3L3 7.5l9 4.5 9-4.5L12 3z"/>
-            <path d="M3 16.5l9 4.5 9-4.5"/>
-            <path d="M3 12l9 4.5 9-4.5"/>
-          </svg>
-        </span>
+        <svg class="brand-logo-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#141413"/>
+          <path d="M8 9.5H24" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round"/>
+          <path d="M16 9.5V23.5" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round"/>
+          <path d="M11.5 16.5L16 23.5L20.5 16.5" stroke="#D97757" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="24" cy="9.5" r="2.2" fill="#D97757"/>
+        </svg>
         <span class="brand-name">TzdLang</span>
         <span class="version-pill">v0.3.0</span>
       </a>
@@ -73,7 +74,7 @@
     <!-- Hero Section -->
     <section class="hero-section" id="hero">
       <div class="container">
-        <div class="hero-header">
+        <div class="hero-header" data-reveal>
           <a href="https://github.com/tzdwindows/TzdLanguage/releases/tag/v0.3.0" target="_blank" rel="noopener noreferrer" class="hero-badge">
             <span class="badge-dot"></span>
             <span>TzdTools v0.3.0 已发布 · @JitToGpu CUDA JIT · 零开销 GPU 断点 · 多返回值解构</span>
@@ -99,8 +100,8 @@
           </div>
         </div>
 
-        <!-- Claude-inspired Interactive Code & Execution Showcase -->
-        <div class="showcase-shell">
+        <!-- Interactive Code & Execution Showcase -->
+        <div class="showcase-shell" data-reveal>
           <div class="showcase-toolbar">
             <div class="showcase-tabs" role="tablist" aria-label="代码场景示例">
               <button class="showcase-tab active" data-showcase="gpu_jit" role="tab" aria-selected="true">@JitToGpu CUDA JIT</button>
@@ -138,7 +139,7 @@
     <!-- Editorial Metrics Strip -->
     <section class="metrics-band" aria-label="核心性能指标">
       <div class="container">
-        <div class="metrics-grid">
+        <div class="metrics-grid" data-reveal>
           <div class="metric-item">
             <div class="metric-val">48<span>B</span></div>
             <div class="metric-desc">TzdValue 动态压缩最小占用（DPC 缩减超 92%）</div>
@@ -159,95 +160,93 @@
       </div>
     </section>
 
-    <!-- Architecture & Core Pillars -->
+    <!-- Claude-style Alternating Editorial Architecture Splits -->
     <section class="section-block" id="architecture">
       <div class="container">
-        <div class="section-head">
-          <div class="section-eyebrow">Architecture &amp; v0.3.0</div>
+        <div class="section-head" data-reveal>
+          <div class="section-eyebrow">Architecture · v0.3.0</div>
           <h2 class="section-title">一套语言，打通系统级 CPU 与 CUDA GPU 异构计算</h2>
           <p class="section-lead">
-            TzdLang 不仅关注执行速度，更关注工程确定性与开发体验——从源码编写、零开销断点调试到 C/C++ 与 Java 生态互操作，全部开箱即用。
+            告别在 Python、C++ 与 CUDA 之间来回切换的语言割裂。TzdLang 将异构 JIT 编译、零开销断点调试与极致内存布局融为一体。
           </p>
         </div>
 
-        <div class="pillars-grid">
-          <article class="pillar-card">
-            <div class="pillar-icon">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>
-              </svg>
+        <div class="editorial-splits">
+          <!-- Split 1: @JitToGpu -->
+          <div class="split-feature" data-reveal>
+            <div class="split-copy">
+              <span class="split-tag">@JitToGpu · NVRTC JIT</span>
+              <h3 class="split-title">把常规函数直接编译为 CUDA 核函数</h3>
+              <p class="split-desc">
+                只需在函数上方添加 <code>@JitToGpu</code> 注解，运行时即通过 NVRTC 将 AST 实时降维为 CUDA PTX 并缓存，支持显式 <code>&lt;&lt;&lt;grid, block&gt;&gt;&gt;</code> 与自动分派两种调用方式。
+              </p>
+              <ul class="split-bullets">
+                <li><strong>延迟编译注入：</strong><code>gpu.inject</code> 支持标量、数组、Map 与 Class 实例，通过 <code>__TzdGpuInjCtx</code> 跨设备函数自动透传。</li>
+                <li><strong>显存池与零拷贝：</strong>内置 <code>m_devPool</code> 显存池与 <code>ScalarSlot[64]</code> 批量传参，避免频繁分配开销。</li>
+                <li><strong>异步宿主回调：</strong><code>gpu.call_cpu</code> 基于无锁队列在核函数执行期间安全调用 CPU 函数。</li>
+              </ul>
             </div>
-            <h3 class="pillar-title">@JitToGpu CUDA JIT 引擎</h3>
-            <p class="pillar-text">
-              将注解函数实时编译为 CUDA PTX 并通过 <code>&lt;&lt;&lt;grid, block&gt;&gt;&gt;</code> 或自动分派执行。支持延迟编译 <code>gpu.inject</code>、设备函数互调、显存池复用与 <code>gpu.call_cpu</code> 异步桥接。
-            </p>
-            <div class="pillar-tag">NVRTC · m_devPool · ScalarSlot[64]</div>
-          </article>
+            <div class="split-visual">
+              <pre><code data-highlight>@JitToGpu
+fun apply_injected(gpu, x: f32[]) -> f32 {
+    var i = gpu.global_id();
+    return x[i] * gpu.cfg.gain + gpu.lut[i];
+}
 
-          <article class="pillar-card">
-            <div class="pillar-icon">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4"/>
-              </svg>
+// 注入配置与查表数组，自动延迟编译
+gpu.inject("cfg", { "gain": 2.0 });
+gpu.inject("lut", [100.0, 200.0, 300.0]);
+var out = apply_injected<<<grid: 1, block: 64>>>(arr);</code></pre>
             </div>
-            <h3 class="pillar-title">零开销 GPU 断点调试</h3>
-            <p class="pillar-text">
-              通过 <code>debugCuKernel</code> 在命中断点时精确捕获线程局部状态；无断点时保持原生全速运行。编译期严格隔离非法 CPU 调用并输出与 CPU 一致的源码行列号堆栈。
-            </p>
-            <div class="pillar-tag">DAP Debugger · TzdRuntimeException</div>
-          </article>
+          </div>
 
-          <article class="pillar-card">
-            <div class="pillar-icon">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/>
-              </svg>
+          <!-- Split 2: Zero-Overhead GPU Breakpoints & Multi-Return -->
+          <div class="split-feature reverse" data-reveal>
+            <div class="split-copy">
+              <span class="split-tag">debugCuKernel · ret (...)</span>
+              <h3 class="split-title">零开销 GPU 断点调试与多返回值解构</h3>
+              <p class="split-desc">
+                依托 <code>debugCuKernel</code> 与 VS Code DAP 调试器，在无断点时 GPU 内核保持原生全速；命中断点时精确捕获线程局部变量，编译错误输出与 CPU 端完全一致的源码行列号堆栈。
+              </p>
+              <ul class="split-bullets">
+                <li><strong>多返回值语法：</strong>使用 <code>ret (a, b, c);</code> 返回多个参数，调用端直接 <code>(x, y, z) = fn();</code> 解构，CPU 与 GPU 双端通用。</li>
+                <li><strong>严格隔离校验：</strong>编译期拒绝 <code>@JitToGpu</code> 中非法调用 CPU 函数，精确定位 <code>TzdRuntimeException</code>。</li>
+              </ul>
             </div>
-            <h3 class="pillar-title">多返回值与元组解构</h3>
-            <p class="pillar-text">
-              原生支持 <code>ret (a, b, c);</code> 多参数返回与 <code>(x, y, z) = fn();</code> 接收端直接解构，在 CPU 端与 GPU 端统一适用，彻底告别冗余包装类。
-            </p>
-            <div class="pillar-tag">ret (...) · Destructuring</div>
-          </article>
+            <div class="split-visual">
+              <pre><code data-highlight>fun stats(arr: f32[]) {
+    var lo = arr[0]; var hi = arr[0];
+    // ...
+    ret (lo, hi);
+}
 
-          <article class="pillar-card">
-            <div class="pillar-icon">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
-              </svg>
+// CPU 与 GPU 端均可直接元组解构
+(minVal, maxVal) = stats([3.0, 1.0, 9.0]);
+print("min=" + toString(minVal) + ", max=" + toString(maxVal));</code></pre>
             </div>
-            <h3 class="pillar-title">DPC 动态内存压缩与 GC</h3>
-            <p class="pillar-text">
-              Dynamic Payload Compression 将 <code>TzdValue</code> 基础占用从 608 字节压缩至 48 字节，配合写时解压与 SATB 并发垃圾回收，兼顾高吞吐与低内存驻留。
-            </p>
-            <div class="pillar-tag">48B Value · Copy-on-Write · SATB GC</div>
-          </article>
+          </div>
 
-          <article class="pillar-card">
-            <div class="pillar-icon">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
-              </svg>
+          <!-- Split 3: DPC Memory Compression & SDK / IDE -->
+          <div class="split-feature" data-reveal>
+            <div class="split-copy">
+              <span class="split-tag">DPC 48B · SDK &amp; VS Code v0.3.0</span>
+              <h3 class="split-title">极限内存压缩与全栈工程生态</h3>
+              <p class="split-desc">
+                Dynamic Payload Compression 将 <code>TzdValue</code> 基础占用从 608 字节压缩至仅 48 字节，配合全套原生系统模块与全面升级的 VS Code 智能感知扩展，胜任高并发工业场景。
+              </p>
+              <ul class="split-bullets">
+                <li><strong>原生系统模块：</strong><code>Hardware</code>、<code>Benchmark</code>、<code>Encoding</code>、<code>ByteBuffer</code> 与 <code>LibTorch</code> 开箱即用。</li>
+                <li><strong>C/C++ &amp; Java 互操作：</strong><code>tzd.h</code> 新增 <code>tzd_gpu_*</code> API，配合 <code>tzd_tni.h</code> 与 <code>tzd-java-sdk.jar</code> 无缝嵌入宿主。</li>
+                <li><strong>VS Code 扩展 v0.3.0：</strong>IDEA 级上下文感知 LSP、本地函数文档悬浮与智能补全。</li>
+              </ul>
             </div>
-            <h3 class="pillar-title">原生系统模块与 C/Java SDK</h3>
-            <p class="pillar-text">
-              内置 <code>Hardware</code>、<code>Benchmark</code>、<code>Encoding</code>、<code>ByteBuffer</code> 与 <code>LibTorch</code>，并提供 <code>tzd_gpu_*</code> C/C++ API、TNI 原生接口与 <code>tzd-java-sdk.jar</code>。
-            </p>
-            <div class="pillar-tag">tzd.h · tzd.hpp · tzd_tni.h · JNI</div>
-          </article>
-
-          <article class="pillar-card">
-            <div class="pillar-icon">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>
-              </svg>
+            <div class="split-visual-light">
+              <div class="mini-spec-row"><span>TzdValue DPC 压缩占用</span><strong>608 B → 48 B (-92%)</strong></div>
+              <div class="mini-spec-row"><span>垃圾回收机制</span><strong>SATB 并发标记 + 写时解压</strong></div>
+              <div class="mini-spec-row"><span>C/C++ 嵌入接口</span><strong>tzd_gpu_* · GpuContext RAII</strong></div>
+              <div class="mini-spec-row"><span>VS Code 扩展协议</span><strong>LSP + DAP (tzdlang-0.3.0.vsix)</strong></div>
             </div>
-            <h3 class="pillar-title">VS Code v0.3.0 智能感知</h3>
-            <p class="pillar-text">
-              官方扩展全面升级：支持全部新语法高亮、IDEA 级上下文感知 LSP、本地函数文档悬浮提示、智能代码补全以及 CPU/GPU 联合断点调试。
-            </p>
-            <div class="pillar-tag">tzdlang-0.3.0.vsix · LSP + DAP</div>
-          </article>
+          </div>
         </div>
       </div>
     </section>
@@ -255,7 +254,7 @@
     <!-- Interactive Syntax Workbench -->
     <section class="section-block alt-bg" id="workbench">
       <div class="container">
-        <div class="section-head">
+        <div class="section-head" data-reveal>
           <div class="section-eyebrow">Syntax Workbench</div>
           <h2 class="section-title">清晰、直觉且富有表达力的语法体系</h2>
           <p class="section-lead">
@@ -263,7 +262,7 @@
           </p>
         </div>
 
-        <div class="workbench-box">
+        <div class="workbench-box" data-reveal>
           <aside class="workbench-sidebar" aria-label="语法主题列表">
             <div class="wb-group-label">基础与类型</div>
             <button class="wb-item active" data-wb="variables">变量与类型系统</button>
@@ -297,7 +296,7 @@
     <!-- Benchmarks -->
     <section class="section-block" id="benchmarks">
       <div class="container">
-        <div class="section-head">
+        <div class="section-head" data-reveal>
           <div class="section-eyebrow">Performance Benchmarks</div>
           <h2 class="section-title">经受真实计算负载检验的吞吐与内存效率</h2>
           <p class="section-lead">
@@ -305,7 +304,7 @@
           </p>
         </div>
 
-        <div class="bench-grid">
+        <div class="bench-grid" data-reveal>
           <div class="bench-card">
             <h3 class="bench-card-title">密集递归与函数调用吞吐（越短越好）</h3>
             <p class="bench-card-sub">Fibonacci(38) &amp; 千万次热循环内联基准（相对耗时）</p>
@@ -348,7 +347,7 @@
     <!-- Download & Distribution Center (v0.3.0) -->
     <section class="section-block alt-bg" id="download">
       <div class="container">
-        <div class="section-head">
+        <div class="section-head" data-reveal>
           <div class="section-eyebrow">Downloads · v0.3.0</div>
           <h2 class="section-title">选择适合你工作流的 TzdTools v0.3.0 发行版</h2>
           <p class="section-lead">
@@ -356,7 +355,7 @@
           </p>
         </div>
 
-        <div class="download-grid">
+        <div class="download-grid" data-reveal>
           <div class="dl-card featured">
             <div class="dl-top">
               <span class="dl-badge accent">推荐 · GPU 旗舰版</span>
@@ -427,13 +426,13 @@
       <div class="footer-grid">
         <div>
           <a href="#hero" class="brand-link">
-            <span class="brand-mark" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 3L3 7.5l9 4.5 9-4.5L12 3z"/>
-                <path d="M3 16.5l9 4.5 9-4.5"/>
-                <path d="M3 12l9 4.5 9-4.5"/>
-              </svg>
-            </span>
+            <svg class="brand-logo-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="#141413"/>
+              <path d="M8 9.5H24" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round"/>
+              <path d="M16 9.5V23.5" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round"/>
+              <path d="M11.5 16.5L16 23.5L20.5 16.5" stroke="#D97757" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="24" cy="9.5" r="2.2" fill="#D97757"/>
+            </svg>
             <span class="brand-name">TzdLang</span>
           </a>
           <p class="footer-brand-desc">
