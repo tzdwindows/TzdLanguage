@@ -6,10 +6,11 @@
   <title>TzdLang 交互式语法学习与语言全景指南 — Docs & Interactive Tour</title>
   <meta name="description" content="TzdLang 官方交互式学习指南：全面覆盖语法体系、多语言横向对比（C++/Rust/Python）、LibTorch 原生张量计算与多层 JIT 编译执行模型。">
 
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg viewBox='0 0 32 32' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Crect width='32' height='32' rx='8' fill='%23141413'/%3E%3Cpath d='M8 9.5H24' stroke='%23FAF9F5' stroke-width='2.5' stroke-linecap='round'/%3E%3Cpath d='M16 9.5V23.5' stroke='%23FAF9F5' stroke-width='2.5' stroke-linecap='round'/%3E%3Cpath d='M11.5 16.5L16 23.5L20.5 16.5' stroke='%23D97757' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='24' cy='9.5' r='2.2' fill='%23D97757'/%3E%3C/svg%3E">
   <!-- Fonts -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&family=Noto+Serif+SC:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 
   <!-- Lucide Icons -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -19,21 +20,19 @@
 </head>
 <body>
 
-  <!-- Ambient Depth Lights (Cyan + Indigo) -->
-  <div class="ambient-glow-wrapper" aria-hidden="true">
-    <div class="ambient-light-teal"></div>
-    <div class="ambient-light-indigo"></div>
-  </div>
-
-  <!-- Sticky Top Navigation (60px) -->
+  <!-- Sticky Top Navigation (62px) -->
   <header class="tour-header">
     <div class="header-left">
       <a href="index.html" class="brand-wrapper" title="返回官网首页">
-        <div class="brand-icon">
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-        </div>
+        <svg class="brand-logo-svg" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <rect width="32" height="32" rx="8" fill="#141413"/>
+          <path d="M8 9.5H24" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round"/>
+          <path d="M16 9.5V23.5" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round"/>
+          <path d="M11.5 16.5L16 23.5L20.5 16.5" stroke="#D97757" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="24" cy="9.5" r="2.2" fill="#D97757"/>
+        </svg>
         <span class="brand-name">TzdLang</span>
-        <span class="version-badge">v1.0</span>
+        <span class="version-badge">v0.3.0</span>
       </a>
 
       <nav class="breadcrumb-nav">
@@ -59,13 +58,13 @@
       <button class="mobile-search-btn" id="mobile-search-btn" aria-label="搜索语法章节" title="搜索 (⌘K)">
         <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
       </button>
-      <a href="wiki.html" class="btn-github btn-back-home" style="font-size:0.8rem; background:transparent; color:#34D399;">
+      <a href="wiki.html" class="btn-github btn-back-home">
         <span>Wiki 知识库</span>
       </a>
-      <a href="index.html#download" class="btn-github btn-back-home" style="font-size:0.8rem; background:transparent; color:#38BDF8;">
-        <span>下载安装</span>
+      <a href="index.html#download" class="btn-github btn-back-home btn-dark-pill">
+        <span>下载 v0.3.0</span>
       </a>
-      <a href="index.html" class="btn-github btn-back-home" style="font-size:0.8rem; background:transparent;">
+      <a href="index.html" class="btn-github btn-back-home">
         <span>官网主页</span>
       </a>
       <a href="https://github.com/tzdwindows/TzdLanguage" target="_blank" rel="noopener noreferrer" class="btn-github">
@@ -217,7 +216,7 @@
             <span class="status-dot"></span>
             <span>TzdVM Status: Ready</span>
           </div>
-          <span style="font-family:var(--font-mono); font-size:0.7rem; color:#52525A;">x86_64 JIT Target</span>
+          <span style="font-family:var(--font-mono); font-size:0.7rem; color:#8E8B82;">x86_64 JIT Target</span>
         </div>
         <pre class="terminal-screen" id="terminal-screen"></pre>
       </div>
