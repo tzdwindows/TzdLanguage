@@ -12,8 +12,8 @@ import urllib.request
 import urllib.parse
 import urllib.error
 
-TAG = "v0.2.14"
-RELEASE_NAME = "TzdTools v0.2.14 - 极致动态内存压缩、全套原生系统模块 (Hardware/Benchmark/Encoding/ByteBuffer) 与双架构发行版"
+TAG = "v0.3.0"
+RELEASE_NAME = "TzdTools v0.3.0 - @JitToGpu CUDA/NVRTC JIT 编译、GPU 调试断点、多返回值解构与 VS Code 智能感知全面升级"
 REPO_OWNER = "tzdwindows"
 REPO_NAME = "TzdLanguage"
 PROXY_CANDIDATES = [
@@ -85,40 +85,41 @@ except urllib.error.HTTPError as e:
     if e.code == 404:
         print(f"  -> Release {TAG} does not exist yet. Creating...")
         create_url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases"
-        body_text = """## 🚀 TzdTools v0.2.14 发布说明
+        body_text = """## 🚀 TzdTools v0.3.0 发布说明
 
 ### 💎 核心亮点
 
-1. **TzdValue 内存对象极致动态压缩 (Dynamic Payload Compression, DPC)**：
-   - 彻底优化值对象结构，基础内存占用从 608 字节极致压缩至仅 48 字节（**缩减超 92%**），突破理论内存布局极限
-   - 引入动态压缩引擎：空闲字段紧凑化、标量/布尔就地存储、实例动态解包与按需写时解压（Copy-On-Write Decompression）
-   - 引入动态压缩生命周期事件与对象观测探针机制（`tzd_ti_set_compression_event_callback`），全透明监控压缩前后对象与堆内存变化
+1. **`@JitToGpu` CUDA/NVRTC GPU JIT 编译引擎**：
+   - 原生支持 `@JitToGpu` 注解，将 Tzd 函数实时编译为 CUDA PTX 并通过 `<<<grid: G, block: B>>>` 或自动调度在 GPU 上并行执行
+   - 支持 GPU 端调用其他 `@JitToGpu` 设备函数、`gpu.math.*` 数学库、循环与分支控制、批量 `Map` 返回
+   - 支持 `gpu.inject` 注入标量、数组、`Map` 与 `Class` 实例（基于延迟编译 `GpuDeferredCompileException` 与 `__TzdGpuInjCtx` 跨函数透传）
+   - 支持 `gpu.call_cpu`（基于无锁 Device-to-Host 队列异步回调宿主 CPU 函数）及设备端 `print` 输出
+   - 严格 GPU 隔离与 CPU 风格异常堆栈：编译期拒绝非法 CPU 调用/对象方法，并输出带源行列号的 `TzdRuntimeException` 堆栈
+   - 性能优化：`m_devPool` 显存池复用、`ScalarSlot[64]` 批量传参及 `thread_local` staging 缓冲区
 
-2. **全套工业级原生系统模块 (Native Built-in Modules)**：
-   - **`Hardware` 模块**：CPU 品牌型号识别、物理/逻辑核心数检测、AVX2/AVX512 指令集支持检测、物理内存总量/进程物理内存与虚拟内存实时监控、GPU 设备数量与显存监控
-   - **`Benchmark` 模块**：纳秒级高精度计时（`Benchmark.nanoTime()`）、微秒计时、自动化代码块耗时基准评测（`Benchmark.measure`）
-   - **`Encoding` 模块**：高效 Base64 编解码、Hex 十六进制编解码、CRC-32 与 Adler-32 校验和快速计算
-   - **`ByteBuffer` 模块**：高性能直接堆外字节缓冲区，提供对 I8/I16/I32/I64/Float/Double 及 UTF-8 字符串的原生读写，支持游标定位、切片与容量管理
+2. **零开销 GPU 断点调试 (`debugCuKernel`)**：
+   - 调试器全面支持 `@JitToGpu` 内核断点命中与线程寄存器/局部变量状态检查
+   - 无断点时零额外开销，不影响 GPU 核函数正常执行速度
 
-3. **类 JNI 原生接口 TNI 与官方 Java 绑定全面升级**：
-   - TNI 导出直接字节缓冲区操作（`NewDirectByteBuffer`, `GetDirectBufferAddress`, `GetDirectBufferCapacity`）与全局/局部引用管理
-   - 官方 Java 绑定 `tzd-java-sdk.jar` 全面升级，支持从 Java 访问 `Hardware` 硬件信息、`Benchmark` 高精度纳秒计时器、类热重载（`retransformClass`）及直接字节流互操作
+3. **多返回值与元组解构语法（CPU & GPU 双端支持）**：
+   - 新增 `ret (a, b, c);` 多返回值写法与 `(x, y, z) = fn();` 接收端直接解构语法
+   - CPU 端与 `@JitToGpu` GPU 端全面打通
 
-4. **双架构发行版（GPU 完整版 + CPU 纯享版）**：
-   - **GPU 旗舰版** (`TzdTools_Setup_v0.2.14.exe`)：内置全套 CUDA 12.6 与 LibTorch 深度学习运行时，开箱即用支持多卡 GPU 神经网络训练与推理、NTT 大数运算
-   - **CPU 纯享版** (`TzdTools_Setup_v0.2.14_CPU.exe`)：极致轻量（~80 MB 安装包），免去 Gigabytes 级别的 CUDA 依赖，极速下载安装，专为 CPU 运算与标准脚本开发打造
+4. **C/C++ SDK GPU 扩展 API (`tzd_gpu_*`)**：
+   - `tzd.h` / `tzd.hpp` 新增 `tzd_gpu_*` 原生接口与 `GpuContext` RAII 封装，方便宿主程序直接集成 GPU JIT 能力
 
-5. **标准化轻量 SDK 与 VS Code 生态**：
-   - 便携 SDK 压缩包 `TzdSDK-v0.2.14-windows-x64.zip`：包含 C/C++ 核心头文件、导入库 `tzd.lib`、动态库 `tzd.dll`、Java SDK `tzd-java-sdk.jar` 及许可证
-   - 官方 VS Code 扩展 `tzdlang-0.2.21.vsix`：语法高亮、LSP 代码补全与 DAP 调试器支持
+5. **VS Code 官方插件 `tzdlang-0.3.0.vsix` 全面重构升级**：
+   - 完整支持 `@JitToGpu`、`<<<grid, block>>>`、多返回值等全部新语法高亮
+   - 升级 IDEA 级别上下文感知 LSP 引擎、本地函数文档悬浮系统与智能代码补全
+   - 升级 DAP 调试器协议，支持 CPU/GPU 联合断点调试
 
 ---
 
 ### 📦 资产列表 (Release Assets)
-- **TzdTools_Setup_v0.2.14.exe**：包含全套 CUDA 12.6 运行库、LibTorch GPU 运行时、编译器的 Windows 完整安装包 (~1.4 GB)
-- **TzdTools_Setup_v0.2.14_CPU.exe**：轻量级 CPU 纯享版 Windows 安装包 (~80 MB)
-- **TzdSDK-v0.2.14-windows-x64.zip**：面向 C/C++ 及 Java 开发者的高性能轻量 SDK (头文件、`tzd.lib`、`tzd.dll`、`tzd-java-sdk.jar`)
-- **tzdlang-0.2.21.vsix**：VS Code 官方语言扩展（语法高亮、LSP 智能感知、DAP 调试器）
+- **TzdTools_Setup_v0.3.0.exe**：包含全套 CUDA 12.6 运行库、LibTorch GPU 运行时、编译器的 Windows 完整安装包 (~1.4 GB)
+- **TzdTools_Setup_v0.3.0_CPU.exe**：轻量级 CPU 纯享版 Windows 安装包 (~80 MB)
+- **TzdSDK-v0.3.0-windows-x64.zip**：面向 C/C++ 及 Java 开发者的高性能轻量 SDK (头文件、`tzd.lib`、`tzd.dll`、`tzd-java-sdk.jar`)
+- **tzdlang-0.3.0.vsix**：VS Code 官方语言扩展（语法高亮、LSP 智能感知、DAP 调试器）
 """
         payload = json.dumps({
             "tag_name": TAG,
@@ -142,23 +143,23 @@ existing_assets = {a["name"]: a for a in release.get("assets", [])}
 
 assets = [
     {
-        "name": "tzdlang-0.2.21.vsix",
-        "path": os.path.join(REPO_ROOT, "dist", "tzdlang-0.2.21.vsix"),
+        "name": "tzdlang-0.3.0.vsix",
+        "path": os.path.join(REPO_ROOT, "dist", "tzdlang-0.3.0.vsix"),
         "type": "application/octet-stream"
     },
     {
-        "name": "TzdSDK-v0.2.14-windows-x64.zip",
-        "path": os.path.join(REPO_ROOT, "dist", "TzdSDK-v0.2.14-windows-x64.zip"),
+        "name": "TzdSDK-v0.3.0-windows-x64.zip",
+        "path": os.path.join(REPO_ROOT, "dist", "TzdSDK-v0.3.0-windows-x64.zip"),
         "type": "application/zip"
     },
     {
-        "name": "TzdTools_Setup_v0.2.14.exe",
-        "path": os.path.join(REPO_ROOT, "dist", "TzdTools_Setup_v0.2.14.exe"),
+        "name": "TzdTools_Setup_v0.3.0.exe",
+        "path": os.path.join(REPO_ROOT, "dist", "TzdTools_Setup_v0.3.0.exe"),
         "type": "application/vnd.microsoft.portable-executable"
     },
     {
-        "name": "TzdTools_Setup_v0.2.14_CPU.exe",
-        "path": os.path.join(REPO_ROOT, "dist", "TzdTools_Setup_v0.2.14_CPU.exe"),
+        "name": "TzdTools_Setup_v0.3.0_CPU.exe",
+        "path": os.path.join(REPO_ROOT, "dist", "TzdTools_Setup_v0.3.0_CPU.exe"),
         "type": "application/vnd.microsoft.portable-executable"
     }
 ]
