@@ -77,6 +77,15 @@ export default class TzdLangListener extends antlr4.tree.ParseTreeListener {
 	}
 
 
+	// Enter a parse tree produced by TzdLangParser#TupleUnpackStmt.
+	enterTupleUnpackStmt(ctx) {
+	}
+
+	// Exit a parse tree produced by TzdLangParser#TupleUnpackStmt.
+	exitTupleUnpackStmt(ctx) {
+	}
+
+
 	// Enter a parse tree produced by TzdLangParser#VarDeclStmt.
 	enterVarDeclStmt(ctx) {
 	}
@@ -128,6 +137,15 @@ export default class TzdLangListener extends antlr4.tree.ParseTreeListener {
 
 	// Exit a parse tree produced by TzdLangParser#ForStmt.
 	exitForStmt(ctx) {
+	}
+
+
+	// Enter a parse tree produced by TzdLangParser#ForEachStmt.
+	enterForEachStmt(ctx) {
+	}
+
+	// Exit a parse tree produced by TzdLangParser#ForEachStmt.
+	exitForEachStmt(ctx) {
 	}
 
 
@@ -410,6 +428,15 @@ export default class TzdLangListener extends antlr4.tree.ParseTreeListener {
 	}
 
 
+	// Enter a parse tree produced by TzdLangParser#forEachInit.
+	enterForEachInit(ctx) {
+	}
+
+	// Exit a parse tree produced by TzdLangParser#forEachInit.
+	exitForEachInit(ctx) {
+	}
+
+
 	// Enter a parse tree produced by TzdLangParser#importStatement.
 	enterImportStatement(ctx) {
 	}
@@ -671,6 +698,15 @@ export default class TzdLangListener extends antlr4.tree.ParseTreeListener {
 	}
 
 
+	// Enter a parse tree produced by TzdLangParser#GpuLaunchExpr.
+	enterGpuLaunchExpr(ctx) {
+	}
+
+	// Exit a parse tree produced by TzdLangParser#GpuLaunchExpr.
+	exitGpuLaunchExpr(ctx) {
+	}
+
+
 	// Enter a parse tree produced by TzdLangParser#LambdaExpr.
 	enterLambdaExpr(ctx) {
 	}
@@ -722,6 +758,15 @@ export default class TzdLangListener extends antlr4.tree.ParseTreeListener {
 
 	// Exit a parse tree produced by TzdLangParser#NewExpr.
 	exitNewExpr(ctx) {
+	}
+
+
+	// Enter a parse tree produced by TzdLangParser#TupleLiteralExpr.
+	enterTupleLiteralExpr(ctx) {
+	}
+
+	// Exit a parse tree produced by TzdLangParser#TupleLiteralExpr.
+	exitTupleLiteralExpr(ctx) {
 	}
 
 
@@ -812,6 +857,15 @@ export default class TzdLangListener extends antlr4.tree.ParseTreeListener {
 
 	// Exit a parse tree produced by TzdLangParser#mapKey.
 	exitMapKey(ctx) {
+	}
+
+
+	// Enter a parse tree produced by TzdLangParser#gpuLaunchConfig.
+	enterGpuLaunchConfig(ctx) {
+	}
+
+	// Exit a parse tree produced by TzdLangParser#gpuLaunchConfig.
+	exitGpuLaunchConfig(ctx) {
 	}
 
 

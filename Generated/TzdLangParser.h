@@ -22,14 +22,15 @@ public:
     KW_CASE = 40, KW_DEFAULT = 41, KW_NEW = 42, KW_TRUE = 43, KW_FALSE = 44, 
     KW_NULL = 45, KW_THROW = 46, KW_TRY = 47, KW_CATCH = 48, T_INT = 49, 
     T_FLOAT = 50, T_STRING = 51, T_BOOL = 52, T_VOID = 53, T_PTR = 54, T_FUNCTION = 55, 
-    INC = 56, DEC = 57, GXXX = 58, USHR_ASSIGN = 59, SHR_ASSIGN = 60, SHL_ASSIGN = 61, 
-    USHR = 62, SHR = 63, SHL = 64, AND_ASSIGN = 65, OR_ASSIGN = 66, XOR_ASSIGN = 67, 
-    MOD_ASSIGN = 68, PLUS_ASSIGN = 69, MIN_ASSIGN = 70, MUL_ASSIGN = 71, 
-    DIV_ASSIGN = 72, EEQ = 73, NEQ = 74, GE = 75, LE = 76, AND = 77, OR = 78, 
-    POW = 79, BIT_NOT = 80, BIT_AND = 81, BIT_OR = 82, BIT_XOR = 83, ARROW = 84, 
-    PLUS = 85, MINUS = 86, MUL = 87, DIV = 88, MOD = 89, NOT = 90, GT = 91, 
-    LT = 92, ASSIGN = 93, ELLIPSIS = 94, IDENTIFIER = 95, INTEGER = 96, 
-    FLOAT = 97, STRING = 98, LINE_COMMENT = 99, BLOCK_COMMENT = 100, WS = 101
+    INC = 56, DEC = 57, GXXX = 58, TRIPLE_LT = 59, USHR_ASSIGN = 60, SHR_ASSIGN = 61, 
+    SHL_ASSIGN = 62, USHR = 63, SHR = 64, SHL = 65, AND_ASSIGN = 66, OR_ASSIGN = 67, 
+    XOR_ASSIGN = 68, MOD_ASSIGN = 69, PLUS_ASSIGN = 70, MIN_ASSIGN = 71, 
+    MUL_ASSIGN = 72, DIV_ASSIGN = 73, EEQ = 74, NEQ = 75, GE = 76, LE = 77, 
+    AND = 78, OR = 79, POW = 80, BIT_NOT = 81, BIT_AND = 82, BIT_OR = 83, 
+    BIT_XOR = 84, ARROW = 85, PLUS = 86, MINUS = 87, MUL = 88, DIV = 89, 
+    MOD = 90, NOT = 91, GT = 92, LT = 93, ASSIGN = 94, ELLIPSIS = 95, IDENTIFIER = 96, 
+    INTEGER = 97, FLOAT = 98, STRING = 99, LINE_COMMENT = 100, BLOCK_COMMENT = 101, 
+    WS = 102
   };
 
   enum {
@@ -42,7 +43,8 @@ public:
     RuleForInit = 20, RuleForEachInit = 21, RuleImportStatement = 22, RuleParamList = 23, 
     RuleParam = 24, RuleBlock = 25, RuleExpression = 26, RuleAtom = 27, 
     RuleClassOverrideBlock = 28, RulePrintFunction = 29, RuleExprList = 30, 
-    RuleMapEntryList = 31, RuleMapEntry = 32, RuleMapKey = 33, RuleTypeType = 34
+    RuleMapEntryList = 31, RuleMapEntry = 32, RuleMapKey = 33, RuleGpuLaunchConfig = 34, 
+    RuleTypeType = 35
   };
 
   explicit TzdLangParser(antlr4::TokenStream *input);
@@ -96,6 +98,7 @@ public:
   class MapEntryListContext;
   class MapEntryContext;
   class MapKeyContext;
+  class GpuLaunchConfigContext;
   class TypeTypeContext; 
 
   class  ProgramContext : public antlr4::ParserRuleContext {
@@ -106,6 +109,8 @@ public:
     std::vector<StatementContext *> statement();
     StatementContext* statement(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -120,6 +125,8 @@ public:
     std::vector<antlr4::tree::TerminalNode *> IDENTIFIER();
     antlr4::tree::TerminalNode* IDENTIFIER(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -140,6 +147,21 @@ public:
    
   };
 
+  class  TupleUnpackStmtContext : public StatementContext {
+  public:
+    TupleUnpackStmtContext(StatementContext *ctx);
+
+    std::vector<antlr4::tree::TerminalNode *> IDENTIFIER();
+    antlr4::tree::TerminalNode* IDENTIFIER(size_t i);
+    antlr4::tree::TerminalNode *ASSIGN();
+    ExpressionContext *expression();
+    antlr4::tree::TerminalNode *KW_VAR();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+  };
+
   class  SwitchStmtContext : public StatementContext {
   public:
     SwitchStmtContext(StatementContext *ctx);
@@ -149,6 +171,8 @@ public:
     std::vector<SwitchCaseContext *> switchCase();
     SwitchCaseContext* switchCase(size_t i);
     SwitchDefaultContext *switchDefault();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -158,6 +182,8 @@ public:
     ClassDeclStmtContext(StatementContext *ctx);
 
     ClassDeclarationContext *classDeclaration();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -167,6 +193,8 @@ public:
     BlockStmtContext(StatementContext *ctx);
 
     BlockContext *block();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -179,6 +207,8 @@ public:
     ForEachInitContext *forEachInit();
     ExpressionContext *expression();
     StatementContext *statement();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -188,6 +218,8 @@ public:
     NativeFunDeclStmtContext(StatementContext *ctx);
 
     NativeFunctionDeclarationContext *nativeFunctionDeclaration();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -197,6 +229,8 @@ public:
     ContinueStmtContext(StatementContext *ctx);
 
     antlr4::tree::TerminalNode *KW_CONTINUE();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -206,6 +240,8 @@ public:
     ImportStmtContext(StatementContext *ctx);
 
     ImportStatementContext *importStatement();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -219,6 +255,8 @@ public:
     std::vector<StatementContext *> statement();
     StatementContext* statement(size_t i);
     antlr4::tree::TerminalNode *KW_ELSE();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -228,6 +266,8 @@ public:
     ExprStmtContext(StatementContext *ctx);
 
     ExpressionContext *expression();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -239,6 +279,8 @@ public:
     antlr4::tree::TerminalNode *KW_WHILE();
     ExpressionContext *expression();
     StatementContext *statement();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -248,6 +290,8 @@ public:
     AnnotationDeclStmtContext(StatementContext *ctx);
 
     AnnotationDeclarationContext *annotationDeclaration();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -257,6 +301,8 @@ public:
     VarDeclStmtContext(StatementContext *ctx);
 
     VariableDeclarationContext *variableDeclaration();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -266,6 +312,8 @@ public:
     BreakStmtContext(StatementContext *ctx);
 
     antlr4::tree::TerminalNode *KW_BREAK();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -275,6 +323,8 @@ public:
     EnumDeclStmtContext(StatementContext *ctx);
 
     EnumDeclarationContext *enumDeclaration();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -283,6 +333,8 @@ public:
   public:
     EmptyStmtContext(StatementContext *ctx);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -293,6 +345,8 @@ public:
 
     antlr4::tree::TerminalNode *KW_RET();
     ExpressionContext *expression();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -308,6 +362,8 @@ public:
     ForInitContext *forInit();
     std::vector<ExpressionContext *> expression();
     ExpressionContext* expression(size_t i);
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -318,6 +374,8 @@ public:
 
     antlr4::tree::TerminalNode *KW_THROW();
     ExpressionContext *expression();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -327,6 +385,8 @@ public:
     FunDeclStmtContext(StatementContext *ctx);
 
     FunctionDeclarationContext *functionDeclaration();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -340,6 +400,8 @@ public:
     BlockContext* block(size_t i);
     antlr4::tree::TerminalNode *KW_CATCH();
     antlr4::tree::TerminalNode *IDENTIFIER();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -355,6 +417,8 @@ public:
     std::vector<StatementContext *> statement();
     StatementContext* statement(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -370,6 +434,8 @@ public:
     std::vector<StatementContext *> statement();
     StatementContext* statement(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -385,6 +451,8 @@ public:
     antlr4::tree::TerminalNode *IDENTIFIER();
     ParamListContext *paramList();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -400,6 +468,8 @@ public:
     antlr4::tree::TerminalNode *IDENTIFIER();
     EnumListContext *enumList();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -414,6 +484,8 @@ public:
     std::vector<antlr4::tree::TerminalNode *> IDENTIFIER();
     antlr4::tree::TerminalNode* IDENTIFIER(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -432,6 +504,8 @@ public:
     AnnotationUsageContext *annotationUsage();
     antlr4::tree::TerminalNode *KW_EXTENDS();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -446,6 +520,8 @@ public:
     std::vector<ClassMemberContext *> classMember();
     ClassMemberContext* classMember(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -462,6 +538,8 @@ public:
     AccessModifierContext *accessModifier();
     NativeFunctionDeclarationContext *nativeFunctionDeclaration();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -489,6 +567,8 @@ public:
     antlr4::tree::TerminalNode *IDENTIFIER();
     BlockContext *block();
     ParamListContext *paramList();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -502,6 +582,8 @@ public:
     antlr4::tree::TerminalNode *IDENTIFIER();
     antlr4::tree::TerminalNode *ASSIGN();
     ExpressionContext *expression();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -517,6 +599,8 @@ public:
     ParamListContext *paramList();
     antlr4::tree::TerminalNode *ARROW();
     TypeTypeContext *typeType();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -531,6 +615,8 @@ public:
     ParamListContext *paramList();
     antlr4::tree::TerminalNode *ARROW();
     TypeTypeContext *typeType();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -545,6 +631,8 @@ public:
     ParamListContext *paramList();
     antlr4::tree::TerminalNode *ARROW();
     TypeTypeContext *typeType();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -558,6 +646,8 @@ public:
     antlr4::tree::TerminalNode *ASSIGN();
     ExpressionContext *expression();
     TypeTypeContext *typeType();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -571,6 +661,8 @@ public:
     antlr4::tree::TerminalNode *IDENTIFIER();
     antlr4::tree::TerminalNode *ASSIGN();
     ExpressionContext *expression();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -584,6 +676,8 @@ public:
     antlr4::tree::TerminalNode *IDENTIFIER();
     ExprListContext *exprList();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -599,6 +693,8 @@ public:
     antlr4::tree::TerminalNode *KW_PRIVATE();
     antlr4::tree::TerminalNode *KW_PROTECTED();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -618,6 +714,8 @@ public:
     antlr4::tree::TerminalNode *ARROW();
     TypeTypeContext *typeType();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -638,6 +736,8 @@ public:
     TypeTypeContext *typeType();
     NativeAttrListContext *nativeAttrList();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -652,6 +752,8 @@ public:
     std::vector<NativeAttrContext *> nativeAttr();
     NativeAttrContext* nativeAttr(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -669,6 +771,8 @@ public:
     antlr4::tree::TerminalNode *IDENTIFIER();
     NativePropKeyContext *nativePropKey();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -690,6 +794,8 @@ public:
     antlr4::tree::TerminalNode *KW_RET();
     antlr4::tree::TerminalNode *KW_FUN();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -707,6 +813,8 @@ public:
     ExpressionContext *expression();
     antlr4::tree::TerminalNode *KW_VAR();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -721,6 +829,8 @@ public:
     VariableDeclarationContext *variableDeclaration();
     ExpressionContext *expression();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -736,6 +846,8 @@ public:
     TypeTypeContext *typeType();
     antlr4::tree::TerminalNode *KW_VAR();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -750,6 +862,8 @@ public:
     antlr4::tree::TerminalNode *KW_IMPORT();
     antlr4::tree::TerminalNode *STRING();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -764,6 +878,8 @@ public:
     std::vector<ParamContext *> param();
     ParamContext* param(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -787,6 +903,8 @@ public:
     antlr4::tree::TerminalNode *T_FUNCTION();
     antlr4::tree::TerminalNode *KW_RET();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -801,6 +919,8 @@ public:
     std::vector<StatementContext *> statement();
     StatementContext* statement(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -829,6 +949,8 @@ public:
     antlr4::tree::TerminalNode *KW_IN();
     QualifiedNameContext *qualifiedName();
     TypeTypeContext *typeType();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -840,6 +962,8 @@ public:
     std::vector<ExpressionContext *> expression();
     ExpressionContext* expression(size_t i);
     antlr4::tree::TerminalNode *BIT_AND();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -854,6 +978,8 @@ public:
     antlr4::tree::TerminalNode *LT();
     antlr4::tree::TerminalNode *GE();
     antlr4::tree::TerminalNode *LE();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -876,6 +1002,8 @@ public:
     antlr4::tree::TerminalNode *SHL_ASSIGN();
     antlr4::tree::TerminalNode *SHR_ASSIGN();
     antlr4::tree::TerminalNode *USHR_ASSIGN();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -885,6 +1013,8 @@ public:
     AtomExprContext(ExpressionContext *ctx);
 
     AtomContext *atom();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -896,6 +1026,8 @@ public:
     std::vector<ExpressionContext *> expression();
     ExpressionContext* expression(size_t i);
     antlr4::tree::TerminalNode *BIT_OR();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -910,6 +1042,8 @@ public:
     antlr4::tree::TerminalNode *NOT();
     antlr4::tree::TerminalNode *BIT_NOT();
     antlr4::tree::TerminalNode *GXXX();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -921,6 +1055,8 @@ public:
     std::vector<ExpressionContext *> expression();
     ExpressionContext* expression(size_t i);
     antlr4::tree::TerminalNode *AND();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -931,6 +1067,8 @@ public:
 
     std::vector<ExpressionContext *> expression();
     ExpressionContext* expression(size_t i);
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -942,6 +1080,8 @@ public:
     ExpressionContext *expression();
     antlr4::tree::TerminalNode *INC();
     antlr4::tree::TerminalNode *DEC();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -953,6 +1093,8 @@ public:
     ExpressionContext *expression();
     antlr4::tree::TerminalNode *INC();
     antlr4::tree::TerminalNode *DEC();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -964,6 +1106,8 @@ public:
     std::vector<ExpressionContext *> expression();
     ExpressionContext* expression(size_t i);
     antlr4::tree::TerminalNode *POW();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -977,6 +1121,8 @@ public:
     antlr4::tree::TerminalNode *MUL();
     antlr4::tree::TerminalNode *DIV();
     antlr4::tree::TerminalNode *MOD();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -988,6 +1134,8 @@ public:
     std::vector<ExpressionContext *> expression();
     ExpressionContext* expression(size_t i);
     antlr4::tree::TerminalNode *OR();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1000,6 +1148,8 @@ public:
     ExpressionContext* expression(size_t i);
     antlr4::tree::TerminalNode *EEQ();
     antlr4::tree::TerminalNode *NEQ();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1012,6 +1162,8 @@ public:
     ExpressionContext* expression(size_t i);
     antlr4::tree::TerminalNode *PLUS();
     antlr4::tree::TerminalNode *MINUS();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1022,6 +1174,8 @@ public:
 
     TypeTypeContext *typeType();
     ExpressionContext *expression();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1035,6 +1189,8 @@ public:
     antlr4::tree::TerminalNode *SHL();
     antlr4::tree::TerminalNode *SHR();
     antlr4::tree::TerminalNode *USHR();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1046,6 +1202,8 @@ public:
     std::vector<ExpressionContext *> expression();
     ExpressionContext* expression(size_t i);
     antlr4::tree::TerminalNode *BIT_XOR();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1070,6 +1228,8 @@ public:
     BoolTrueExprContext(AtomContext *ctx);
 
     antlr4::tree::TerminalNode *KW_TRUE();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1079,6 +1239,8 @@ public:
     StringExprContext(AtomContext *ctx);
 
     antlr4::tree::TerminalNode *STRING();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1088,6 +1250,8 @@ public:
     FloatExprContext(AtomContext *ctx);
 
     antlr4::tree::TerminalNode *FLOAT();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1097,6 +1261,8 @@ public:
     BoolFalseExprContext(AtomContext *ctx);
 
     antlr4::tree::TerminalNode *KW_FALSE();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1106,6 +1272,8 @@ public:
     IdExprContext(AtomContext *ctx);
 
     antlr4::tree::TerminalNode *IDENTIFIER();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1116,6 +1284,23 @@ public:
 
     antlr4::tree::TerminalNode *KW_SUPER();
     ExprListContext *exprList();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+  };
+
+  class  GpuLaunchExprContext : public AtomContext {
+  public:
+    GpuLaunchExprContext(AtomContext *ctx);
+
+    AtomContext *atom();
+    antlr4::tree::TerminalNode *TRIPLE_LT();
+    antlr4::tree::TerminalNode *USHR();
+    GpuLaunchConfigContext *gpuLaunchConfig();
+    ExprListContext *exprList();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1129,6 +1314,8 @@ public:
     ParamListContext *paramList();
     antlr4::tree::TerminalNode *ARROW();
     TypeTypeContext *typeType();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1138,6 +1325,8 @@ public:
     NullExprContext(AtomContext *ctx);
 
     antlr4::tree::TerminalNode *KW_NULL();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1147,6 +1336,8 @@ public:
     PrintFunExprContext(AtomContext *ctx);
 
     PrintFunctionContext *printFunction();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1156,6 +1347,8 @@ public:
     ArrayLiteralExprContext(AtomContext *ctx);
 
     ExprListContext *exprList();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1165,6 +1358,8 @@ public:
     MapLiteralExprContext(AtomContext *ctx);
 
     MapEntryListContext *mapEntryList();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1177,6 +1372,20 @@ public:
     QualifiedNameContext *qualifiedName();
     ExprListContext *exprList();
     ClassOverrideBlockContext *classOverrideBlock();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+  };
+
+  class  TupleLiteralExprContext : public AtomContext {
+  public:
+    TupleLiteralExprContext(AtomContext *ctx);
+
+    std::vector<ExpressionContext *> expression();
+    ExpressionContext* expression(size_t i);
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1187,6 +1396,8 @@ public:
 
     AtomContext *atom();
     ExprListContext *exprList();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1196,6 +1407,8 @@ public:
     IntExprContext(AtomContext *ctx);
 
     antlr4::tree::TerminalNode *INTEGER();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1205,6 +1418,8 @@ public:
     ParenExprContext(AtomContext *ctx);
 
     ExpressionContext *expression();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1215,6 +1430,8 @@ public:
 
     AtomContext *atom();
     antlr4::tree::TerminalNode *IDENTIFIER();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
   };
@@ -1228,6 +1445,8 @@ public:
     std::vector<ClassMemberContext *> classMember();
     ClassMemberContext* classMember(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -1242,6 +1461,8 @@ public:
     antlr4::tree::TerminalNode *KW_PRINT();
     ExprListContext *exprList();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -1256,6 +1477,8 @@ public:
     std::vector<ExpressionContext *> expression();
     ExpressionContext* expression(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -1270,6 +1493,8 @@ public:
     std::vector<MapEntryContext *> mapEntry();
     MapEntryContext* mapEntry(size_t i);
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -1284,6 +1509,8 @@ public:
     MapKeyContext *mapKey();
     ExpressionContext *expression();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
@@ -1300,12 +1527,30 @@ public:
     antlr4::tree::TerminalNode *INTEGER();
     ExpressionContext *expression();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    
   };
 
   MapKeyContext* mapKey();
+
+  class  GpuLaunchConfigContext : public antlr4::ParserRuleContext {
+  public:
+    GpuLaunchConfigContext(antlr4::ParserRuleContext *parent, size_t invokingState);
+    virtual size_t getRuleIndex() const override;
+    MapEntryListContext *mapEntryList();
+    ExprListContext *exprList();
+
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+   
+  };
+
+  GpuLaunchConfigContext* gpuLaunchConfig();
 
   class  TypeTypeContext : public antlr4::ParserRuleContext {
   public:
@@ -1321,6 +1566,8 @@ public:
     QualifiedNameContext *qualifiedName();
     TypeTypeContext *typeType();
 
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
     virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
    

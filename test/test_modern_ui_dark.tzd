@@ -73,10 +73,10 @@ fun main() {
     win.saveScreenshot("screenshots/ui_dark_mode_showcase.png");
     print("[Test] 深色模式截图已保存到 screenshots/ui_dark_mode_showcase.png");
 
-    for (var i = 0; i < 20; i = i + 1) {
+    for (;;) {
         App.pollEvents();
         App.sleep(20);
     }
-    win.close();
+    //win.close();
     print("=== 深色模式测试成功 ===");
 }

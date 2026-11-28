@@ -67,6 +67,12 @@ TzdLang is an independently developed, high-performance object-oriented programm
     - Zero third-party DLL guarantee (links only against OS `KERNEL32.dll`, completely eliminates `c10.dll` missing errors)
     - Compact binary footprint (99.1% size reduction from 35MB fat stub down to ~300KB)
     - Terminal progress bar, optimization levels (`-O0` to `-O3`), `--buildCpu` clean mode, and `--codegen` export
+13. [**`@JitToGpu` CUDA GPU JIT & Multi-Return Guide**](Gpu-Jit-and-MultiReturn.md)
+    - `@JitToGpu` AST-to-CUDA/NVRTC runtime compilation & `<<<grid: G, block: B>>>` launch syntax
+    - Host object/function injection (`gpu.inject`), GPU-to-CPU callbacks (`gpu.call_cpu`), and device `print`
+    - Zero-overhead GPU breakpoints & `TZD_GPU_DEBUG=1` telemetry + pooled device buffers
+    - Multi-return & tuple destructuring (`ret (a, b, c);` / `(a, b, c) = fn();`) across CPU & GPU
+    - VS Code Extension **v0.3.0** (full 542+ native docs, IDEA-grade context/postfix completion, conditional/logpoint/GPU DAP debugging)
 
 ---
 

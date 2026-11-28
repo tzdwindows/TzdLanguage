@@ -133,6 +133,89 @@ bool hasBreakpointsInFunction(const std::string& file, int startLine, int endLin
     return false;
 }
 
+std::vector<int> getBreakpointsInRange(const std::string& file, int startLine, int endLine) {
+    std::vector<int> result;
+    if (!g_DebugActive) return result;
+    std::unique_lock<std::mutex> lock(g_DebugState.mutex);
+    if (g_DebugState.breakpoints.empty()) return result;
+
+    std::string normFile = file;
+    std::replace(normFile.begin(), normFile.end(), '\\', '/');
+    std::transform(normFile.begin(), normFile.end(), normFile.begin(), ::tolower);
+
+    for (const auto& bp : g_DebugState.breakpoints) {
+        bool fileMatch = bp.file.empty();
+        if (!fileMatch) {
+            std::string bpNorm = bp.file;
+            std::replace(bpNorm.begin(), bpNorm.end(), '\\', '/');
+            std::transform(bpNorm.begin(), bpNorm.end(), bpNorm.begin(), ::tolower);
+            if (normFile == bpNorm || normFile.find(bpNorm) != std::string::npos || bpNorm.find(normFile) != std::string::npos) {
+                fileMatch = true;
+            } else {
+                try {
+                    std::string fn1 = fs::path(normFile).filename().string();
+                    std::string fn2 = fs::path(bpNorm).filename().string();
+                    if (!fn1.empty() && fn1 == fn2) fileMatch = true;
+                } catch (...) {}
+            }
+        }
+        if (fileMatch) {
+            if (endLine > 0) {
+                if (bp.line >= startLine && bp.line <= endLine) result.push_back(bp.line);
+            } else if (bp.line >= startLine) {
+                result.push_back(bp.line);
+            }
+        }
+    }
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+void suspendAtGpuBreakpoint(TzdInterpreter* interpreter, const std::string& file, int line,
+                            const std::string& gpuFrameName,
+                            const std::unordered_map<std::string, TzdValue>& gpuLocals) {
+    if (!g_DebugActive || !interpreter) return;
+
+    struct ScopeGuard {
+        TzdInterpreter* interp;
+        bool pushedScope = false;
+        bool pushedFrame = false;
+        ScopeGuard(TzdInterpreter* in, const std::string& frame, const std::unordered_map<std::string, TzdValue>& locals)
+            : interp(in) {
+            interp->scopes.push_back(locals);
+            pushedScope = true;
+            interp->m_callStackFrames.push_back(frame);
+            pushedFrame = true;
+        }
+        ~ScopeGuard() {
+            if (pushedFrame && !interp->m_callStackFrames.empty()) interp->m_callStackFrames.pop_back();
+            if (pushedScope && !interp->scopes.empty()) interp->scopes.pop_back();
+        }
+    } guard(interpreter, gpuFrameName, gpuLocals);
+
+    std::unique_lock<std::mutex> lock(g_DebugState.mutex);
+    if (g_DebugState.clientSocket == INVALID_SOCKET || !g_DebugActive) return;
+
+    g_DebugState.isSuspended = true;
+    g_DebugState.currentFile = file;
+    g_DebugState.currentLine = line;
+
+    std::string msg = "\n*BREAK* Hit GPU breakpoint at " + file + ":" + std::to_string(line) +
+                      " (frame: " + gpuFrameName + ")\n" +
+                      "*FILE* " + file + "\n*LINE* " + std::to_string(line) + "\n" +
+                      "*FRAME* " + gpuFrameName + "\nTzdDebug> ";
+    int ret = send(g_DebugState.clientSocket, msg.c_str(), (int)msg.size(), 0);
+    if (ret == SOCKET_ERROR || ret <= 0) {
+        closesocket(g_DebugState.clientSocket);
+        g_DebugState.clientSocket = INVALID_SOCKET;
+        g_DebugState.isSuspended = false;
+        return;
+    }
+
+    g_DebugState.cond.wait(lock, []() { return !g_DebugState.isSuspended || g_DebugState.clientSocket == INVALID_SOCKET || !g_DebugActive; });
+}
+
 void checkBreakpointAndSuspend(TzdInterpreter* interpreter, const std::string& file, int line) {
     if (g_DebugState.isEvaluating || !g_DebugActive) return;
 

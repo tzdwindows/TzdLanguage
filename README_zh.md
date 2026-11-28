@@ -31,7 +31,8 @@
 - 🧠 **原生 LibTorch 深度学习体系**：支持语言级一等公民张量（Tensor）、自动微分（Autograd）、神经网络常用模块（`nn.Linear`, `nn.Sequential`）、经典优化器（SGD, Adam, AdamW）以及 GPU 显存直通加速。
 - 💎 **现代面向对象机制**：支持单继承、虚方法动态多态、构造函数级联（`super`）、动态类型与可选静态强类型标注。
 - 🛡️ **健全的异常处理与并发模型**：结构化 `try-catch-throw` 异常体系、`in` 类型模式匹配以及原生多线程并发驱动（`Thread`）。
-- 🛠️ **工业级 VS Code 扩展与 DAP 调试器**：支持语法高亮、代码补全、断点管理、单步步入/步过、调用栈查看与变量实时监视。
+- 🛠️ **工业级 VS Code 扩展与 DAP 调试器 (v0.3.0)**：全量语法高亮、IDEA 级作用域感知与后缀补全、542+ 本地函数完整文档、条件/命中次数/日志/函数/GPU 断点、复合变量展开、变量实时修改与 `gpuDebug` 遥测。
+- 🔥 **`@JitToGpu` CUDA GPU JIT 与多返回值解构**：支持 `@JitToGpu` 核函数、`<<<grid: G, block: B>>>` 启动、`gpu.inject` 注入、`gpu.call_cpu` 回调、设备端 `print`、零开销 GPU 断点以及 CPU/GPU 通用的 `ret (a, b, c);` / `(a, b, c) = fn();` 多返回值解构（详见 [Wiki](wiki/Gpu-Jit-and-MultiReturn-zh.md)）。
 - 🔌 **独立动态库与多语言 SDK 体系 (`tzd.dll`)**：
   - **核心解耦**：将核心运行时全部解耦导出至 `tzd.dll`，支持纯 C ABI (`tzd.h`) 与现代 C++20 (`tzd.hpp`) 面向对象嵌入。
   - **低开销调试接口 (TZD TI)**：提供类似 **JVMTI** 的近零开销原子事件钩子，支持单步、断点、方法进出、异常捕获、**线程启停事件**，以及**依据类名检索所有声明/存活对象实例**（`tzd_ti_get_objects_by_class`）。

@@ -67,6 +67,12 @@ TzdLang 是一个现代面向对象、工业级混合编译编程语言与工具
     - 零第三方 DLL 依赖保证（仅依赖操作系统的 `KERNEL32.dll`，完全根除 `c10.dll` 丢失问题）
     - 极致体积控制（从 35MB 胖存根骤降 99.1% 至仅约 300KB）
     - 动态终端字符进度条、优化级别（`-O0` 到 `-O3`）、`--buildCpu` 纯净模式与 `--codegen` 源码导出
+13. [**`@JitToGpu` CUDA GPU JIT 与多返回值解构指南**](Gpu-Jit-and-MultiReturn-zh.md)
+    - `@JitToGpu` AST 到 CUDA/NVRTC 实时编译与 `<<<grid: G, block: B>>>` 启动语法
+    - `gpu.inject` 宿主注入、`gpu.call_cpu` GPU 调 CPU 回调与设备端 `print`
+    - 无断点零开销 GPU 断点调试、显存池加速与 `TZD_GPU_DEBUG=1` 遥测
+    - CPU & GPU 通用多返回值与解构接收（`ret (a, b, c);` / `(a, b, c) = fn();`）
+    - VS Code 扩展 **v0.3.0**（542+ 本地函数全量文档、IDEA 级上下文与后缀补全、条件/日志/GPU 断点调试）
 
 ---
 

@@ -21,6 +21,7 @@ import {
   CompletionItemKind,
   InsertTextFormat,
   Range,
+  TextEdit,
   MarkupKind,
   TextDocumentSyncKind,
 } from "vscode-languageserver/node";
@@ -259,6 +260,7 @@ function isBuiltinFunction(name) {
 
 
 const KEYWORDS = new Set([
+  "enum",
   "var",
   "let",
   "const",
@@ -312,6 +314,14 @@ const KEYWORDS = new Set([
   "short",
   "any",
   "object",
+  "f32",
+  "f64",
+  "i32",
+  "i64",
+  "Map",
+  "hwnd",
+  "fn",
+  "gpu",
 ]);
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1093,55 +1103,140 @@ function extractParamInfo(arg) {
   return name ? { name, type } : null;
 }
 
-// ⭐ 彻底修复：增强局部变量、带类型变量、函数参数的提取
-function extractVisibleLocals(text) {
+// ⭐ IDEA 级作用域感知：提取光标处可见的局部变量、解构变量、类型变量、循环变量、枚举与函数参数
+function extractVisibleLocals(text, cursorLine = -1) {
   const lines = text.split("\n");
-  const locals = new Map();
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  const maxLine = cursorLine >= 0 ? Math.min(cursorLine, lines.length - 1) : lines.length - 1;
+  // Scope stack: each entry is { depth, vars: Map<name, info>, isFunc: bool }
+  const scopeStack = [{ depth: 0, vars: new Map(), isFunc: false }];
+  let braceDepth = 0;
+  let pendingParams = null; // params parsed from `fun(...)` line before `{`
 
-    // 1. var / let / const [type] name (如 var int a;)
-    let m = line.match(
-      /\b(?:var|let|const)\s+(?:[a-zA-Z_]\w*\s+)?([a-zA-Z_]\w*)\b/,
-    );
-    if (m) locals.set(m[1], { kind: "variable", line: i });
+  const addVar = (name, info) => {
+    if (!name || KEYWORDS.has(name)) return;
+    scopeStack[scopeStack.length - 1].vars.set(name, info);
+  };
 
-    // 2. Type name = ... (如 AAA A = new AAA();)
-    m = line.match(
-      /\b([A-Z]\w*|int|float|string|bool|ptr|function)\s+([a-zA-Z_]\w*)\s*(?:=|;|$)/,
-    );
-    if (m) locals.set(m[2], { kind: "variable", type: m[1], line: i });
+  for (let i = 0; i <= maxLine; i++) {
+    const rawLine = lines[i];
+    const line = rawLine.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/\/\/.*/, "");
 
-    // 3. 函数声明自身及参数 (如 fun aaa(x, y), static fun apply(op: function, val), fun(int val) -> int)
-    m = line.match(/\bfun(?:\s+([a-zA-Z_]\w*))?\s*\((.*?)\)/);
+    // Function declaration (top-level or method)
+    let m = line.match(/\bfun(?:\s+([a-zA-Z_]\w*))?\s*\((.*?)\)/);
     if (m) {
-      if (m[1]) locals.set(m[1], { kind: "function", line: i });
+      if (m[1]) addVar(m[1], { kind: "function", line: i });
+      const pList = [];
       m[2].split(",").forEach((arg) => {
         const info = extractParamInfo(arg);
-        if (info) locals.set(info.name, { kind: "parameter", type: info.type, line: i });
+        if (info) pList.push({ name: info.name, kind: "parameter", type: info.type, line: i });
       });
+      if (line.includes("{")) {
+        // Push function scope immediately after extracting params
+      } else {
+        pendingParams = pList;
+      }
+      if (line.includes("{")) pendingParams = pList;
     }
 
-    // 4. 全局隐式声明/赋值 (如 c = 10; 排除 A.c = 10)
-    m = line.match(
-      /(?:^|[{};]\s*)\b([a-zA-Z_]\w*)\s*(?:\+|-|\*|\/|%|&|\||\^)?=/,
-    );
-    if (m) locals.set(m[1], { kind: "variable", line: i });
-
-    // 5. 构造函数参数 (如 Thread(target))
-    m = line.match(/^\s*[A-Z]\w*\s*\((.*?)\)/);
-    if (m) {
-      m[1].split(",").forEach((arg) => {
+    // Constructor params: ClassName(params)
+    const ctorM = !m ? line.match(/^\s*[A-Z]\w*\s*\((.*?)\)/) : null;
+    if (ctorM) {
+      const pList = [];
+      ctorM[1].split(",").forEach((arg) => {
         const info = extractParamInfo(arg);
-        if (info) locals.set(info.name, { kind: "parameter", type: info.type, line: i });
+        if (info) pList.push({ name: info.name, kind: "parameter", type: info.type, line: i });
       });
+      pendingParams = pList;
     }
 
-    // 6. catch(e) 参数
+    // Open braces -> push lexical scope
+    const opens = (line.match(/\{/g) || []).length;
+    const closes = (line.match(/\}/g) || []).length;
+    for (let o = 0; o < opens; o++) {
+      braceDepth++;
+      const newScope = { depth: braceDepth, vars: new Map(), isFunc: Boolean(pendingParams) };
+      scopeStack.push(newScope);
+      if (pendingParams) {
+        for (const p of pendingParams) newScope.vars.set(p.name, p);
+        pendingParams = null;
+      }
+    }
+
+    // 1. var / let / const [type] name
+    m = line.match(/\b(?:var|let|const)\s+(?:([a-zA-Z_]\w*(?:\[\])?)\s+)?([a-zA-Z_]\w*)\b/);
+    if (m) addVar(m[2], { kind: "variable", type: m[1] || undefined, line: i });
+
+    // 2. Tuple destructuring: (a, b, c) = ... or var (a, b, c) = ...
+    const tupM = line.match(/^\s*(?:var\s+)?\(([^)]+)\)\s*=/);
+    if (tupM) {
+      for (const part of tupM[1].split(",")) {
+        const id = part.trim();
+        if (/^[a-zA-Z_]\w*$/.test(id)) addVar(id, { kind: "variable", line: i });
+      }
+    }
+
+    // 3. Type name = ... (including f32/f64/i32/i64/Map/Class[])
+    m = line.match(/\b([A-Z]\w*|int|float|double|long|short|byte|char|string|bool|void|ptr|pointer|hwnd|function|fn|f32|f64|i32|i64|Map)(?:\[\])?\s+([a-zA-Z_]\w*)\s*(?:=|;|$)/);
+    if (m) addVar(m[2], { kind: "variable", type: m[1], line: i });
+
+    // 4. for (x : arr) foreach variable
+    m = line.match(/\bfor\s*\(\s*(?:(?:var|[a-zA-Z_]\w*)\s+)?([a-zA-Z_]\w*)\s*:/);
+    if (m) addVar(m[1], { kind: "variable", line: i });
+
+    // 5. Implicit assignment c = 10;
+    m = line.match(/(?:^|[{};]\s*)([a-zA-Z_]\w*)\s*(?:\+|-|\*|\/|%|&|\||\^)?=/);
+    if (m) addVar(m[1], { kind: "variable", line: i });
+
+    // 6. catch(e)
     m = line.match(/\bcatch\s*\(\s*([a-zA-Z_]\w*)\s*\)/);
-    if (m) locals.set(m[1], { kind: "variable", line: i });
+    if (m) addVar(m[1], { kind: "variable", line: i });
+
+    // 7. enum Foo { ... }
+    m = line.match(/\benum\s+([a-zA-Z_]\w*)/);
+    if (m) addVar(m[1], { kind: "enum", type: "enum", line: i });
+
+    // Close braces -> pop scopes only when scope-filtering for a specific cursorLine (not when cursorLine < 0)
+    if (cursorLine >= 0 && i < maxLine) {
+      for (let c = 0; c < closes; c++) {
+        braceDepth = Math.max(0, braceDepth - 1);
+        while (scopeStack.length > 1 && scopeStack[scopeStack.length - 1].depth > braceDepth) {
+          scopeStack.pop();
+        }
+      }
+    }
   }
-  return [...locals.entries()].map(([name, info]) => ({ name, ...info }));
+
+  const merged = new Map();
+  for (const sc of scopeStack) {
+    for (const [k, v] of sc.vars.entries()) {
+      merged.set(k, v);
+    }
+  }
+  return [...merged.entries()].map(([name, info]) => ({ name, ...info }));
+}
+
+function isInsideJitToGpu(text, cursorLine) {
+  const lines = text.split("\n");
+  let depth = 0;
+  let inGpuFunc = false;
+  let gpuFuncDepth = 0;
+  for (let i = 0; i <= Math.min(cursorLine, lines.length - 1); i++) {
+    const l = lines[i];
+    if (/\bfun\s+[a-zA-Z_]\w*\s*\(/.test(l)) {
+      const prev = i > 0 ? lines[i - 1] : "";
+      if (/@JitToGpu\b/.test(prev) || /@JitToGpu\b/.test(l)) {
+        inGpuFunc = true;
+        gpuFuncDepth = depth;
+      }
+    }
+    const opens = (l.match(/\{/g) || []).length;
+    const closes = (l.match(/\}/g) || []).length;
+    depth += opens - closes;
+    if (inGpuFunc && closes > 0 && depth <= gpuFuncDepth) {
+      inGpuFunc = false;
+    }
+  }
+  return inGpuFunc;
 }
 
 function findClassAtLine(docUri, lineNum) {
@@ -1172,29 +1267,32 @@ function resolveVarType(varName, text, docUri, lineNum) {
   const lines = text.split("\n");
 
 
-  // 1. 显式类型声明 (例如: int a = ... / TestError erro = ...)
+  // 1. 显式类型声明 (例如: int a = ... / TestError erro = ... / a: f32[])
   const exactPattern = new RegExp(
-    `^\\s*([A-Z][A-Za-z0-9_]*|int|float|string|bool|ptr|function)\\s+${varName}\\b`,
+    `^\\s*([A-Z][A-Za-z0-9_]*|int|float|double|long|short|byte|char|string|bool|ptr|pointer|hwnd|function|fn|f32|f64|i32|i64|Map)(?:\\[\\])?\\s+${varName}\\b`,
   );
-  for (const line of lines) {
-    let m = line.match(exactPattern);
+  const colonPattern = new RegExp(`\\b${varName}\\s*:\\s*([A-Za-z_][A-Za-z0-9_]*(?:\\[\\])?)`);
+  for (let i = Math.min(lineNum, lines.length - 1); i >= 0; i--) {
+    let m = lines[i].match(exactPattern);
     if (m) return m[1];
+    let cm = lines[i].match(colonPattern);
+    if (cm) return cm[1];
   }
 
   // 2. new 实例化推断 (例如: var err = new TestError / err = new TestError)
   const newPattern = new RegExp(
     `\\b(?:var|let|const|)\\s*${varName}\\s*=\\s*new\\s+([A-Z][A-Za-z0-9_]*)`,
   );
-  for (const line of lines) {
-    let m = line.match(newPattern);
+  for (let i = Math.min(lineNum, lines.length - 1); i >= 0; i--) {
+    let m = lines[i].match(newPattern);
     if (m) return m[1];
   }
 
-  // 3. 字面量或表达式赋值推断 (例如: x = "100" / x = 12.3 / x = new Test().a())
+  // 3. 字面量或表达式赋值推断 (例如: x = "100" / x = 12.3 / x = fn<<<...>>>(...) / x = new Test().a())
   const assignRegex = new RegExp(
     `\\b(?:var|let|const|)\\s*${varName}\\s*=\\s*(.*);?`,
   );
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = Math.min(lineNum, lines.length - 1); i >= 0; i--) {
     let m = lines[i].match(assignRegex);
     if (m) {
       let val = m[1].trim().replace(/;$/, "").trim();
@@ -1202,6 +1300,15 @@ function resolveVarType(varName, text, docUri, lineNum) {
       if (val === "true" || val === "false") return "bool";
       if (/^-?\d+\.\d+$/.test(val)) return "float";
       if (/^-?\d+$/.test(val)) return "int";
+      if (val.startsWith("[")) return "array";
+      if (val.startsWith("{")) return "Map";
+      if (val.startsWith("(") && val.includes(",")) return "tuple";
+      const gpuLaunchM = val.match(/^([a-zA-Z_]\w*)\s*<<<[\s\S]*?>>>\s*\(/);
+      if (gpuLaunchM) {
+        const gf = globalFunctionsCache.get(gpuLaunchM[1]);
+        if (gf && gf[0]?.returnType) return gf[0].returnType + "[]";
+        return "array";
+      }
       if (val.startsWith("new ")) {
         const nm = val.match(/^new\s+([A-Z][a-zA-Z0-9_]*)/);
         if (nm && !val.includes(".")) return nm[1];
@@ -1210,6 +1317,11 @@ function resolveVarType(varName, text, docUri, lineNum) {
         const t = evaluateChainType(val, docUri, i, text);
         if (t) return t;
       }
+    }
+    const tupAssignM = lines[i].match(new RegExp(`^\\s*(?:var\\s+)?\\([^)]*\\b${varName}\\b[^)]*\\)\\s*=\\s*(.*);?$`));
+    if (tupAssignM) {
+      const rhs = tupAssignM[1].trim();
+      if (/<<<[\s\S]*?>>>/.test(rhs)) return "array";
     }
   }
 
@@ -1668,6 +1780,66 @@ function buildCompletions(text, line, col, docUri) {
       insertTextFormat: 2, insertText: " * $0\n */", sortText: "0" }];
   }
 
+  // ─── 3.5 @ 注解补全 (@JitToGpu 等) ───────────────────────────────────────
+  if (/@\s*$/.test(beforePrefix)) {
+    return filterItems([
+      {
+        label: "JitToGpu",
+        kind: 15 /*Snippet*/,
+        insertTextFormat: 2,
+        insertText: "JitToGpu\nfun ${1:kernel_name}(gpu, ${2:arr}: f32[]) -> f32 {\n\tvar i = gpu.global_id();\n\t$0\n}",
+        detail: "@JitToGpu — Compile function to GPU kernel (CUDA/OpenCL)",
+        sortText: "0",
+      },
+    ]);
+  }
+
+  // ─── 3.6 <<<grid, block>>> 启动参数上下文补全 ──────────────────────────────
+  if (/<<<[^>\n]*$/.test(beforePrefix)) {
+    return filterItems([
+      { label: "grid", kind: 5 /*Field*/, insertTextFormat: 2, insertText: "grid: ${1:1}", detail: "CUDA grid dimension", sortText: "0" },
+      { label: "block", kind: 5 /*Field*/, insertTextFormat: 2, insertText: "block: ${1:256}", detail: "CUDA block dimension", sortText: "0" },
+    ]);
+  }
+
+  // ─── 3.7 -> 返回类型位置 / 参数 : 类型位置补全 ─────────────────────────────
+  if (/->\s*$/.test(beforePrefix) || /\bfun\s+[a-zA-Z_]\w*\s*\([^)]*:\s*$/.test(beforePrefix)) {
+    const typeList = ["f32", "f32[]", "f64", "f64[]", "i32", "i32[]", "i64", "i64[]", "int", "float", "string", "bool", "void", "Map", "ptr", "function"];
+    const tItems = typeList.map((t) => ({ label: t, kind: 25 /*TypeParameter*/, detail: "TzdLang type", sortText: "0" }));
+    for (const [cn, def] of classCache.entries()) {
+      if (!def._file && cn && !cn.startsWith("_")) {
+        tItems.push({ label: cn, kind: 7 /*Class*/, detail: "class", sortText: "1" });
+      }
+    }
+    return filterItems(tItems);
+  }
+
+  // ─── 3.8 import "..." 路径自动补全 ─────────────────────────────────────────
+  const impPathMatch = before.match(/^\s*import\s+["']([^"']*)$/);
+  if (impPathMatch) {
+    const impItems = [];
+    const seenPaths = new Set();
+    const scanDir = (baseDir, relPrefix = "") => {
+      try {
+        if (!fs.existsSync(baseDir)) return;
+        for (const ent of fs.readdirSync(baseDir, { withFileTypes: true })) {
+          const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+          if (ent.isDirectory()) scanDir(path.join(baseDir, ent.name), rel);
+          else if (ent.name.endsWith(".tzd") && !seenPaths.has(rel)) {
+            seenPaths.add(rel);
+            impItems.push({ label: rel, kind: 17 /*File*/, detail: "TzdLang module", sortText: "0" });
+          }
+        }
+      } catch {}
+    };
+    scanDir(path.join(__dirname, "..", "stdlib"));
+    try {
+      const curDir = path.dirname(URI.parse(docUri).fsPath);
+      scanDir(curDir);
+    } catch {}
+    return impItems.filter((it) => it.label.toLowerCase().includes(impPathMatch[1].toLowerCase()));
+  }
+
   // ─── 4. 成员访问（点号）上下文 ───────────────────────────────────────────────
   // 判断：去掉 prefix 后以 . 结尾（如 "obj." 或 "new A().b." 或 "obj.m")
   {
@@ -1676,7 +1848,74 @@ function buildCompletions(text, line, col, docUri) {
     const dotBeforePrefix = /\.\s*$/.test(beforePrefix);
     if (dotCtx || /\.\s*$/.test(beforePrefix)) {
       const exprPart = extractExpressionBeforeDot(beforePrefix);
+      if (exprPart === "gpu") {
+        const gpuItems = [
+          { label: "global_id", kind: 2, insertTextFormat: 2, insertText: "global_id()", detail: "fun global_id() -> int", documentation: { kind: "markdown", value: "Global thread index (`block_id * block_dim + thread_id`)." }, sortText: "0" },
+          { label: "thread_id", kind: 2, insertTextFormat: 2, insertText: "thread_id()", detail: "fun thread_id() -> int", documentation: { kind: "markdown", value: "Thread index within the current block (`threadIdx.x`)." }, sortText: "0" },
+          { label: "block_id", kind: 2, insertTextFormat: 2, insertText: "block_id()", detail: "fun block_id() -> int", documentation: { kind: "markdown", value: "Block index within the grid (`blockIdx.x`)." }, sortText: "0" },
+          { label: "block_dim", kind: 2, insertTextFormat: 2, insertText: "block_dim()", detail: "fun block_dim() -> int", documentation: { kind: "markdown", value: "Number of threads per block (`blockDim.x`)." }, sortText: "0" },
+          { label: "grid_dim", kind: 2, insertTextFormat: 2, insertText: "grid_dim()", detail: "fun grid_dim() -> int", documentation: { kind: "markdown", value: "Number of blocks in the grid (`gridDim.x`)." }, sortText: "0" },
+          { label: "sync", kind: 2, insertTextFormat: 2, insertText: "sync()", detail: "fun sync() -> void", documentation: { kind: "markdown", value: "Synchronize all threads in the current block (`__syncthreads()`)." }, sortText: "1" },
+          { label: "barrier", kind: 2, insertTextFormat: 2, insertText: "barrier()", detail: "fun barrier() -> void", documentation: { kind: "markdown", value: "Block-level thread barrier." }, sortText: "1" },
+          { label: "inject", kind: 2, insertTextFormat: 2, insertText: "inject(\"${1:name}\", ${2:value})", detail: "fun inject(name: string, value: any) -> void", documentation: { kind: "markdown", value: "Inject a CPU scalar, array, object, or function into `gpu.<name>` for `@JitToGpu`." }, sortText: "0" },
+          { label: "call_cpu", kind: 2, insertTextFormat: 2, insertText: "call_cpu(\"${1:cpu_fn}\", ${2:args})", detail: "fun call_cpu(fn, ...args) -> void", documentation: { kind: "markdown", value: "Enqueue a call from a `@JitToGpu` GPU kernel/helper to execute a CPU function (up to 8 numeric args) after kernel completion." }, sortText: "0" },
+          { label: "math", kind: 9 /*Module*/, detail: "gpu.math namespace", documentation: { kind: "markdown", value: "GPU math functions (`sin`, `cos`, `tan`, `sqrt`, `exp`, `log`, `pow`, `fma`, ...)." }, sortText: "0" },
+        ];
+        // Scan current document for gpu.inject("name", ...)
+        const injectRe = /gpu\.inject\s*\(\s*["']([a-zA-Z_]\w*)["']\s*,\s*([^)]+)\)/g;
+        const seenInjected = new Set(gpuItems.map((it) => it.label));
+        let im;
+        while ((im = injectRe.exec(text)) !== null) {
+          const injName = im[1];
+          const injExpr = im[2].trim();
+          if (!seenInjected.has(injName)) {
+            seenInjected.add(injName);
+            gpuItems.push({
+              label: injName,
+              kind: 5 /*Field*/,
+              detail: `injected from ${injExpr}`,
+              documentation: { kind: "markdown", value: `Injected via \`gpu.inject("${injName}", ${injExpr})\`.` },
+              sortText: "0",
+            });
+          }
+        }
+        return filterItems(gpuItems);
+      }
+      if (exprPart === "gpu.math") {
+        const mathFns = [
+          "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+          "sinh", "cosh", "tanh", "sqrt", "rsqrt", "exp", "exp2",
+          "log", "log2", "log10", "pow", "abs", "fabs", "floor",
+          "ceil", "round", "trunc", "min", "max", "fmin", "fmax",
+          "fma", "clamp", "lerp", "mix", "step", "smoothstep", "isnan", "isinf",
+        ];
+        return filterItems(mathFns.map((fn) => ({
+          label: fn,
+          kind: 2 /*Method*/,
+          insertTextFormat: 2,
+          insertText: `${fn}($0)`,
+          detail: `gpu.math.${fn}(...)`,
+          sortText: "0",
+        })));
+      }
       if (exprPart) {
+        // Check enum members first: enum <exprPart> { A, B, C }
+        const enumRe = new RegExp(`\\benum\\s+${exprPart.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([\\s\\S]*?)\\}`);
+        const enumM = enumRe.exec(text);
+        if (enumM) {
+          const enumItems = enumM[1]
+            .split(",")
+            .map((s) => s.replace(/\/\/.*/g, "").trim())
+            .filter((s) => /^[a-zA-Z_]\w*$/.test(s))
+            .map((v) => ({
+              label: v,
+              kind: 20 /*EnumMember*/,
+              detail: `${exprPart}.${v}`,
+              sortText: "0",
+            }));
+          if (enumItems.length > 0) return filterItems(enumItems);
+        }
+
         const isSuper = exprPart === "super";
         const targetType = evaluateChainType(exprPart, docUri, line, text);
         if (targetType) {
@@ -1709,7 +1948,33 @@ function buildCompletions(text, line, col, docUri) {
               });
             }
           }
-          return filterItems(items);
+          if (items.length > 0) return filterItems(items);
+        }
+
+        // IDEA-style Postfix Completions (e.g. arr.for, cond.if, x.print, x.len, x.toString, x.ret, x.var)
+        const dotPos = beforePrefix.lastIndexOf(".");
+        const exprStartCol = dotPos - exprPart.length;
+        if (dotPos >= 0 && exprStartCol >= 0) {
+          const delRange = Range.create(line, exprStartCol, line, dotPos + 1);
+          const makePostfix = (label, insertText, detail) => ({
+            label,
+            kind: 15 /*Snippet*/,
+            insertTextFormat: 2,
+            insertText,
+            detail: `Postfix: ${detail}`,
+            additionalTextEdits: [TextEdit.del(delRange)],
+            sortText: "9",
+          });
+          const postfixItems = [
+            makePostfix("print", `print(${exprPart});$0`, `print(${exprPart})`),
+            makePostfix("toString", `toString(${exprPart})$0`, `toString(${exprPart})`),
+            makePostfix("len", `len(${exprPart})$0`, `len(${exprPart})`),
+            makePostfix("if", `if (${exprPart}) {\n\t$0\n}`, `if (${exprPart}) { ... }`),
+            makePostfix("for", `for (\${1:item} : ${exprPart}) {\n\t$0\n}`, `for (item : ${exprPart}) { ... }`),
+            makePostfix("ret", `ret ${exprPart};$0`, `ret ${exprPart};`),
+            makePostfix("var", `var \${1:v} = ${exprPart};$0`, `var v = ${exprPart};`),
+          ];
+          return filterItems(postfixItems);
         }
       }
       // 点号上下文但目标类型未能推断 → 返回空，避免乱提示
@@ -1734,7 +1999,17 @@ function buildCompletions(text, line, col, docUri) {
     for (const c of cachedRuntimeSymbols.classes) {
       items.push({ label: c, kind: 7 /*Class*/, insertTextFormat: 2, insertText: `${c}($0)`, detail: "Native C++ Class", sortText: "2" });
     }
-    return filterItems(items);
+    // Deduplicate items by label + kind while preserving highest-priority entry
+  const deduped = [];
+  const seenKeys = new Set();
+  for (const it of items) {
+    const key = `${it.label}::${it.kind}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      deduped.push(it);
+    }
+  }
+  return filterItems(deduped);
   }
 
   // ─── 6. var/let/const 类型位置 → 只提示类型名 ──────────────────────────
@@ -1744,7 +2019,7 @@ function buildCompletions(text, line, col, docUri) {
     // 这里只在 "var " 后面有前缀才提示
     if (/\b(?:var|let|const)\s+$/.test(before)) {
       const typeItems = [];
-      const PRIMITIVE_TYPES = ["int","string","bool","float","void"];
+      const PRIMITIVE_TYPES = ["int","string","bool","float","void","f32","f64","i32","i64","Map"];
       for (const t of PRIMITIVE_TYPES) typeItems.push({ label: t, kind: 25 /*TypeParameter*/, detail: "primitive type", sortText: "0" });
       for (const [cn] of classCache.entries()) {
         if (!cn.startsWith("file:///") && !cn.startsWith("_")) {
@@ -1799,12 +2074,17 @@ function buildCompletions(text, line, col, docUri) {
     }
   }
 
+  const inGpuContext = isInsideJitToGpu(text, line);
+
   //   b. 可见局部变量（作用域相关，优先级高）
-  for (const v of extractVisibleLocals(text)) {
-    if (!KEYWORDS.has(v.name)) {
+  for (const v of extractVisibleLocals(text, line)) {
+    if (!KEYWORDS.has(v.name) || v.name === "gpu") {
       items.push({ label: v.name, kind: 6 /*Variable*/,
-        detail: v.type ? `${v.type}` : v.kind, sortText: "1" });
+        detail: v.type ? `${v.type}` : v.kind, sortText: v.name === "gpu" && inGpuContext ? "0" : "1" });
     }
+  }
+  if (inGpuContext) {
+    items.push({ label: "gpu", kind: 9 /*Module*/, detail: "@JitToGpu context handle", sortText: "0" });
   }
 
   //   c. 全局函数 (包含跨文件导入的全局函数)
@@ -1874,7 +2154,17 @@ function buildCompletions(text, line, col, docUri) {
     });
   }
 
-  return filterItems(items);
+  // Deduplicate items by label + kind while preserving highest-priority entry
+  const deduped = [];
+  const seenKeys = new Set();
+  for (const it of items) {
+    const key = `${it.label}::${it.kind}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      deduped.push(it);
+    }
+  }
+  return filterItems(deduped);
 }
 
 connection.onSignatureHelp((params) => {
@@ -1924,18 +2214,56 @@ connection.onSignatureHelp((params) => {
     return commas;
   }
 
+  // Find enclosing unclosed '(' so signature help works across all arguments (1st, 2nd, 3rd...)
+  let parenIdx = -1;
+  {
+    let depth = 0;
+    for (let i = beforeCursor.length - 1; i >= 0; i--) {
+      const ch = beforeCursor[i];
+      if (ch === ")" || ch === "]") depth++;
+      else if (ch === "(" || ch === "[") {
+        if (depth === 0 && ch === "(") { parenIdx = i; break; }
+        if (depth > 0) depth--;
+      }
+    }
+  }
+  if (parenIdx === -1) return null;
+  const callPrefix = beforeCursor.slice(0, parenIdx).trimEnd();
+  const activeParam = countActiveParam(beforeCursor);
+
   // 1. new ClassName(  → 构造函数签名
-  const newMatch = beforeCursor.match(/\bnew\s+([A-Z]\w*)\s*\($/);
+  const newMatch = callPrefix.match(/\bnew\s+([A-Z]\w*)$/);
   if (newMatch) {
     const def = classCache.get(newMatch[1]);
     if (def) {
       const ctors = def.members.filter((m) => m.kind === "constructor");
-      if (ctors.length > 0) return buildSigResult(ctors, newMatch[1]);
+      if (ctors.length > 0) return { ...buildSigResult(ctors, newMatch[1]), activeParameter: activeParam };
+    }
+  }
+
+  // 1.5 gpu.<method>( / gpu.math.<fn>(
+  const gpuMathSig = callPrefix.match(/\bgpu\.math\.([a-zA-Z_]\w*)$/);
+  if (gpuMathSig) {
+    return {
+      signatures: [{ label: `gpu.math.${gpuMathSig[1]}(x, ...) -> float`, documentation: `GPU math intrinsic \`${gpuMathSig[1]}\`.`, parameters: [{ label: "x" }] }],
+      activeSignature: 0,
+      activeParameter: activeParam,
+    };
+  }
+  const gpuSig = callPrefix.match(/\bgpu\.([a-zA-Z_]\w*)$/);
+  if (gpuSig) {
+    const d = cachedRuntimeSymbols.docs[`gpu.${gpuSig[1]}`];
+    if (d) {
+      return {
+        signatures: [{ label: d.signature || `gpu.${gpuSig[1]}(...)`, documentation: { kind: "markdown", value: d.description || "" }, parameters: (d.signature?.match(/\(([^)]*)\)/)?.[1] || "").split(",").filter((p) => p.trim()).map((p) => ({ label: p.trim() })) }],
+        activeSignature: 0,
+        activeParameter: activeParam,
+      };
     }
   }
 
   // 2. obj.method(  → 成员方法签名（支持链式推断）
-  const memberCallMatch = beforeCursor.match(/^(.*)\.\s*([a-zA-Z_]\w*)\s*\($/);
+  const memberCallMatch = callPrefix.match(/^(.*)\.\s*([a-zA-Z_]\w*)$/);
   if (memberCallMatch) {
     const exprPart = memberCallMatch[1];
     const methodName = memberCallMatch[2];
@@ -1951,12 +2279,13 @@ connection.onSignatureHelp((params) => {
       const methods = allMembers.filter(
         (m) => m.name === methodName && m.kind === "method",
       );
-      if (methods.length > 0) return buildSigResult(methods, targetType);
+      if (methods.length > 0) return { ...buildSigResult(methods, targetType), activeParameter: activeParam };
     }
   }
 
-  // 3. 全局函数 fname(
-  const globalFnMatch = beforeCursor.match(/\b([a-zA-Z_]\w*)\s*\($/);
+  // 3. 全局函数 fname( 或 fname<<<grid: G, block: B>>>(
+  const strippedLaunchPrefix = callPrefix.replace(/<<<[\s\S]*?>>>\s*$/, "").trimEnd();
+  const globalFnMatch = strippedLaunchPrefix.match(/\b([a-zA-Z_]\w*)$/);
   if (globalFnMatch) {
     const fnName = globalFnMatch[1];
     // 在 classCache 里找
@@ -1967,7 +2296,7 @@ connection.onSignatureHelp((params) => {
         const methods = def.members.filter(
           (m) => m.name === fnName && m.kind === "method",
         );
-        if (methods.length > 0) return buildSigResult(methods, def.className);
+        if (methods.length > 0) return { ...buildSigResult(methods, def.className), activeParameter: activeParam };
       }
     }
     // 直接正则扫描全局 fun fnName(...)
@@ -1996,9 +2325,41 @@ connection.onSignatureHelp((params) => {
             },
           ],
           activeSignature: 0,
-          activeParameter: countActiveParam(beforeCursor),
+          activeParameter: activeParam,
         };
       }
+    }
+    // 跨文件全局函数
+    if (globalFunctionsCache.has(fnName)) {
+      const fns = globalFunctionsCache.get(fnName);
+      if (fns && fns.length > 0) {
+        return {
+          signatures: fns.map((f) => ({
+            label: `fun ${fnName}(${f.signature || ""})${f.returnType ? " -> " + f.returnType : ""}`,
+            documentation: f.docComment ? { kind: "markdown", value: f.docComment } : `fun ${fnName}`,
+            parameters: (f.signature || "").split(",").filter((p) => p.trim()).map((p) => ({ label: p.trim() })),
+          })),
+          activeSignature: 0,
+          activeParameter: activeParam,
+        };
+      }
+    }
+    // 内置本地 C++ 函数文档
+    const bd = cachedRuntimeSymbols.docs[fnName];
+    if (bd) {
+      const sigStr = bd.signature || `${fnName}(...)`;
+      const paramStr = sigStr.match(/\(([^)]*)\)/)?.[1] || "";
+      return {
+        signatures: [
+          {
+            label: sigStr,
+            documentation: { kind: "markdown", value: bd.description || "" },
+            parameters: paramStr.split(",").filter((p) => p.trim()).map((p) => ({ label: p.trim() })),
+          },
+        ],
+        activeSignature: 0,
+        activeParameter: activeParam,
+      };
     }
   }
 
@@ -2038,9 +2399,51 @@ connection.onHover((params) => {
 
   // ⭐ 优先级 1：点号访问的类成员 (例如 A.a 或 err.toString() 或 MathToolkit.square() 或 new Test().a() 或 new Test().a().b())
   const beforeHover = currentLine.slice(0, start);
+  if (/@\s*$/.test(beforeHover) && word === "JitToGpu") {
+    const docMd = getBuiltinDocMarkdown("JitToGpu") ||
+      "```tzdlang\n@JitToGpu\n```\nCompile this function into a GPU kernel (supports `<<<grid: G, block: B>>>` launch and direct CPU-style calls).";
+    return { contents: { kind: MarkupKind.Markdown, value: docMd } };
+  }
   const isMemberHover = /\.\s*$/.test(beforeHover);
   if (isMemberHover) {
     const exprBeforeDot = extractExpressionBeforeDot(beforeHover);
+    if (exprBeforeDot === "gpu") {
+      const builtinGpuDoc = getBuiltinDocMarkdown(`gpu.${word}`);
+      if (builtinGpuDoc) {
+        return { contents: { kind: MarkupKind.Markdown, value: builtinGpuDoc } };
+      }
+      const gpuStaticDocs = {
+        thread_id: "```tzdlang\nfun gpu.thread_id() -> int\n```\nThread index within the current block (`threadIdx.x`).",
+        block_id: "```tzdlang\nfun gpu.block_id() -> int\n```\nBlock index within the grid (`blockIdx.x`).",
+        block_dim: "```tzdlang\nfun gpu.block_dim() -> int\n```\nNumber of threads per block (`blockDim.x`).",
+        grid_dim: "```tzdlang\nfun gpu.grid_dim() -> int\n```\nNumber of blocks in the grid (`gridDim.x`).",
+        sync: "```tzdlang\nfun gpu.sync() -> void\n```\nSynchronize threads within the current block (`__syncthreads()`).",
+        barrier: "```tzdlang\nfun gpu.barrier() -> void\n```\nBlock-level thread barrier.",
+        call_cpu: "```tzdlang\nfun gpu.call_cpu(fn, ...args) -> void\n```\nExecute a CPU-context function from inside `@JitToGpu` (pass function name string or identifier + up to 8 numeric arguments).",
+        math: "```tzdlang\nnamespace gpu.math\n```\nGPU math intrinsics (`sin`, `cos`, `tan`, `sqrt`, `exp`, `log`, `pow`, `fma`, ...).",
+      };
+      if (gpuStaticDocs[word]) {
+        return { contents: { kind: MarkupKind.Markdown, value: gpuStaticDocs[word] } };
+      }
+      const escapedWord = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const injMatch = text.match(new RegExp(`gpu\\.inject\\s*\\(\\s*["']${escapedWord}["']\\s*,\\s*([^)]+)\\)`));
+      if (injMatch) {
+        return {
+          contents: {
+            kind: MarkupKind.Markdown,
+            value: `\`\`\`tzdlang\ngpu.${word}\n\`\`\`\nInjected via \`gpu.inject("${word}", ${injMatch[1].trim()})\`.`,
+          },
+        };
+      }
+    }
+    if (exprBeforeDot === "gpu.math") {
+      return {
+        contents: {
+          kind: MarkupKind.Markdown,
+          value: `\`\`\`tzdlang\nfun gpu.math.${word}(...)\n\`\`\`\nGPU math intrinsic \`${word}\`.`,
+        },
+      };
+    }
     let hoverTargetClass = null;
     if (exprBeforeDot) {
       hoverTargetClass = evaluateChainType(
@@ -2179,7 +2582,16 @@ connection.onHover((params) => {
 function checkUndeclared(text, docUri) {
   const diags = [];
   const lines = text.split("\n");
-  const allowed = new Set(KEYWORDS);
+  const allowed = new Set([
+    ...KEYWORDS,
+    "JitToGpu",
+    "gpu",
+    "f32",
+    "f64",
+    "i32",
+    "i64",
+    "Map",
+  ]);
 
   for (const cls of classCache.keys()) {
     if (!cls.startsWith("file:///") && !cls.startsWith("_")) allowed.add(cls);
@@ -2212,6 +2624,15 @@ function checkUndeclared(text, docUri) {
     m.split("\n").map((ln, i) => (i === 0 ? "" : " ".repeat(ln.length))).join("\n")
   );
   const strippedLines = strippedText.split("\n");
+  for (const sl of strippedLines) {
+    const tupM = sl.match(/^\s*(?:var\s+)?\(([^)]+)\)\s*=/);
+    if (tupM) {
+      for (const part of tupM[1].split(",")) {
+        const id = part.trim();
+        if (/^[a-zA-Z_]\w*$/.test(id)) allowed.add(id);
+      }
+    }
+  }
 
   for (let i = 0; i < lines.length; i++) {
     let origLine = lines[i];
@@ -2382,8 +2803,8 @@ connection.onInitialize((params) => {
   return {
     capabilities: {
       textDocumentSync: { openClose: true, change: TextDocumentSyncKind.Full },
-      completionProvider: { triggerCharacters: [".", ":"] },
-      signatureHelpProvider: { triggerCharacters: ["("] },
+      completionProvider: { triggerCharacters: [".", ":", "@", "<", ">", "/", "\"", "'"] },
+      signatureHelpProvider: { triggerCharacters: ["(", ","] },
       hoverProvider: true,
       definitionProvider: true,
     },
@@ -2437,7 +2858,7 @@ function findDefinition(docUri, text, line, col) {
 
   // ⭐ 新增功能：计算鼠标所在位置的方法调用参数个数
   const afterWord = currentLine.substring(start);
-  const callMatch = afterWord.match(/^[a-zA-Z_]\w*\s*\(([^)]*)\)/);
+  const callMatch = afterWord.match(/^[a-zA-Z_]\w*\s*(?:<<<[\s\S]*?>>>)?\s*\(([^)]*)\)/);
   let calledArgsCount = -1; // -1 表示这不是一个函数调用，或者无法识别参数
   if (callMatch) {
     const argsStr = callMatch[1].trim();
@@ -2478,6 +2899,20 @@ function findDefinition(docUri, text, line, col) {
   // 2. 点号成员跳转 (例如 e.message 或 MathToolkit.square(6) 或 new Test().a() 或 new Test().a().b())
   if (isMemberAccess) {
     const exprBeforeDot = extractExpressionBeforeDot(beforeCursor);
+    if (exprBeforeDot === "gpu") {
+      const injPattern = new RegExp(`gpu\\.inject\\s*\\(\\s*["']${escaped}["']\\s*,`);
+      for (let i = 0; i < lines.length; i++) {
+        const m = injPattern.exec(lines[i]);
+        if (m) {
+          const colPos = lines[i].indexOf(word, m.index);
+          return {
+            uri: docUri,
+            range: Range.create(i, colPos, i, colPos + word.length),
+          };
+        }
+      }
+      return null;
+    }
     let targetClass = null;
     if (exprBeforeDot) {
       targetClass = evaluateChainType(exprBeforeDot, docUri, line, text);
@@ -2575,8 +3010,15 @@ function findDefinition(docUri, text, line, col) {
         range: Range.create(i, matchCol, i, matchCol + word.length),
       };
 
-      // 如果参数严格匹配，直接返回
-      if (calledArgsCount !== -1 && defArgsCount === calledArgsCount)
+      // 如果参数严格匹配，直接返回 (支持 @JitToGpu 隐式首参 gpu)
+      const isGpuKernel =
+        (i > 0 && /@JitToGpu\b/.test(lines[i - 1])) ||
+        /^gpu(?:\s*,|$)/.test(defArgsStr);
+      if (
+        calledArgsCount !== -1 &&
+        (defArgsCount === calledArgsCount ||
+          (isGpuKernel && defArgsCount === calledArgsCount + 1))
+      )
         return loc;
       if (!fallbackLoc) fallbackLoc = loc;
     }

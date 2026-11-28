@@ -31,7 +31,8 @@
 - 🧠 **Native LibTorch Deep Learning Engine**: First-class Tensor types, autograd, neural network modules (`nn.Linear`, `nn.Sequential`), optimizers (SGD, Adam, AdamW), and GPU tensors directly within the language.
 - 💎 **Modern Object-Oriented Semantics**: Single inheritance, virtual method polymorphism, constructor cascading (`super`), dynamic typing with optional static typing.
 - 🛡️ **Robust Error & Concurrency Model**: Structured `try-catch-throw` exception handling, `in` type pattern matching, and native OS multi-threading (`Thread`).
-- 🛠️ **Full VS Code Extension & DAP Debugger**: Syntax highlighting, code completion, interactive step-by-step debugging (breakpoints, call stack, variable watches, expression evaluation).
+- 🛠️ **Full VS Code Extension & DAP Debugger (v0.3.0)**: Complete syntax highlighting, IDEA-level scope-aware & postfix completion, 542+ documented native functions, conditional/hit-count/logpoint/function/GPU breakpoints, expandable compound variables, and `gpuDebug` telemetry.
+- 🔥 **`@JitToGpu` CUDA GPU JIT & Multi-Return Destructuring**: Write GPU kernels directly in TzdLang with `@JitToGpu`, `<<<grid: G, block: B>>>`, `gpu.inject`, `gpu.call_cpu`, device `print`, zero-overhead GPU breakpoints, and `ret (a, b, c);` / `(a, b, c) = fn();` across CPU & GPU (see [Wiki](wiki/Gpu-Jit-and-MultiReturn.md)).
 - 🔌 **Decoupled Dynamic Library & Multi-Language SDK (`tzd.dll`)**:
   - **Modular Core**: Core VM and execution engines decoupled into `tzd.dll`, providing pure C ABI (`tzd.h`) and modern C++20 (`tzd.hpp`) object-oriented embedding.
   - **Low-Overhead Tool Interface (TZD TI)**: JVMTI-style atomic event callbacks with near-zero runtime overhead, supporting breakpoints, stepping, exception hooks, **thread lifecycle events**, and **querying declared live instances by class name** (`tzd_ti_get_objects_by_class`).

@@ -47,6 +47,10 @@ public:
     return visitChildren(ctx);
   }
 
+  virtual std::any visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
   virtual std::any visitVarDeclStmt(TzdLangParser::VarDeclStmtContext *ctx) override {
     return visitChildren(ctx);
   }
@@ -319,6 +323,10 @@ public:
     return visitChildren(ctx);
   }
 
+  virtual std::any visitGpuLaunchExpr(TzdLangParser::GpuLaunchExprContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
   virtual std::any visitLambdaExpr(TzdLangParser::LambdaExprContext *ctx) override {
     return visitChildren(ctx);
   }
@@ -340,6 +348,10 @@ public:
   }
 
   virtual std::any visitNewExpr(TzdLangParser::NewExprContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
+  virtual std::any visitTupleLiteralExpr(TzdLangParser::TupleLiteralExprContext *ctx) override {
     return visitChildren(ctx);
   }
 
@@ -380,6 +392,10 @@ public:
   }
 
   virtual std::any visitMapKey(TzdLangParser::MapKeyContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
+  virtual std::any visitGpuLaunchConfig(TzdLangParser::GpuLaunchConfigContext *ctx) override {
     return visitChildren(ctx);
   }
 

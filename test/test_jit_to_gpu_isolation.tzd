@@ -1,0 +1,10 @@
+// test_jit_to_gpu_isolation.tzd - Must fail compilation when calling non-GPU function
+fun cpu_only_helper(x) {
+    return x + 1;
+}
+
+@JitToGpu
+fun bad_gpu_kernel(gpu, a: f32[]) -> f32 {
+    var i = gpu.global_id();
+    return cpu_only_helper(a[i]);
+}

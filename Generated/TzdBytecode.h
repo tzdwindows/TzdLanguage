@@ -75,6 +75,35 @@ enum class OpCode : uint8_t {
     TRY          = 0x8B,   // arg1 = catch handler offset; register catch target
     TRY_END      = 0x8C,   // unregister current catch target
     INC_LOCAL    = 0x8D,   // arg1 = local slot, arg2 = delta (signed 32-bit int)
+    GPU_LAUNCH   = 0x8E,   // arg1 = func name const idx, arg2 = argc (pops block, grid, args)
+    MAKE_MAP     = 0x8F,   // arg1 = entry count (pops key, value pairs, pushes map)
+
+    // Fast superinstructions (peephole-generated)
+    PUSH_I32          = 0x90, // arg1 = signed 32-bit immediate int
+    RET_LOCAL         = 0x91, // arg1 = local slot; return locals[arg1]
+    LOCAL_SUB_IMM     = 0x92, // arg1 = local slot, arg2 = imm32; push locals[arg1] - arg2
+    LOCAL_ADD_IMM     = 0x93, // arg1 = local slot, arg2 = imm32; push locals[arg1] + arg2
+    ADD_LOCAL_TO_LOCAL= 0x94, // arg1 = dst slot, arg2 = src slot; locals[dst] += locals[src]
+
+    LT_JMP_FALSE      = 0x95, // arg1 = target
+    LE_JMP_FALSE      = 0x96, // arg1 = target
+    GT_JMP_FALSE      = 0x97, // arg1 = target
+    GE_JMP_FALSE      = 0x98, // arg1 = target
+    EQ_JMP_FALSE      = 0x99, // arg1 = target
+    NE_JMP_FALSE      = 0x9A, // arg1 = target
+
+    LOCAL_LT_IMM_JF   = 0x9B, // arg1 = slot, arg2 = imm32, cache = target
+    LOCAL_LE_IMM_JF   = 0x9C, // arg1 = slot, arg2 = imm32, cache = target
+    LOCAL_GT_IMM_JF   = 0x9D, // arg1 = slot, arg2 = imm32, cache = target
+    LOCAL_GE_IMM_JF   = 0x9E, // arg1 = slot, arg2 = imm32, cache = target
+    LOCAL_EQ_IMM_JF   = 0x9F, // arg1 = slot, arg2 = imm32, cache = target
+    LOCAL_NE_IMM_JF   = 0xA0, // arg1 = slot, arg2 = imm32, cache = target
+
+    LOCAL_LT_LOCAL_JF = 0xA1, // arg1 = slot1, arg2 = slot2, cache = target
+    LOCAL_LE_LOCAL_JF = 0xA2, // arg1 = slot1, arg2 = slot2, cache = target
+    LOCAL_GT_LOCAL_JF = 0xA3, // arg1 = slot1, arg2 = slot2, cache = target
+    LOCAL_GE_LOCAL_JF = 0xA4, // arg1 = slot1, arg2 = slot2, cache = target
+
     HALT = 0xFF,
 };
 
@@ -111,6 +140,7 @@ struct BytecodeFunc {
     std::vector<LocalType> localTypes;   // inferred type per local slot
     std::vector<std::string> localDeclaredTypes; // declared type per local slot
     std::vector<std::string> localNames;         // name per local slot
+    bool hasDeclaredTypes = false;               // true if any local/param has a declared type
 };
 
 // Bytecode module
@@ -138,6 +168,9 @@ public:
     // and computes maxStackDepth for each function. Returns false on error.
     bool verifyModule(BytecodeModule& mod, std::string* errMsg = nullptr);
 
+    // Peephole optimizer: fuses common patterns into superinstructions
+    void peepholeOptimize(BytecodeModule& mod);
+
     // Save bytecode to .tzdc file
     bool saveToFile(const BytecodeModule& module, const std::string& path);
 
@@ -149,6 +182,7 @@ public:
     virtual std::any visitBlockStmt(TzdLangParser::BlockStmtContext* ctx) override;
     virtual std::any visitFunDeclStmt(TzdLangParser::FunDeclStmtContext* ctx) override;
     virtual std::any visitVarDeclStmt(TzdLangParser::VarDeclStmtContext* ctx) override;
+    virtual std::any visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext* ctx) override;
     virtual std::any visitVariableDeclaration(TzdLangParser::VariableDeclarationContext* ctx) override;
     virtual std::any visitExprStmt(TzdLangParser::ExprStmtContext* ctx) override;
     virtual std::any visitIfStmt(TzdLangParser::IfStmtContext* ctx) override;
@@ -180,10 +214,12 @@ public:
     virtual std::any visitRelationalExpr(TzdLangParser::RelationalExprContext* ctx) override;
     virtual std::any visitAssignmentExpr(TzdLangParser::AssignmentExprContext* ctx) override;
     virtual std::any visitCallExpr(TzdLangParser::CallExprContext* ctx) override;
+    virtual std::any visitGpuLaunchExpr(TzdLangParser::GpuLaunchExprContext* ctx) override;
     virtual std::any visitMemberAccessExpr(TzdLangParser::MemberAccessExprContext* ctx) override;
     virtual std::any visitIndexExpr(TzdLangParser::IndexExprContext* ctx) override;
     virtual std::any visitNewExpr(TzdLangParser::NewExprContext* ctx) override;
     virtual std::any visitArrayLiteralExpr(TzdLangParser::ArrayLiteralExprContext* ctx) override;
+    virtual std::any visitTupleLiteralExpr(TzdLangParser::TupleLiteralExprContext* ctx) override;
     virtual std::any visitMapLiteralExpr(TzdLangParser::MapLiteralExprContext* ctx) override;
     virtual std::any visitParenExpr(TzdLangParser::ParenExprContext* ctx) override;
     virtual std::any visitIntExpr(TzdLangParser::IntExprContext* ctx) override;
@@ -244,10 +280,40 @@ private:
     std::vector<std::string> extractParamNames(TzdLangParser::ParamListContext* pl) const;
 };
 
+// Compact 16-byte VM value representation for L1-cache-friendly stack/locals
+struct BoxedVal {
+    uint32_t refCount;
+    TzdValue val;
+    BoxedVal() : refCount(1) {}
+    explicit BoxedVal(const TzdValue& v) : refCount(1), val(v) {}
+    explicit BoxedVal(TzdValue&& v) : refCount(1), val(std::move(v)) {}
+};
+
+struct VMVal {
+    enum Tag : uint8_t {
+        V_NONE = 0,
+        V_INT,
+        V_DOUBLE,
+        V_BOOL,
+        V_INSTANCE,
+        V_BOXED
+    };
+    Tag tag = V_NONE;
+    union {
+        int64_t iVal;
+        double dVal;
+        bool bVal;
+        TzdInstance* inst;
+        BoxedVal* boxed;
+    };
+    VMVal() : tag(V_NONE), iVal(0) {}
+};
+
 // Bytecode VM: execute bytecode
 class TzdBytecodeVM {
 public:
     TzdBytecodeVM(TzdInterpreter* interp);
+    ~TzdBytecodeVM();
 
     // Execute a bytecode module
     TzdValue execute(const BytecodeModule& module);
@@ -261,8 +327,8 @@ public:
 private:
     TzdInterpreter* m_interp;
     const BytecodeModule* m_module = nullptr;
-    std::vector<TzdValue> m_stack;
-    std::vector<TzdValue> m_locals;
+    std::vector<VMVal> m_vmStack;
+    std::vector<VMVal> m_vmLocals;
     size_t m_sp = 0;
     size_t m_localTop = 0;
 
@@ -275,6 +341,16 @@ private:
         std::string catchVar;
     };
     std::vector<CatchFrame> m_handlers;
+
+    struct CallFrame {
+        size_t funcIndex;
+        const Instruction* code;
+        const Instruction* ip;
+        size_t localBase;
+        size_t stackBase;
+        size_t handlerBase;
+    };
+    std::vector<CallFrame> m_frames;
 
     TzdValue runBytecodeFunc(const BytecodeModule& module, size_t funcIndex,
                              const std::vector<TzdValue>& args);

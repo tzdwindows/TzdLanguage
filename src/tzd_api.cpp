@@ -18,6 +18,7 @@
 #include "TzdCommandSystem.h"
 #include "TzdExeCompiler.h"
 #include "TzdDynamicCompressor.h"
+#include "src/TzdGpuJit.h"
 #include <colunwind/colunwind.h>
 
 #include <iostream>
@@ -2339,5 +2340,92 @@ TZD_API int tzd_get_hardware_info(tzd_hardware_info_t* out_info) {
     strncpy_s(out_info->cpu_brand, sizeof(out_info->cpu_brand), "POSIX Generic", _TRUNCATE);
 #endif
 
+    return TZD_OK;
+}
+
+// =========================================================================
+// 12. @JitToGpu GPU JIT & Host Bridge API Implementation
+// =========================================================================
+TZD_API int tzd_gpu_is_available(void) {
+    return tzd_gpu::TzdGpuJitManager::getInstance().isCudaAvailable() ? 1 : 0;
+}
+
+TZD_API int tzd_gpu_set_debug(int enabled) {
+    tzd_gpu::TzdGpuJitManager::getInstance().setDebugMode(enabled != 0);
+    return TZD_OK;
+}
+
+TZD_API int tzd_gpu_get_debug(void) {
+    return tzd_gpu::TzdGpuJitManager::getInstance().isDebugMode() ? 1 : 0;
+}
+
+TZD_API int tzd_gpu_inject_double(const char* name, double value) {
+    if (!name || !*name) return TZD_ERR_INVALID_ARG;
+    try {
+        tzd_gpu::TzdGpuJitManager::getInstance().injectObject(name, TzdValue(value));
+        return TZD_OK;
+    } catch (const std::exception& e) {
+        g_lastError = e.what();
+        return TZD_ERR_RUNTIME;
+    }
+}
+
+TZD_API int tzd_gpu_inject_double_array(const char* name, const double* data, size_t count) {
+    if (!name || !*name) return TZD_ERR_INVALID_ARG;
+    if (count > 0 && !data) return TZD_ERR_INVALID_ARG;
+    try {
+        TzdValue arr;
+        arr.type = TzdValue::ARRAY;
+        arr.isNativeDoubleArr = true;
+        if (count > 0) {
+            arr.nativeArr.assign(data, data + count);
+        }
+        arr.syncFastBuf();
+        tzd_gpu::TzdGpuJitManager::getInstance().injectObject(name, arr);
+        return TZD_OK;
+    } catch (const std::exception& e) {
+        g_lastError = e.what();
+        return TZD_ERR_RUNTIME;
+    }
+}
+
+TZD_API int tzd_gpu_inject_object(const char* name, tzd_object_t obj) {
+    if (!name || !*name || !obj) return TZD_ERR_INVALID_ARG;
+    try {
+        const TzdValue* val = reinterpret_cast<const TzdValue*>(obj);
+        tzd_gpu::TzdGpuJitManager::getInstance().injectObject(name, *val);
+        return TZD_OK;
+    } catch (const std::exception& e) {
+        g_lastError = e.what();
+        return TZD_ERR_RUNTIME;
+    }
+}
+
+TZD_API int tzd_gpu_compile(const char* func_name) {
+    if (!func_name || !*func_name) return TZD_ERR_INVALID_ARG;
+    try {
+        tzd_gpu::TzdGpuJitManager::getInstance().compileFunction(func_name, false);
+        return TZD_OK;
+    } catch (const std::exception& e) {
+        g_lastError = e.what();
+        return TZD_ERR_RUNTIME;
+    }
+}
+
+TZD_API int tzd_gpu_get_cuda_source(const char* func_name, char* out_buf, size_t out_buf_size) {
+    if (!func_name || !*func_name || !out_buf || out_buf_size == 0) return TZD_ERR_INVALID_ARG;
+    std::string src = tzd_gpu::TzdGpuJitManager::getInstance().getCudaSource(func_name);
+    if (src.empty()) return TZD_ERR_NOT_FOUND;
+    copyToBuffer(src, out_buf, out_buf_size);
+    return TZD_OK;
+}
+
+TZD_API int tzd_gpu_clear_pool(void) {
+    tzd_gpu::TzdGpuJitManager::getInstance().clearDevicePool();
+    return TZD_OK;
+}
+
+TZD_API int tzd_gpu_reset(void) {
+    tzd_gpu::TzdGpuJitManager::getInstance().reset();
     return TZD_OK;
 }

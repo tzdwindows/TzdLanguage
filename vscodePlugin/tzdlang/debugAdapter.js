@@ -64,6 +64,12 @@ class TzdDebugSession {
 
     // 缓存待同步的断点映射: Map<normalizedFilePath, Array<{ line: number }>>
     this.breakpointsMap = new Map();
+    this.breakpointMeta = new Map(); // key: `${normPath}:${line}` -> { condition, hitCondition, logMessage, hitCount }
+    this.functionBreakpoints = [];
+    this.programPath = "";
+    this.varRefSeq = 2000;
+    this.varRefMap = new Map(); // varRef -> { expr, kind }
+    this.lastVarsCache = [];
   }
 
   // ─── DAP 消息基础结构 ──────────────────────────────────────────────────────
@@ -122,6 +128,9 @@ class TzdDebugSession {
         case "setBreakpoints":
           await this.handleSetBreakpoints(message, args);
           break;
+        case "setFunctionBreakpoints":
+          await this.handleSetFunctionBreakpoints(message, args);
+          break;
         case "setExceptionBreakpoints":
           this.sendResponse(message, {});
           break;
@@ -139,6 +148,12 @@ class TzdDebugSession {
           break;
         case "variables":
           await this.handleVariables(message, args);
+          break;
+        case "setVariable":
+          await this.handleSetVariable(message, args);
+          break;
+        case "completions":
+          this.handleCompletions(message, args);
           break;
         case "continue":
           this.handleContinue(message);
@@ -176,15 +191,17 @@ class TzdDebugSession {
   handleInitialize(request) {
     this.sendResponse(request, {
       supportsConfigurationDoneRequest: true,
-      supportsFunctionBreakpoints: false,
-      supportsConditionalBreakpoints: false,
+      supportsFunctionBreakpoints: true,
+      supportsConditionalBreakpoints: true,
+      supportsHitConditionalBreakpoints: true,
+      supportsLogPoints: true,
       supportsEvaluateForHovers: true,
       supportsStepBack: false,
-      supportsSetVariable: false,
+      supportsSetVariable: true,
       supportsRestartFrame: false,
       supportsGotoTargetsRequest: false,
       supportsStepInTargetsRequest: false,
-      supportsCompletionsRequest: false,
+      supportsCompletionsRequest: true,
       supportsModulesRequest: false,
       supportsTerminateRequest: true,
       supportsExceptionInfoRequest: false,
@@ -207,6 +224,7 @@ class TzdDebugSession {
       }
     }
     const program = args.program;
+    this.programPath = program || "";
     flog(`handleLaunch: program=${program} port=${port} stopOnEntry=${this.stopOnEntry}`);
 
     if (!program || !fs.existsSync(program)) {
@@ -279,8 +297,14 @@ class TzdDebugSession {
     this.sendOutput(`[TzdDebugger] 命令行: ${toolsPath} ${cmdArgs.join(" ")}`);
 
     try {
+      const spawnEnv = Object.assign({}, process.env);
+      if (args.gpuDebug === true) {
+        spawnEnv.TZD_GPU_DEBUG = "1";
+        this.sendOutput("[TzdDebugger] 已启用 GPU JIT 调试日志 (TZD_GPU_DEBUG=1)", "console");
+      }
       this.childProcess = cp.spawn(toolsPath, cmdArgs, {
         cwd: cwd,
+        env: spawnEnv,
         windowsHide: true,
         shell: false,
       });
@@ -566,6 +590,64 @@ class TzdDebugSession {
         }
       }
     } else {
+      // Check conditional breakpoint / hit count / logpoint before pausing
+      if (!isStep && this.currentFile && this.currentLine) {
+        const normCur = this.currentFile.replace(/\\/g, "/");
+        const meta = this.breakpointMeta.get(`${normCur}:${this.currentLine}`);
+        if (meta) {
+          meta.hitCount = (meta.hitCount || 0) + 1;
+          if (meta.hitCondition) {
+            const hc = meta.hitCondition.trim();
+            let hitOk = true;
+            if (/^\d+$/.test(hc)) hitOk = meta.hitCount >= parseInt(hc, 10);
+            else {
+              const opM = hc.match(/^(==|!=|>=|<=|>|<|%)\s*(\d+)(?:\s*==\s*0)?$/);
+              if (opM) {
+                const n = parseInt(opM[2], 10);
+                if (opM[1] === "==") hitOk = meta.hitCount === n;
+                else if (opM[1] === "!=") hitOk = meta.hitCount !== n;
+                else if (opM[1] === ">=") hitOk = meta.hitCount >= n;
+                else if (opM[1] === "<=") hitOk = meta.hitCount <= n;
+                else if (opM[1] === ">") hitOk = meta.hitCount > n;
+                else if (opM[1] === "<") hitOk = meta.hitCount < n;
+                else if (opM[1] === "%") hitOk = n > 0 && (meta.hitCount % n === 0);
+              }
+            }
+            if (!hitOk) {
+              this.isSuspended = false;
+              this.sendRawCommand(":c\n");
+              return;
+            }
+          }
+          if (meta.condition) {
+            try {
+              let condOut = await this.sendDebugCommand(`print((${meta.condition}));`);
+              condOut = condOut.replace(/TzdDebug>\s*$/g, "").trim();
+              if (condOut === "false" || condOut === "0" || condOut === "0.0" || condOut === "null" || condOut === "") {
+                this.isSuspended = false;
+                this.sendRawCommand(":c\n");
+                return;
+              }
+            } catch (_) {}
+          }
+          if (meta.logMessage) {
+            let msg = meta.logMessage;
+            const exprMatches = [...msg.matchAll(/\{([^}]+)\}/g)];
+            for (const em of exprMatches) {
+              try {
+                let valOut = await this.sendDebugCommand(`print((${em[1].trim()}));`);
+                valOut = valOut.replace(/TzdDebug>\s*$/g, "").trim();
+                msg = msg.replace(em[0], valOut);
+              } catch (_) {}
+            }
+            this.sendOutput(`[Logpoint ${path.basename(normCur)}:${this.currentLine}] ${msg}`, "console");
+            this.isSuspended = false;
+            this.sendRawCommand(":c\n");
+            return;
+          }
+        }
+      }
+
       flog(`handleBreakEvent: sending stopped(${isStep ? "step" : "breakpoint"}) at line ${this.currentLine}`);
       this.sendEvent("stopped", {
         reason: isStep ? "step" : "breakpoint",
@@ -653,6 +735,42 @@ class TzdDebugSession {
     }
   }
 
+  async handleSetFunctionBreakpoints(request, args) {
+    const fbps = args.breakpoints || [];
+    this.functionBreakpoints = fbps;
+    const resolved = [];
+    const targetFile = this.programPath || this.currentFile;
+    let fileLines = [];
+    if (targetFile && fs.existsSync(targetFile)) {
+      try {
+        fileLines = fs.readFileSync(targetFile, "utf8").split("\n");
+      } catch (_) {}
+    }
+    const normPath = targetFile ? targetFile.replace(/\\/g, "/") : "";
+    for (let i = 0; i < fbps.length; i++) {
+      const fnName = (fbps[i].name || "").trim();
+      let foundLine = -1;
+      if (fnName && fileLines.length > 0) {
+        const re = new RegExp(`^\\s*(?:(?:public|private|protected|static|abstract)\\s+)*fun\\s+${fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\(`);
+        for (let ln = 0; ln < fileLines.length; ln++) {
+          if (re.test(fileLines[ln])) {
+            foundLine = ln + 1;
+            break;
+          }
+        }
+      }
+      if (foundLine > 0 && normPath) {
+        if (this.socket && !this.socket.destroyed) {
+          try { await this.sendDebugCommand(`:bp add "${normPath}" ${foundLine}\n`); } catch (_) {}
+        }
+        resolved.push({ id: 10000 + i, verified: true, line: foundLine });
+      } else {
+        resolved.push({ id: 10000 + i, verified: false });
+      }
+    }
+    this.sendResponse(request, { breakpoints: resolved });
+  }
+
   async handleSetBreakpoints(request, args) {
     const source = args.source || {};
     const filePath = source.path || "";
@@ -660,6 +778,17 @@ class TzdDebugSession {
 
     const normPath = filePath.replace(/\\/g, "/");
     this.breakpointsMap.set(normPath, breakpoints);
+    for (const k of [...this.breakpointMeta.keys()]) {
+      if (k.startsWith(normPath + ":")) this.breakpointMeta.delete(k);
+    }
+    for (const bp of breakpoints) {
+      this.breakpointMeta.set(`${normPath}:${bp.line}`, {
+        condition: bp.condition || "",
+        hitCondition: bp.hitCondition || "",
+        logMessage: bp.logMessage || "",
+        hitCount: 0,
+      });
+    }
     flog(`handleSetBreakpoints: file=${normPath} bps=${JSON.stringify(breakpoints)} socketOk=${!!(this.socket && !this.socket.destroyed)} isSuspended=${this.isSuspended}`);
 
     // 如果 Socket 已经建立，立即同步断点并消费响应
@@ -907,6 +1036,50 @@ class TzdDebugSession {
       return;
     }
 
+    if (varRef >= 2000 && this.varRefMap.has(varRef)) {
+      const info = this.varRefMap.get(varRef);
+      const children = [];
+      try {
+        if (info.kind === "array") {
+          let lenOut = await this.sendDebugCommand(`print(len(${info.expr}));`);
+          lenOut = lenOut.replace(/TzdDebug>\s*$/g, "").trim();
+          const n = Math.min(parseInt(lenOut, 10) || 0, 50);
+          for (let i = 0; i < n; i++) {
+            let elemOut = await this.sendDebugCommand(`print(${info.expr}[${i}]);`);
+            elemOut = elemOut.replace(/TzdDebug>\s*$/g, "").trim();
+            children.push({
+              name: `[${i}]`,
+              value: elemOut,
+              type: /^-?\d+(\.\d+)?$/.test(elemOut) ? "number" : "value",
+              variablesReference: 0,
+            });
+          }
+        } else {
+          let jsonOut = await this.sendDebugCommand(`print(toJSON(${info.expr}));`);
+          jsonOut = jsonOut.replace(/TzdDebug>\s*$/g, "").trim();
+          try {
+            const parsed = JSON.parse(jsonOut);
+            if (parsed && typeof parsed === "object") {
+              for (const [k, v] of Object.entries(parsed)) {
+                children.push({
+                  name: k,
+                  value: typeof v === "object" ? JSON.stringify(v) : String(v),
+                  type: typeof v,
+                  variablesReference: 0,
+                });
+              }
+            }
+          } catch (_) {
+            children.push({ name: "value", value: jsonOut, type: "string", variablesReference: 0 });
+          }
+        }
+      } catch (e) {
+        children.push({ name: "error", value: e.message, type: "error", variablesReference: 0 });
+      }
+      this.sendResponse(request, { variables: children });
+      return;
+    }
+
     let cmd = ":locals\n";
     if (varRef === 1002) {
       cmd = ":globals\n";
@@ -945,18 +1118,64 @@ class TzdDebugSession {
         else if (value.startsWith("instance")) typeStr = "instance";
         else if (value.startsWith("pointer")) typeStr = "pointer";
 
-        variables.push({
+        let childRef = 0;
+        if (typeStr === "array" || typeStr === "map" || typeStr === "instance") {
+          childRef = this.varRefSeq++;
+          this.varRefMap.set(childRef, { expr: name, kind: typeStr });
+        }
+
+        const vObj = {
           name: name,
           value: value,
           type: typeStr,
-          variablesReference: 0,
-        });
+          variablesReference: childRef,
+        };
+        variables.push(vObj);
+        this.lastVarsCache.push(name);
       }
     }
 
     this.sendResponse(request, {
       variables: variables,
     });
+  }
+
+  async handleSetVariable(request, args) {
+    const varName = (args.name || "").trim();
+    const newVal = (args.value || "").trim();
+    if (!varName || !newVal) {
+      this.sendResponse(request, {}, false, "无效的变量名或值");
+      return;
+    }
+    try {
+      await this.sendDebugCommand(`${varName} = ${newVal};`);
+      let readOut = await this.sendDebugCommand(`print(${varName});`);
+      readOut = readOut.replace(/TzdDebug>\s*$/g, "").trim();
+      this.sendResponse(request, {
+        value: readOut || newVal,
+        variablesReference: 0,
+      });
+    } catch (e) {
+      this.sendResponse(request, {}, false, e.message);
+    }
+  }
+
+  handleCompletions(request, args) {
+    const text = (args.text || "").toLowerCase();
+    const targets = [];
+    const seen = new Set();
+    for (const vn of this.lastVarsCache) {
+      if (!seen.has(vn) && (!text || vn.toLowerCase().includes(text))) {
+        seen.add(vn);
+        targets.push({ label: vn, type: "variable" });
+      }
+    }
+    for (const cmd of [":locals", ":globals", ":stack", ":jit status", ":jit list"]) {
+      if (!text || cmd.includes(text)) {
+        targets.push({ label: cmd, type: "keyword" });
+      }
+    }
+    this.sendResponse(request, { targets });
   }
 
   handleContinue(request) {

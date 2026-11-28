@@ -245,6 +245,20 @@ TZD_API int tzd_get_hardware_info(tzd_hardware_info_t* out_info);
 /* High-resolution nanosecond timestamp */
 TZD_API uint64_t tzd_nano_time(void);
 
+/* ========================================================================= */
+/* 10. @JitToGpu GPU JIT & Host Bridge API                                   */
+/* ========================================================================= */
+TZD_API int tzd_gpu_is_available(void);
+TZD_API int tzd_gpu_set_debug(int enabled);
+TZD_API int tzd_gpu_get_debug(void);
+TZD_API int tzd_gpu_inject_double(const char* name, double value);
+TZD_API int tzd_gpu_inject_double_array(const char* name, const double* data, size_t count);
+TZD_API int tzd_gpu_inject_object(const char* name, tzd_object_t obj);
+TZD_API int tzd_gpu_compile(const char* func_name);
+TZD_API int tzd_gpu_get_cuda_source(const char* func_name, char* out_buf, size_t out_buf_size);
+TZD_API int tzd_gpu_clear_pool(void);
+TZD_API int tzd_gpu_reset(void);
+
 #ifdef __cplusplus
 }
 #endif

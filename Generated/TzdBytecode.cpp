@@ -5,6 +5,7 @@
 
 #include "TzdBytecode.h"
 #include "TzdBytecodeJIT.h"
+#include "../src/TzdGpuJit.h"
 #include <iostream>
 #include <fstream>
 #include <cmath>
@@ -63,83 +64,215 @@ bool bcIsIntLike(const TzdValue& v) {
     return v.type >= TzdValue::SBYTE && v.type <= TzdValue::LONG;
 }
 
-inline void releaseResourceIfNeeded(TzdValue& v) {
-    if (v.instanceVal) {
-        v.instanceVal->release();
+inline bool vmIsIntLike(const TzdValue& v) {
+    return v.type >= TzdValue::SBYTE && v.type <= TzdValue::LONG;
+}
+
+inline void vmRelease(VMVal& v) {
+    if (v.tag == VMVal::V_INSTANCE) {
+        if (v.inst) v.inst->release();
+    } else if (v.tag == VMVal::V_BOXED) {
+        if (v.boxed && --v.boxed->refCount == 0) {
+            delete v.boxed;
+        }
+    }
+    v.tag = VMVal::V_NONE;
+}
+
+inline void vmPushCopy(VMVal* sp, const VMVal& src) {
+    *sp = src;
+    if (src.tag == VMVal::V_INSTANCE) {
+        if (src.inst) src.inst->retain();
+    } else if (src.tag == VMVal::V_BOXED) {
+        if (src.boxed) ++src.boxed->refCount;
+    }
+}
+
+inline void vmStoreMove(VMVal& dst, VMVal& src) {
+    if (dst.tag >= VMVal::V_INSTANCE) vmRelease(dst);
+    dst = src;
+    src.tag = VMVal::V_NONE;
+}
+
+inline VMVal tzdToVM(const TzdValue& v) {
+    VMVal r;
+    switch (v.type) {
+    case TzdValue::INT: case TzdValue::LONG: case TzdValue::SHORT: case TzdValue::SBYTE:
+        r.tag = VMVal::V_INT;
+        r.iVal = v.lVal;
+        break;
+    case TzdValue::DOUBLE: case TzdValue::FLOAT:
+        r.tag = VMVal::V_DOUBLE;
+        r.dVal = v.dVal;
+        break;
+    case TzdValue::BOOL:
+        r.tag = VMVal::V_BOOL;
+        r.bVal = v.bVal;
+        break;
+    case TzdValue::NONE:
+        r.tag = VMVal::V_NONE;
+        r.iVal = 0;
+        break;
+    case TzdValue::INSTANCE:
+        r.tag = VMVal::V_INSTANCE;
+        r.inst = v.instanceVal;
+        if (r.inst) r.inst->retain();
+        break;
+    default:
+        r.tag = VMVal::V_BOXED;
+        r.boxed = new BoxedVal(v);
+        break;
+    }
+    return r;
+}
+
+inline VMVal tzdMoveToVM(TzdValue&& v) {
+    VMVal r;
+    switch (v.type) {
+    case TzdValue::INT: case TzdValue::LONG: case TzdValue::SHORT: case TzdValue::SBYTE:
+        r.tag = VMVal::V_INT;
+        r.iVal = v.lVal;
+        break;
+    case TzdValue::DOUBLE: case TzdValue::FLOAT:
+        r.tag = VMVal::V_DOUBLE;
+        r.dVal = v.dVal;
+        break;
+    case TzdValue::BOOL:
+        r.tag = VMVal::V_BOOL;
+        r.bVal = v.bVal;
+        break;
+    case TzdValue::NONE:
+        r.tag = VMVal::V_NONE;
+        r.iVal = 0;
+        break;
+    case TzdValue::INSTANCE:
+        r.tag = VMVal::V_INSTANCE;
+        r.inst = v.instanceVal;
         v.instanceVal = nullptr;
+        v.type = TzdValue::NONE;
+        break;
+    default:
+        r.tag = VMVal::V_BOXED;
+        r.boxed = new BoxedVal(std::move(v));
+        break;
     }
-    if (v.type == TzdValue::TENSOR && v.ptrVal) {
-        tzdTensorRelease(v.ptrVal);
-        v.ptrVal = nullptr;
+    return r;
+}
+
+inline TzdValue vmToTzd(const VMVal& v) {
+    switch (v.tag) {
+    case VMVal::V_INT: {
+        TzdValue tv;
+        tv.type = TzdValue::INT;
+        tv.lVal = v.iVal;
+        tv.dVal = (double)v.iVal;
+        return tv;
+    }
+    case VMVal::V_DOUBLE:
+        return TzdValue(v.dVal);
+    case VMVal::V_BOOL:
+        return TzdValue(v.bVal);
+    case VMVal::V_NONE:
+        return TzdValue();
+    case VMVal::V_INSTANCE:
+        return TzdValue(v.inst);
+    case VMVal::V_BOXED:
+        return v.boxed ? v.boxed->val : TzdValue();
+    }
+    return TzdValue();
+}
+
+inline TzdValue vmMoveToTzd(VMVal& v) {
+    switch (v.tag) {
+    case VMVal::V_INT: {
+        TzdValue tv;
+        tv.type = TzdValue::INT;
+        tv.lVal = v.iVal;
+        tv.dVal = (double)v.iVal;
+        v.tag = VMVal::V_NONE;
+        return tv;
+    }
+    case VMVal::V_DOUBLE: {
+        double d = v.dVal;
+        v.tag = VMVal::V_NONE;
+        return TzdValue(d);
+    }
+    case VMVal::V_BOOL: {
+        bool b = v.bVal;
+        v.tag = VMVal::V_NONE;
+        return TzdValue(b);
+    }
+    case VMVal::V_NONE:
+        return TzdValue();
+    case VMVal::V_INSTANCE: {
+        TzdValue tv;
+        tv.type = TzdValue::INSTANCE;
+        tv.instanceVal = v.inst;
+        v.inst = nullptr;
+        v.tag = VMVal::V_NONE;
+        return tv;
+    }
+    case VMVal::V_BOXED: {
+        if (!v.boxed) { v.tag = VMVal::V_NONE; return TzdValue(); }
+        if (v.boxed->refCount == 1) {
+            TzdValue tv = std::move(v.boxed->val);
+            delete v.boxed;
+            v.tag = VMVal::V_NONE;
+            return tv;
+        }
+        TzdValue tv = v.boxed->val;
+        --v.boxed->refCount;
+        v.tag = VMVal::V_NONE;
+        return tv;
+    }
+    }
+    return TzdValue();
+}
+
+inline double vmAsDouble(const VMVal& v) {
+    switch (v.tag) {
+    case VMVal::V_INT: return (double)v.iVal;
+    case VMVal::V_DOUBLE: return v.dVal;
+    case VMVal::V_BOOL: return v.bVal ? 1.0 : 0.0;
+    case VMVal::V_NONE: return 0.0;
+    case VMVal::V_BOXED: return v.boxed ? TzdInterpreter::getAsDoubleInternal(v.boxed->val) : 0.0;
+    default: return 0.0;
     }
 }
 
-inline void copyValueFast(TzdValue& dst, const TzdValue& src) {
-    releaseResourceIfNeeded(dst);
-    dst.type = src.type;
-    switch (src.type) {
-    case TzdValue::INT: case TzdValue::LONG: case TzdValue::SHORT: case TzdValue::SBYTE:
-    case TzdValue::UINT: case TzdValue::ULONG: case TzdValue::USHORT: case TzdValue::BYTE:
-        dst.lVal = src.lVal;
-        break;
-    case TzdValue::DOUBLE: case TzdValue::FLOAT:
-        dst.dVal = src.dVal;
-        break;
-    case TzdValue::BOOL:
-        dst.bVal = src.bVal;
-        break;
-    case TzdValue::NONE:
-        dst.lVal = 0;
-        break;
-    case TzdValue::STRING:
-        dst.sVal = src.sVal;
-        break;
-    case TzdValue::POINTER:
-        dst.ptrVal = src.ptrVal;
-        break;
-    case TzdValue::INSTANCE:
-        dst.instanceVal = src.instanceVal;
-        if (dst.instanceVal) dst.instanceVal->retain();
-        break;
-    default:
-        dst = src;
-        break;
+inline int64_t vmAsInt64(const VMVal& v) {
+    switch (v.tag) {
+    case VMVal::V_INT: return v.iVal;
+    case VMVal::V_DOUBLE: return (int64_t)v.dVal;
+    case VMVal::V_BOOL: return v.bVal ? 1 : 0;
+    case VMVal::V_NONE: return 0;
+    case VMVal::V_BOXED: return v.boxed ? TzdInterpreter::getAsInt64Internal(v.boxed->val) : 0;
+    default: return 0;
     }
 }
 
-inline void moveValueFast(TzdValue& dst, TzdValue&& src) {
-    releaseResourceIfNeeded(dst);
-    dst.type = src.type;
-    switch (src.type) {
-    case TzdValue::INT: case TzdValue::LONG: case TzdValue::SHORT: case TzdValue::SBYTE:
-    case TzdValue::UINT: case TzdValue::ULONG: case TzdValue::USHORT: case TzdValue::BYTE:
-        dst.lVal = src.lVal;
-        break;
-    case TzdValue::DOUBLE: case TzdValue::FLOAT:
-        dst.dVal = src.dVal;
-        break;
-    case TzdValue::BOOL:
-        dst.bVal = src.bVal;
-        break;
-    case TzdValue::NONE:
-        dst.lVal = 0;
-        break;
-    case TzdValue::STRING:
-        dst.sVal = std::move(src.sVal);
-        break;
-    case TzdValue::POINTER:
-        dst.ptrVal = src.ptrVal;
-        break;
-    case TzdValue::INSTANCE:
-        dst.instanceVal = src.instanceVal;
-        src.instanceVal = nullptr;
-        break;
-    default:
-        dst = std::move(src);
-        break;
+inline bool vmIsTruthy(const VMVal& v) {
+    switch (v.tag) {
+    case VMVal::V_BOOL: return v.bVal;
+    case VMVal::V_INT: return v.iVal != 0;
+    case VMVal::V_DOUBLE: return v.dVal != 0.0;
+    case VMVal::V_NONE: return false;
+    case VMVal::V_INSTANCE: return v.inst != nullptr;
+    case VMVal::V_BOXED: return v.boxed && TzdInterpreter::isTruthy(v.boxed->val);
     }
-    src.type = TzdValue::NONE;
-    src.ptrVal = nullptr;
+    return false;
+}
+
+inline std::string vmToString(const VMVal& v) {
+    switch (v.tag) {
+    case VMVal::V_INT: return std::to_string(v.iVal);
+    case VMVal::V_BOOL: return v.bVal ? "true" : "false";
+    case VMVal::V_NONE: return "null";
+    case VMVal::V_DOUBLE: return TzdInterpreter::getAsString(std::any(TzdValue(v.dVal)));
+    case VMVal::V_INSTANCE: return TzdInterpreter::getAsString(std::any(TzdValue(v.inst)));
+    case VMVal::V_BOXED: return v.boxed ? TzdInterpreter::getAsString(std::any(v.boxed->val)) : "null";
+    }
+    return "null";
 }
 
 // Unwrap ParenExprContext to inner expression
@@ -381,6 +514,7 @@ void TzdBytecodeCompiler::setLocalDeclaredType(int slot, const std::string& name
     }
     m_currentFunc->localDeclaredTypes[slot] = declaredType;
     m_currentFunc->localNames[slot] = name;
+    if (!declaredType.empty()) m_currentFunc->hasDeclaredTypes = true;
 }
 
 void TzdBytecodeCompiler::pushScope() {
@@ -452,7 +586,7 @@ BytecodeModule TzdBytecodeCompiler::compile(TzdLangParser::ProgramContext* tree,
         for (auto stmt : tree->statement()) {
             if (auto funStmt = dynamic_cast<TzdLangParser::FunDeclStmtContext*>(stmt)) {
                 auto fdecl = funStmt->functionDeclaration();
-                if (!fdecl) continue;
+                if (!fdecl || tzd_gpu::TzdGpuJitManager::isJitToGpuFunction(fdecl)) continue;
                 if (fdecl->paramList()) {
                     for (auto p : fdecl->paramList()->param()) {
                         if (p->ELLIPSIS()) {
@@ -487,7 +621,200 @@ BytecodeModule TzdBytecodeCompiler::compile(TzdLangParser::ProgramContext* tree,
         throw std::runtime_error(verifyErr);
     }
 
+    // Phase 4: peephole optimization & superinstruction fusion
+    peepholeOptimize(m_module);
+
     return m_module;
+}
+
+void TzdBytecodeCompiler::peepholeOptimize(BytecodeModule& mod) {
+    auto isJumpOp = [](OpCode op) {
+        return op == OpCode::JMP || op == OpCode::JMP_FALSE || op == OpCode::JMP_TRUE ||
+               op == OpCode::TRY ||
+               (op >= OpCode::LT_JMP_FALSE && op <= OpCode::NE_JMP_FALSE);
+    };
+    auto isLocalJumpOp = [](OpCode op) {
+        return op >= OpCode::LOCAL_LT_IMM_JF && op <= OpCode::LOCAL_GE_LOCAL_JF;
+    };
+
+    for (auto& f : mod.functions) {
+        f.hasDeclaredTypes = false;
+        for (const auto& dt : f.localDeclaredTypes) {
+            if (!dt.empty()) { f.hasDeclaredTypes = true; break; }
+        }
+
+        // Pass 1: Promote int32 PUSH_INT -> PUSH_I32 and pre-resolve CALL_FUNC
+        for (auto& ins : f.code) {
+            if (ins.op == OpCode::PUSH_INT && ins.arg1 >= 0 && ins.arg1 < (int32_t)mod.constants.size()) {
+                const ConstEntry& c = mod.constants[ins.arg1];
+                if (c.type == ConstEntry::INT && c.iVal >= INT32_MIN && c.iVal <= INT32_MAX) {
+                    ins.op = OpCode::PUSH_I32;
+                    ins.arg1 = (int32_t)c.iVal;
+                }
+            } else if (ins.op == OpCode::CALL_FUNC && ins.arg1 >= 0 && ins.arg1 < (int32_t)mod.constants.size()) {
+                const std::string& name = mod.constants[ins.arg1].sVal;
+                if (name == "clock" && ins.arg2 == 0) {
+                    ins.cache = -3;
+                } else if (name == "toString" && ins.arg2 == 1) {
+                    ins.cache = -4;
+                } else {
+                    auto it = mod.funcIndex.find(name);
+                    if (it != mod.funcIndex.end()) {
+                        ins.cache = (int32_t)it->second;
+                    }
+                }
+            }
+        }
+
+        // Pass 2 & 3: Fuse patterns without crossing jump targets
+        for (int pass = 0; pass < 2; ++pass) {
+            size_t n = f.code.size();
+            if (n < 2) break;
+
+            std::vector<bool> isTarget(n + 1, false);
+            for (size_t i = 0; i < n; ++i) {
+                const auto& ins = f.code[i];
+                if (isJumpOp(ins.op) && ins.arg1 >= 0 && ins.arg1 <= (int32_t)n) {
+                    isTarget[ins.arg1] = true;
+                } else if (isLocalJumpOp(ins.op) && ins.cache >= 0 && ins.cache <= (int32_t)n) {
+                    isTarget[ins.cache] = true;
+                }
+            }
+
+            std::vector<Instruction> out;
+            out.reserve(n);
+            std::vector<int32_t> oldToNew(n + 1, 0);
+
+            size_t i = 0;
+            while (i < n) {
+                oldToNew[i] = (int32_t)out.size();
+                const Instruction& c0 = f.code[i];
+
+                // 4-instruction patterns
+                if (i + 3 < n && !isTarget[i + 1] && !isTarget[i + 2] && !isTarget[i + 3]) {
+                    const Instruction& c1 = f.code[i + 1];
+                    const Instruction& c2 = f.code[i + 2];
+                    const Instruction& c3 = f.code[i + 3];
+
+                    if (c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::PUSH_I32 && c3.op == OpCode::JMP_FALSE &&
+                        (c2.op >= OpCode::EQ && c2.op <= OpCode::GE)) {
+                        OpCode fusedOp = OpCode::LOCAL_LT_IMM_JF;
+                        bool ok = true;
+                        switch (c2.op) {
+                        case OpCode::LT: fusedOp = OpCode::LOCAL_LT_IMM_JF; break;
+                        case OpCode::LE: fusedOp = OpCode::LOCAL_LE_IMM_JF; break;
+                        case OpCode::GT: fusedOp = OpCode::LOCAL_GT_IMM_JF; break;
+                        case OpCode::GE: fusedOp = OpCode::LOCAL_GE_IMM_JF; break;
+                        case OpCode::EQ: fusedOp = OpCode::LOCAL_EQ_IMM_JF; break;
+                        case OpCode::NE: fusedOp = OpCode::LOCAL_NE_IMM_JF; break;
+                        default: ok = false; break;
+                        }
+                        if (ok) {
+                            Instruction fused{fusedOp, c0.arg1, c1.arg1, c3.arg1, nullptr, -1};
+                            out.push_back(fused);
+                            i += 4;
+                            continue;
+                        }
+                    }
+
+                    if (c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::LOAD_LOCAL && c3.op == OpCode::JMP_FALSE &&
+                        (c2.op >= OpCode::LT && c2.op <= OpCode::GE)) {
+                        OpCode fusedOp = OpCode::LOCAL_LT_LOCAL_JF;
+                        switch (c2.op) {
+                        case OpCode::LT: fusedOp = OpCode::LOCAL_LT_LOCAL_JF; break;
+                        case OpCode::LE: fusedOp = OpCode::LOCAL_LE_LOCAL_JF; break;
+                        case OpCode::GT: fusedOp = OpCode::LOCAL_GT_LOCAL_JF; break;
+                        case OpCode::GE: fusedOp = OpCode::LOCAL_GE_LOCAL_JF; break;
+                        default: break;
+                        }
+                        Instruction fused{fusedOp, c0.arg1, c1.arg1, c3.arg1, nullptr, -1};
+                        out.push_back(fused);
+                        i += 4;
+                        continue;
+                    }
+
+                    if (!f.hasDeclaredTypes &&
+                        c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::LOAD_LOCAL &&
+                        c2.op == OpCode::ADD && c3.op == OpCode::STORE_LOCAL &&
+                        c0.arg1 == c3.arg1) {
+                        Instruction fused{OpCode::ADD_LOCAL_TO_LOCAL, c0.arg1, c1.arg1, -1, nullptr, -1};
+                        out.push_back(fused);
+                        i += 4;
+                        continue;
+                    }
+                }
+
+                // 3-instruction patterns
+                if (i + 2 < n && !isTarget[i + 1] && !isTarget[i + 2]) {
+                    const Instruction& c1 = f.code[i + 1];
+                    const Instruction& c2 = f.code[i + 2];
+
+                    if (c0.op == OpCode::DUP && c1.op == OpCode::STORE_LOCAL && c2.op == OpCode::POP) {
+                        out.push_back(c1);
+                        i += 3;
+                        continue;
+                    }
+                    if (c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::PUSH_I32 && c2.op == OpCode::SUB) {
+                        Instruction fused{OpCode::LOCAL_SUB_IMM, c0.arg1, c1.arg1, -1, nullptr, -1};
+                        out.push_back(fused);
+                        i += 3;
+                        continue;
+                    }
+                    if (c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::PUSH_I32 && c2.op == OpCode::ADD) {
+                        Instruction fused{OpCode::LOCAL_ADD_IMM, c0.arg1, c1.arg1, -1, nullptr, -1};
+                        out.push_back(fused);
+                        i += 3;
+                        continue;
+                    }
+                }
+
+                // 2-instruction patterns
+                if (i + 1 < n && !isTarget[i + 1]) {
+                    const Instruction& c1 = f.code[i + 1];
+                    if (c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::POP) {
+                        i += 2;
+                        continue;
+                    }
+                    if (c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::RET) {
+                        Instruction fused{OpCode::RET_LOCAL, c0.arg1, 0, -1, nullptr, -1};
+                        out.push_back(fused);
+                        i += 2;
+                        continue;
+                    }
+                    if (c1.op == OpCode::JMP_FALSE && (c0.op >= OpCode::EQ && c0.op <= OpCode::GE)) {
+                        OpCode fusedOp = OpCode::LT_JMP_FALSE;
+                        switch (c0.op) {
+                        case OpCode::LT: fusedOp = OpCode::LT_JMP_FALSE; break;
+                        case OpCode::LE: fusedOp = OpCode::LE_JMP_FALSE; break;
+                        case OpCode::GT: fusedOp = OpCode::GT_JMP_FALSE; break;
+                        case OpCode::GE: fusedOp = OpCode::GE_JMP_FALSE; break;
+                        case OpCode::EQ: fusedOp = OpCode::EQ_JMP_FALSE; break;
+                        case OpCode::NE: fusedOp = OpCode::NE_JMP_FALSE; break;
+                        default: break;
+                        }
+                        Instruction fused{fusedOp, c1.arg1, 0, -1, nullptr, -1};
+                        out.push_back(fused);
+                        i += 2;
+                        continue;
+                    }
+                }
+
+                out.push_back(c0);
+                ++i;
+            }
+            oldToNew[n] = (int32_t)out.size();
+
+            // Remap jump targets
+            for (auto& ins : out) {
+                if (isJumpOp(ins.op) && ins.arg1 >= 0 && ins.arg1 <= (int32_t)n) {
+                    ins.arg1 = oldToNew[ins.arg1];
+                } else if (isLocalJumpOp(ins.op) && ins.cache >= 0 && ins.cache <= (int32_t)n) {
+                    ins.cache = oldToNew[ins.cache];
+                }
+            }
+            f.code = std::move(out);
+        }
+    }
 }
 
 // ============================================================================
@@ -579,6 +906,8 @@ static int stackDelta(OpCode op, int32_t arg1, int32_t arg2) {
     // MAKE_ARRAY: pop count, push array
     case OpCode::MAKE_ARRAY:
         return -arg1 + 1;
+    case OpCode::MAKE_MAP:
+        return -(arg1 * 2) + 1;
 
     // TRY/TRY_END: no stack effect
     case OpCode::TRY: case OpCode::TRY_END:
@@ -586,6 +915,8 @@ static int stackDelta(OpCode op, int32_t arg1, int32_t arg2) {
 
     case OpCode::INC_LOCAL:
         return 0;
+    case OpCode::GPU_LAUNCH:
+        return -arg2 - 2 + 1;
 
     case OpCode::HALT:
         return 0;
@@ -604,7 +935,7 @@ static bool usesConstantOp(OpCode op) {
     case OpCode::LOAD_VAR: case OpCode::STORE_VAR:
     case OpCode::CALL_FUNC: case OpCode::CALL_NATIVE: case OpCode::CALL_METHOD:
     case OpCode::LOAD_MEMBER: case OpCode::STORE_MEMBER:
-    case OpCode::NEW_OBJECT:
+    case OpCode::NEW_OBJECT: case OpCode::GPU_LAUNCH:
         return true;
     default:
         return false;
@@ -698,7 +1029,7 @@ std::any TzdBytecodeCompiler::visitBlock(TzdLangParser::BlockContext* ctx) {
 
 std::any TzdBytecodeCompiler::visitFunDeclStmt(TzdLangParser::FunDeclStmtContext* ctx) {
     auto fdecl = ctx->functionDeclaration();
-    if (!fdecl) return std::any();
+    if (!fdecl || tzd_gpu::TzdGpuJitManager::isJitToGpuFunction(fdecl)) return std::any();
 
     std::string fname = fdecl->IDENTIFIER()->getText();
     auto params = extractParamNames(fdecl->paramList());
@@ -737,6 +1068,31 @@ std::any TzdBytecodeCompiler::visitFunDeclStmt(TzdLangParser::FunDeclStmtContext
 
 std::any TzdBytecodeCompiler::visitVarDeclStmt(TzdLangParser::VarDeclStmtContext* ctx) {
     return visit(ctx->variableDeclaration());
+}
+
+std::any TzdBytecodeCompiler::visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext* ctx) {
+    visit(ctx->expression());
+    auto ids = ctx->IDENTIFIER();
+    for (size_t i = 0; i < ids.size(); ++i) {
+        std::string name = ids[i]->getText();
+        emit(OpCode::DUP);
+        emit(OpCode::PUSH_INT, addConstant((int64_t)i));
+        emit(OpCode::LOAD_INDEX);
+        if (m_currentFunc && m_currentFunc->name == "__main__") {
+            emit(OpCode::STORE_VAR, addConstant(name));
+        } else {
+            int slot = ctx->KW_VAR() ? -1 : resolveLocal(name);
+            if (slot < 0) {
+                slot = declareLocal(name);
+                setLocalType(slot, LocalType::Unknown);
+            }
+            emit(OpCode::DUP);
+            emit(OpCode::STORE_LOCAL, slot);
+            emit(OpCode::STORE_VAR, addConstant(name));
+        }
+    }
+    emit(OpCode::POP);
+    return std::any();
 }
 
 std::any TzdBytecodeCompiler::visitVariableDeclaration(
@@ -1367,6 +1723,38 @@ std::any TzdBytecodeCompiler::visitAssignmentExpr(
     return std::any();
 }
 
+std::any TzdBytecodeCompiler::visitGpuLaunchExpr(TzdLangParser::GpuLaunchExprContext* ctx) {
+    std::string funcName = ctx->atom() ? ctx->atom()->getText() : "";
+    int argc = 0;
+    if (ctx->exprList()) {
+        for (auto* e : ctx->exprList()->expression()) {
+            visit(e);
+            ++argc;
+        }
+    }
+    TzdLangParser::ExpressionContext* gridExpr = nullptr;
+    TzdLangParser::ExpressionContext* blockExpr = nullptr;
+    if (auto* cfg = ctx->gpuLaunchConfig()) {
+        if (cfg->mapEntryList()) {
+            for (auto* entry : cfg->mapEntryList()->mapEntry()) {
+                std::string k = entry->mapKey()->getText();
+                if (k.size() >= 2 && (k.front() == '"' || k.front() == '\''))
+                    k = k.substr(1, k.size() - 2);
+                if (k == "grid" || k == "blocks") gridExpr = entry->expression();
+                else if (k == "block" || k == "threads") blockExpr = entry->expression();
+            }
+        } else if (cfg->exprList()) {
+            const auto& exprs = cfg->exprList()->expression();
+            if (exprs.size() >= 1) gridExpr = exprs[0];
+            if (exprs.size() >= 2) blockExpr = exprs[1];
+        }
+    }
+    if (gridExpr) visit(gridExpr); else emit(OpCode::PUSH_INT, addConstant((int64_t)0));
+    if (blockExpr) visit(blockExpr); else emit(OpCode::PUSH_INT, addConstant((int64_t)0));
+    emit(OpCode::GPU_LAUNCH, addConstant(funcName), argc);
+    return std::any();
+}
+
 std::any TzdBytecodeCompiler::visitCallExpr(TzdLangParser::CallExprContext* ctx) {
     auto atom = ctx->atom();
     int argCount = ctx->exprList() ? (int)ctx->exprList()->expression().size() : 0;
@@ -1421,9 +1809,37 @@ std::any TzdBytecodeCompiler::visitArrayLiteralExpr(
     return std::any();
 }
 
+std::any TzdBytecodeCompiler::visitTupleLiteralExpr(
+    TzdLangParser::TupleLiteralExprContext* ctx) {
+    auto exprs = ctx->expression();
+    for (auto e : exprs) visit(e);
+    emit(OpCode::MAKE_ARRAY, (int)exprs.size());
+    return std::any();
+}
+
 std::any TzdBytecodeCompiler::visitMapLiteralExpr(
     TzdLangParser::MapLiteralExprContext* ctx) {
-    emit(OpCode::PUSH_NULL);
+    int count = 0;
+    if (ctx->mapEntryList()) {
+        for (auto* entry : ctx->mapEntryList()->mapEntry()) {
+            auto* mk = entry->mapKey();
+            if (mk->STRING()) {
+                std::string k = bcUnescapeString(bcStripQuotes(mk->STRING()->getText()));
+                emit(OpCode::PUSH_STRING, addConstant(k));
+            } else if (mk->IDENTIFIER()) {
+                emit(OpCode::PUSH_STRING, addConstant(mk->IDENTIFIER()->getText()));
+            } else if (mk->INTEGER()) {
+                emit(OpCode::PUSH_STRING, addConstant(mk->INTEGER()->getText()));
+            } else if (mk->expression()) {
+                visit(mk->expression());
+            } else {
+                emit(OpCode::PUSH_STRING, addConstant(mk->getText()));
+            }
+            visit(entry->expression());
+            ++count;
+        }
+    }
+    emit(OpCode::MAKE_MAP, count);
     return std::any();
 }
 
@@ -1693,6 +2109,7 @@ BytecodeModule TzdBytecodeCompiler::loadFromFile(const std::string& path) {
         module.functions.push_back(f);
     }
 
+    peepholeOptimize(module);
     return module;
 }
 
@@ -1700,29 +2117,33 @@ BytecodeModule TzdBytecodeCompiler::loadFromFile(const std::string& path) {
 // TzdBytecodeVM
 // ============================================================================
 TzdBytecodeVM::TzdBytecodeVM(TzdInterpreter* interp) : m_interp(interp) {
-    m_stack.resize(65536);
-    m_locals.resize(16384);
+    m_vmStack.resize(65536);
+    m_vmLocals.resize(16384);
+    m_frames.reserve(256);
     m_sp = 0;
     m_localTop = 0;
+}
+
+TzdBytecodeVM::~TzdBytecodeVM() {
+    for (size_t i = 0; i < m_sp; ++i) {
+        if (m_vmStack[i].tag >= VMVal::V_INSTANCE) vmRelease(m_vmStack[i]);
+    }
+    for (size_t i = 0; i < m_localTop; ++i) {
+        if (m_vmLocals[i].tag >= VMVal::V_INSTANCE) vmRelease(m_vmLocals[i]);
+    }
 }
 
 TzdValue TzdBytecodeVM::execute(const BytecodeModule& module) {
     if (module.functions.empty()) return TzdValue();
     m_module = &module;
     for (size_t i = 0; i < m_sp; ++i) {
-        if (m_stack[i].instanceVal) {
-            m_stack[i].instanceVal->release();
-            m_stack[i].instanceVal = nullptr;
-        }
-        m_stack[i].type = TzdValue::NONE;
+        if (m_vmStack[i].tag >= VMVal::V_INSTANCE) vmRelease(m_vmStack[i]);
+        else m_vmStack[i].tag = VMVal::V_NONE;
     }
     m_sp = 0;
     for (size_t i = 0; i < m_localTop; ++i) {
-        if (m_locals[i].instanceVal) {
-            m_locals[i].instanceVal->release();
-            m_locals[i].instanceVal = nullptr;
-        }
-        m_locals[i].type = TzdValue::NONE;
+        if (m_vmLocals[i].tag >= VMVal::V_INSTANCE) vmRelease(m_vmLocals[i]);
+        else m_vmLocals[i].tag = VMVal::V_NONE;
     }
     m_localTop = 0;
     m_handlers.clear();
@@ -1922,9 +2343,32 @@ static const char* opName(OpCode op) {
     case OpCode::STORE_INDEX: return "ST_I";
     case OpCode::NEW_OBJECT: return "NEW";
     case OpCode::MAKE_ARRAY: return "MK_ARR";
+    case OpCode::MAKE_MAP: return "MK_MAP";
     case OpCode::TRY: return "TRY";
     case OpCode::TRY_END: return "TRY_END";
     case OpCode::INC_LOCAL: return "INC_L";
+    case OpCode::GPU_LAUNCH: return "GPU_LAUNCH";
+    case OpCode::PUSH_I32: return "PUSH_I32";
+    case OpCode::RET_LOCAL: return "RET_L";
+    case OpCode::LOCAL_SUB_IMM: return "L_SUB_I";
+    case OpCode::LOCAL_ADD_IMM: return "L_ADD_I";
+    case OpCode::ADD_LOCAL_TO_LOCAL: return "L_ADD_L";
+    case OpCode::LT_JMP_FALSE: return "LT_JF";
+    case OpCode::LE_JMP_FALSE: return "LE_JF";
+    case OpCode::GT_JMP_FALSE: return "GT_JF";
+    case OpCode::GE_JMP_FALSE: return "GE_JF";
+    case OpCode::EQ_JMP_FALSE: return "EQ_JF";
+    case OpCode::NE_JMP_FALSE: return "NE_JF";
+    case OpCode::LOCAL_LT_IMM_JF: return "L_LT_I_JF";
+    case OpCode::LOCAL_LE_IMM_JF: return "L_LE_I_JF";
+    case OpCode::LOCAL_GT_IMM_JF: return "L_GT_I_JF";
+    case OpCode::LOCAL_GE_IMM_JF: return "L_GE_I_JF";
+    case OpCode::LOCAL_EQ_IMM_JF: return "L_EQ_I_JF";
+    case OpCode::LOCAL_NE_IMM_JF: return "L_NE_I_JF";
+    case OpCode::LOCAL_LT_LOCAL_JF: return "L_LT_L_JF";
+    case OpCode::LOCAL_LE_LOCAL_JF: return "L_LE_L_JF";
+    case OpCode::LOCAL_GT_LOCAL_JF: return "L_GT_L_JF";
+    case OpCode::LOCAL_GE_LOCAL_JF: return "L_GE_L_JF";
     case OpCode::HALT: return "HALT";
     }
     return "?";
@@ -1950,724 +2394,853 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
     return runBytecodeFunc(module, funcIndex, args.data(), args.size());
 }
 
-struct VMCallFrame {
-    size_t funcIndex;
-    const Instruction* code;
-    size_t codeSize;
-    size_t ip;
-    size_t localBase;
-    size_t stackBase;
-    size_t handlerBase;
-};
-
 TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                                         size_t funcIndex,
                                         const TzdValue* argsData,
                                         size_t argCount) {
     if (funcIndex >= module.functions.size()) return TzdValue();
-    const BytecodeFunc* curFunc = &module.functions[funcIndex];
+    const BytecodeFunc* funcsData = module.functions.data();
+    const ConstEntry* constsData = module.constants.data();
+    const bool canJit = (m_interp && !m_interp->m_noJit);
+
+    const BytecodeFunc* curFunc = &funcsData[funcIndex];
     const Instruction* code = curFunc->code.data();
-    size_t codeSize = curFunc->code.size();
+    const Instruction* codeEnd = code + curFunc->code.size();
+    const Instruction* ip = code;
 
-    // Call stack for iterative dispatch (eliminates recursive C++ runBytecodeFunc)
-    std::vector<VMCallFrame> callFrames;
-    callFrames.reserve(128);
-
+    size_t initialFrameBase = m_frames.size();
     size_t initialLocalBase = m_localTop;
     size_t initialStackBase = m_sp;
     size_t initialHandlerBase = m_handlers.size();
 
     size_t currentFuncIdx = funcIndex;
     size_t localBase = m_localTop;
-    int localsNeeded = (curFunc->localCount > curFunc->paramCount) ? curFunc->localCount : curFunc->paramCount;
-    size_t needed = localBase + (size_t)localsNeeded + 1;
-    if (m_locals.size() < needed) {
-        m_locals.resize(needed * 2);
+    int curLocalsCount = (curFunc->localCount > curFunc->paramCount) ? curFunc->localCount : curFunc->paramCount;
+    size_t needed = localBase + (size_t)curLocalsCount + 1;
+    if (m_vmLocals.size() < needed) {
+        m_vmLocals.resize((std::max)(m_vmLocals.size() * 2, needed + 256));
     }
     m_localTop = needed;
 
+    VMVal* localsBasePtr = m_vmLocals.data();
+    VMVal* locals = localsBasePtr + localBase;
+
     // Copy initial arguments into locals
     for (int i = 0; i < curFunc->paramCount && i < (int)argCount; ++i) {
-        copyValueFast(m_locals[localBase + i], argsData[i]);
-    }
-    for (size_t i = localBase + argCount; i < needed; ++i) {
-        releaseResourceIfNeeded(m_locals[i]);
-        m_locals[i].type = TzdValue::NONE;
-        m_locals[i].lVal = 0;
+        if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
+        locals[i] = tzdToVM(argsData[i]);
     }
 
     size_t stackBase = m_sp;
+    size_t stackNeed = stackBase + (size_t)(curFunc->maxStackDepth > 0 ? curFunc->maxStackDepth : 256) + 32;
+    if (m_vmStack.size() < stackNeed) {
+        m_vmStack.resize((std::max)(m_vmStack.size() * 2, stackNeed));
+    }
+    VMVal* stackBasePtr = m_vmStack.data();
+    VMVal* sp = stackBasePtr + m_sp;
+
     size_t handlerBase = m_handlers.size();
-    size_t ip = 0;
     TzdValue result; // default null
 
-    auto pushInt = [&](int64_t v) {
-        if (m_sp >= m_stack.size()) m_stack.resize(m_stack.size() * 2);
-        auto& slot = m_stack[m_sp++];
-        releaseResourceIfNeeded(slot);
-        slot.type = TzdValue::INT;
-        slot.lVal = v;
-    };
-    auto pushDouble = [&](double v) {
-        if (m_sp >= m_stack.size()) m_stack.resize(m_stack.size() * 2);
-        auto& slot = m_stack[m_sp++];
-        releaseResourceIfNeeded(slot);
-        slot.type = TzdValue::DOUBLE;
-        slot.dVal = v;
-    };
-    auto pushBool = [&](bool v) {
-        if (m_sp >= m_stack.size()) m_stack.resize(m_stack.size() * 2);
-        auto& slot = m_stack[m_sp++];
-        releaseResourceIfNeeded(slot);
-        slot.type = TzdValue::BOOL;
-        slot.bVal = v;
-    };
-    auto pushNull = [&]() {
-        if (m_sp >= m_stack.size()) m_stack.resize(m_stack.size() * 2);
-        auto& slot = m_stack[m_sp++];
-        releaseResourceIfNeeded(slot);
-        slot.type = TzdValue::NONE;
-        slot.lVal = 0;
-    };
-    auto pushValue = [&](const TzdValue& v) {
-        if (m_sp >= m_stack.size()) m_stack.resize(m_stack.size() * 2);
-        copyValueFast(m_stack[m_sp++], v);
-    };
-    auto pushValueMove = [&](TzdValue&& v) {
-        if (m_sp >= m_stack.size()) m_stack.resize(m_stack.size() * 2);
-        moveValueFast(m_stack[m_sp++], std::move(v));
-    };
-    auto pop = [&](TzdValue& out) -> bool {
-        if (m_sp <= stackBase) return false;
-        moveValueFast(out, std::move(m_stack[--m_sp]));
-        return true;
-    };
+    auto syncSpToMember = [&]() { m_sp = (size_t)(sp - stackBasePtr); };
 
     for (;;) {
     try {
-    while (ip < codeSize) {
-        const Instruction& instr = code[ip];
+    while (ip < codeEnd) {
+        const Instruction& instr = *ip;
         switch (instr.op) {
-            // ---- Constants ----
+            // ---- Fast Immediate & Constants ----
+            case OpCode::PUSH_I32: {
+                sp->tag = VMVal::V_INT;
+                sp->iVal = instr.arg1;
+                ++sp; ++ip; break;
+            }
             case OpCode::PUSH_DOUBLE: {
-                const ConstEntry& c = module.constants[instr.arg1];
-                pushDouble(c.dVal);
-                ++ip; break;
+                sp->tag = VMVal::V_DOUBLE;
+                sp->dVal = constsData[instr.arg1].dVal;
+                ++sp; ++ip; break;
             }
             case OpCode::PUSH_INT: {
-                const ConstEntry& c = module.constants[instr.arg1];
+                const ConstEntry& c = constsData[instr.arg1];
                 if (c.type == ConstEntry::BIGINT) {
                     TzdValue v;
                     v.type = TzdValue::BIGINT;
                     v.sVal = c.sVal;
-                    pushValueMove(std::move(v));
+                    sp->tag = VMVal::V_BOXED;
+                    sp->boxed = new BoxedVal(std::move(v));
                 } else {
-                    pushInt(c.iVal);
+                    sp->tag = VMVal::V_INT;
+                    sp->iVal = c.iVal;
                 }
-                ++ip; break;
+                ++sp; ++ip; break;
             }
             case OpCode::PUSH_STRING: {
-                const ConstEntry& c = module.constants[instr.arg1];
-                if (m_sp >= m_stack.size()) m_stack.resize(m_stack.size() * 2);
-                auto& slot = m_stack[m_sp++];
-                releaseResourceIfNeeded(slot);
-                slot.type = TzdValue::STRING;
-                slot.sVal = c.sVal;
-                ++ip; break;
+                sp->tag = VMVal::V_BOXED;
+                sp->boxed = new BoxedVal(TzdValue(constsData[instr.arg1].sVal));
+                ++sp; ++ip; break;
             }
             case OpCode::PUSH_BOOL: {
-                const ConstEntry& c = module.constants[instr.arg1];
-                pushBool(c.bVal);
-                ++ip; break;
+                sp->tag = VMVal::V_BOOL;
+                sp->bVal = constsData[instr.arg1].bVal;
+                ++sp; ++ip; break;
             }
             case OpCode::PUSH_NULL: {
-                pushNull();
-                ++ip; break;
+                sp->tag = VMVal::V_NONE;
+                sp->iVal = 0;
+                ++sp; ++ip; break;
             }
 
             // ---- Variables ----
             case OpCode::LOAD_LOCAL: {
-                const TzdValue& v = m_locals[localBase + instr.arg1];
-                switch (v.type) {
-                case TzdValue::INT: case TzdValue::LONG: case TzdValue::SHORT:
-                case TzdValue::SBYTE:
-                    pushInt(v.lVal); break;
-                case TzdValue::DOUBLE: case TzdValue::FLOAT:
-                    pushDouble(v.dVal); break;
-                case TzdValue::BOOL:
-                    pushBool(v.bVal); break;
-                case TzdValue::NONE:
-                    pushNull(); break;
-                case TzdValue::STRING: {
-                    if (m_sp >= m_stack.size()) m_stack.resize(m_stack.size() * 2);
-                    auto& slot = m_stack[m_sp++];
-                    releaseResourceIfNeeded(slot);
-                    slot.type = TzdValue::STRING;
-                    slot.sVal = v.sVal;
-                    break;
+                const VMVal& v = locals[instr.arg1];
+                *sp = v;
+                if (v.tag >= VMVal::V_INSTANCE) {
+                    if (v.tag == VMVal::V_INSTANCE) { if (v.inst) v.inst->retain(); }
+                    else if (v.boxed) ++v.boxed->refCount;
                 }
-                default:
-                    pushValue(v); break;
-                }
-                ++ip; break;
+                ++sp; ++ip; break;
             }
             case OpCode::STORE_LOCAL: {
-                if (m_sp > stackBase) {
+                if (sp > stackBasePtr + stackBase) {
                     int slot = instr.arg1;
-                    const BytecodeFunc& curFunc = module.functions[currentFuncIdx];
-                    if (slot < (int)curFunc.localDeclaredTypes.size() && !curFunc.localDeclaredTypes[slot].empty()) {
-                        const std::string& expectedType = curFunc.localDeclaredTypes[slot];
-                        const TzdValue& val = m_stack[m_sp - 1];
+                    if (curFunc->hasDeclaredTypes && slot < (int)curFunc->localDeclaredTypes.size() && !curFunc->localDeclaredTypes[slot].empty()) {
+                        const std::string& expectedType = curFunc->localDeclaredTypes[slot];
+                        TzdValue val = vmToTzd(*(sp - 1));
                         TzdValue converted;
                         if (!isTzdValueCompatibleWithType(expectedType, val, &converted)) {
-                            std::string varName = (slot < (int)curFunc.localNames.size() && !curFunc.localNames[slot].empty()) ? curFunc.localNames[slot] : std::to_string(slot);
+                            std::string varName = (slot < (int)curFunc->localNames.size() && !curFunc->localNames[slot].empty()) ? curFunc->localNames[slot] : std::to_string(slot);
                             throw std::runtime_error("类型不匹配: 无法将 " + getTzdValueTypeName(val) + " 类型的值赋给 " + expectedType + " 类型的局部变量 '" + varName + "'");
                         }
-                        TzdValue popped;
-                        pop(popped);
+                        vmRelease(*--sp);
                         converted.setDeclaredType(expectedType);
-                        moveValueFast(m_locals[localBase + slot], std::move(converted));
+                        if (locals[slot].tag >= VMVal::V_INSTANCE) vmRelease(locals[slot]);
+                        locals[slot] = tzdMoveToVM(std::move(converted));
                     } else {
-                        moveValueFast(m_locals[localBase + slot], std::move(m_stack[--m_sp]));
+                        vmStoreMove(locals[slot], *--sp);
                     }
                 }
                 ++ip; break;
             }
             case OpCode::INC_LOCAL: {
-                TzdValue& v = m_locals[localBase + instr.arg1];
-                if (v.type == TzdValue::INT || v.type == TzdValue::LONG ||
-                    v.type == TzdValue::SHORT || v.type == TzdValue::SBYTE) {
-                    v.lVal += instr.arg2;
-                } else if (v.type == TzdValue::DOUBLE || v.type == TzdValue::FLOAT) {
+                VMVal& v = locals[instr.arg1];
+                if (v.tag == VMVal::V_INT) {
+                    v.iVal += instr.arg2;
+                } else if (v.tag == VMVal::V_DOUBLE) {
                     v.dVal += instr.arg2;
                 }
                 ++ip; break;
             }
+            case OpCode::LOCAL_SUB_IMM: {
+                const VMVal& v = locals[instr.arg1];
+                if (v.tag == VMVal::V_INT) {
+                    sp->tag = VMVal::V_INT;
+                    sp->iVal = v.iVal - instr.arg2;
+                } else if (v.tag == VMVal::V_DOUBLE) {
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = v.dVal - (double)instr.arg2;
+                } else {
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = vmAsDouble(v) - (double)instr.arg2;
+                }
+                ++sp; ++ip; break;
+            }
+            case OpCode::LOCAL_ADD_IMM: {
+                const VMVal& v = locals[instr.arg1];
+                if (v.tag == VMVal::V_INT) {
+                    sp->tag = VMVal::V_INT;
+                    sp->iVal = v.iVal + instr.arg2;
+                } else if (v.tag == VMVal::V_DOUBLE) {
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = v.dVal + (double)instr.arg2;
+                } else if (v.tag == VMVal::V_BOXED && v.boxed && v.boxed->val.type == TzdValue::STRING) {
+                    sp->tag = VMVal::V_BOXED;
+                    sp->boxed = new BoxedVal(TzdValue(v.boxed->val.sVal + std::to_string(instr.arg2)));
+                } else {
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = vmAsDouble(v) + (double)instr.arg2;
+                }
+                ++sp; ++ip; break;
+            }
+            case OpCode::ADD_LOCAL_TO_LOCAL: {
+                VMVal& dst = locals[instr.arg1];
+                const VMVal& src = locals[instr.arg2];
+                if (dst.tag == VMVal::V_INT && src.tag == VMVal::V_INT) {
+                    dst.iVal += src.iVal;
+                } else if (dst.tag == VMVal::V_DOUBLE && src.tag == VMVal::V_DOUBLE) {
+                    dst.dVal += src.dVal;
+                } else if (dst.tag == VMVal::V_DOUBLE && src.tag == VMVal::V_INT) {
+                    dst.dVal += (double)src.iVal;
+                } else if (dst.tag == VMVal::V_INT && src.tag == VMVal::V_DOUBLE) {
+                    dst.tag = VMVal::V_DOUBLE;
+                    dst.dVal = (double)dst.iVal + src.dVal;
+                } else {
+                    TzdValue a = vmToTzd(dst);
+                    TzdValue b = vmToTzd(src);
+                    TzdValue res;
+                    if (a.type == TzdValue::STRING || b.type == TzdValue::STRING) {
+                        res = TzdValue(bcValueToString(a) + bcValueToString(b));
+                    } else if (bcNeedsBigint(a, b)) {
+                        res = bcBigintArith(a, b, '+');
+                    } else {
+                        res = TzdValue(bcAsDouble(a) + bcAsDouble(b));
+                    }
+                    if (dst.tag >= VMVal::V_INSTANCE) vmRelease(dst);
+                    dst = tzdMoveToVM(std::move(res));
+                }
+                ++ip; break;
+            }
             case OpCode::LOAD_VAR: {
-                const std::string& name = module.constants[instr.arg1].sVal;
+                if (instr.cacheClass && m_interp && m_interp->scopes.size() == 1) {
+                    *sp++ = tzdToVM(*static_cast<TzdValue*>(instr.cacheClass));
+                    ++ip; break;
+                }
+                const std::string& name = constsData[instr.arg1].sVal;
                 auto it = module.funcIndex.find(name);
                 if (it != module.funcIndex.end()) {
                     TzdValue fv;
                     fv.type = TzdValue::FUNCTION;
                     fv.name = name;
-                    pushValueMove(std::move(fv));
+                    *sp++ = tzdMoveToVM(std::move(fv));
+                } else if (m_interp && m_interp->scopes.size() == 1) {
+                    auto sit = m_interp->scopes[0].find(name);
+                    if (sit != m_interp->scopes[0].end()) {
+                        instr.cacheClass = &sit->second;
+                        *sp++ = tzdToVM(sit->second);
+                    } else {
+                        *sp++ = tzdToVM(m_interp->getVariable(name, nullptr));
+                    }
                 } else {
-                    pushValue(m_interp->getVariable(name, nullptr));
+                    *sp++ = tzdToVM(m_interp->getVariable(name, nullptr));
                 }
                 ++ip; break;
             }
             case OpCode::STORE_VAR: {
-                const std::string& name = module.constants[instr.arg1].sVal;
-                if (m_sp > stackBase) {
-                    m_interp->setVariable(name, m_stack[--m_sp]);
+                if (sp > stackBasePtr + stackBase) {
+                    if (instr.cacheClass && m_interp && m_interp->scopes.size() == 1) {
+                        *static_cast<TzdValue*>(instr.cacheClass) = vmMoveToTzd(*--sp);
+                        ++ip; break;
+                    }
+                    const std::string& name = constsData[instr.arg1].sVal;
+                    TzdValue v = vmMoveToTzd(*--sp);
+                    m_interp->setVariable(name, v);
+                    if (m_interp && m_interp->scopes.size() == 1) {
+                        auto sit = m_interp->scopes[0].find(name);
+                        if (sit != m_interp->scopes[0].end()) {
+                            instr.cacheClass = &sit->second;
+                        }
+                    }
                 }
                 ++ip; break;
             }
 
             // ---- Arithmetic ----
             case OpCode::ADD: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT) {
-                        a.lVal += b.lVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE) {
-                        a.dVal += b.dVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::INT && b.type == TzdValue::DOUBLE) {
-                        a.type = TzdValue::DOUBLE;
-                        a.dVal = (double)a.lVal + b.dVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::INT) {
-                        a.dVal += (double)b.lVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::STRING && b.type == TzdValue::STRING) {
-                        a.sVal += b.sVal;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2];
+                VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) {
+                    a.iVal += b.iVal;
+                    --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                if (a.type == TzdValue::STRING || b.type == TzdValue::STRING) {
-                    pushValueMove(TzdValue(bcValueToString(a) + bcValueToString(b)));
-                } else if (bcIsIntLike(a) && bcIsIntLike(b)) {
-                    pushInt(a.lVal + b.lVal);
-                } else if (bcNeedsBigint(a, b)) {
-                    pushValueMove(bcBigintArith(a, b, '+'));
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) {
+                    a.dVal += b.dVal;
+                    --sp; ++ip; break;
+                }
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_DOUBLE) {
+                    a.tag = VMVal::V_DOUBLE;
+                    a.dVal = (double)a.iVal + b.dVal;
+                    --sp; ++ip; break;
+                }
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_INT) {
+                    a.dVal += (double)b.iVal;
+                    --sp; ++ip; break;
+                }
+                TzdValue tb = vmMoveToTzd(*--sp);
+                TzdValue ta = vmMoveToTzd(*--sp);
+                if (ta.type == TzdValue::STRING || tb.type == TzdValue::STRING) {
+                    *sp++ = tzdMoveToVM(TzdValue(bcValueToString(ta) + bcValueToString(tb)));
+                } else if (bcNeedsBigint(ta, tb)) {
+                    *sp++ = tzdMoveToVM(bcBigintArith(ta, tb, '+'));
                 } else {
-                    pushDouble(bcAsDouble(a) + bcAsDouble(b));
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = bcAsDouble(ta) + bcAsDouble(tb);
+                    ++sp;
                 }
                 ++ip; break;
             }
             case OpCode::SUB: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT) {
-                        a.lVal -= b.lVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE) {
-                        a.dVal -= b.dVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::INT && b.type == TzdValue::DOUBLE) {
-                        a.type = TzdValue::DOUBLE;
-                        a.dVal = (double)a.lVal - b.dVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::INT) {
-                        a.dVal -= (double)b.lVal;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2];
+                VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) {
+                    a.iVal -= b.iVal;
+                    --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                if (bcIsIntLike(a) && bcIsIntLike(b))
-                    pushInt(a.lVal - b.lVal);
-                else if (bcNeedsBigint(a, b))
-                    pushValueMove(bcBigintArith(a, b, '-'));
-                else
-                    pushDouble(bcAsDouble(a) - bcAsDouble(b));
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) {
+                    a.dVal -= b.dVal;
+                    --sp; ++ip; break;
+                }
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_DOUBLE) {
+                    a.tag = VMVal::V_DOUBLE;
+                    a.dVal = (double)a.iVal - b.dVal;
+                    --sp; ++ip; break;
+                }
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_INT) {
+                    a.dVal -= (double)b.iVal;
+                    --sp; ++ip; break;
+                }
+                TzdValue tb = vmMoveToTzd(*--sp);
+                TzdValue ta = vmMoveToTzd(*--sp);
+                if (bcNeedsBigint(ta, tb)) {
+                    *sp++ = tzdMoveToVM(bcBigintArith(ta, tb, '-'));
+                } else {
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = bcAsDouble(ta) - bcAsDouble(tb);
+                    ++sp;
+                }
                 ++ip; break;
             }
             case OpCode::MUL: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT) {
-                        a.lVal *= b.lVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE) {
-                        a.dVal *= b.dVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::INT && b.type == TzdValue::DOUBLE) {
-                        a.type = TzdValue::DOUBLE;
-                        a.dVal = (double)a.lVal * b.dVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::INT) {
-                        a.dVal *= (double)b.lVal;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2];
+                VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) {
+                    a.iVal *= b.iVal;
+                    --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                if (bcIsIntLike(a) && bcIsIntLike(b))
-                    pushInt(a.lVal * b.lVal);
-                else if (bcNeedsBigint(a, b))
-                    pushValueMove(bcBigintArith(a, b, '*'));
-                else
-                    pushDouble(bcAsDouble(a) * bcAsDouble(b));
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) {
+                    a.dVal *= b.dVal;
+                    --sp; ++ip; break;
+                }
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_DOUBLE) {
+                    a.tag = VMVal::V_DOUBLE;
+                    a.dVal = (double)a.iVal * b.dVal;
+                    --sp; ++ip; break;
+                }
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_INT) {
+                    a.dVal *= (double)b.iVal;
+                    --sp; ++ip; break;
+                }
+                TzdValue tb = vmMoveToTzd(*--sp);
+                TzdValue ta = vmMoveToTzd(*--sp);
+                if (bcNeedsBigint(ta, tb)) {
+                    *sp++ = tzdMoveToVM(bcBigintArith(ta, tb, '*'));
+                } else {
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = bcAsDouble(ta) * bcAsDouble(tb);
+                    ++sp;
+                }
                 ++ip; break;
             }
             case OpCode::DIV: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT && b.lVal != 0) {
-                        a.lVal /= b.lVal;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE && b.dVal != 0.0) {
-                        a.dVal /= b.dVal;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2];
+                VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT && b.iVal != 0) {
+                    a.iVal /= b.iVal;
+                    --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                if (bcIsIntLike(a) && bcIsIntLike(b)) {
-                    if (b.lVal == 0) throw std::runtime_error("Division by zero");
-                    pushInt(a.lVal / b.lVal);
-                } else if (bcNeedsBigint(a, b)) {
-                    pushValueMove(bcBigintArith(a, b, '/'));
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE && b.dVal != 0.0) {
+                    a.dVal /= b.dVal;
+                    --sp; ++ip; break;
+                }
+                TzdValue tb = vmMoveToTzd(*--sp);
+                TzdValue ta = vmMoveToTzd(*--sp);
+                if (vmIsIntLike(ta) && vmIsIntLike(tb)) {
+                    if (tb.lVal == 0) throw std::runtime_error("Division by zero");
+                    sp->tag = VMVal::V_INT;
+                    sp->iVal = ta.lVal / tb.lVal;
+                    ++sp;
+                } else if (bcNeedsBigint(ta, tb)) {
+                    *sp++ = tzdMoveToVM(bcBigintArith(ta, tb, '/'));
                 } else {
-                    double r = bcAsDouble(b);
+                    double r = bcAsDouble(tb);
                     if (r == 0.0) throw std::runtime_error("Division by zero");
-                    pushDouble(bcAsDouble(a) / r);
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = bcAsDouble(ta) / r;
+                    ++sp;
                 }
                 ++ip; break;
             }
             case OpCode::MOD: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT && b.lVal != 0) {
-                        a.lVal %= b.lVal;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2];
+                VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT && b.iVal != 0) {
+                    a.iVal %= b.iVal;
+                    --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                if (bcIsIntLike(a) && bcIsIntLike(b) && b.lVal != 0) {
-                    pushInt(a.lVal % b.lVal);
-                } else if (bcNeedsBigint(a, b)) {
-                    pushValueMove(bcBigintArith(a, b, '%'));
+                TzdValue tb = vmMoveToTzd(*--sp);
+                TzdValue ta = vmMoveToTzd(*--sp);
+                if (vmIsIntLike(ta) && vmIsIntLike(tb) && tb.lVal != 0) {
+                    sp->tag = VMVal::V_INT;
+                    sp->iVal = ta.lVal % tb.lVal;
+                    ++sp;
+                } else if (bcNeedsBigint(ta, tb)) {
+                    *sp++ = tzdMoveToVM(bcBigintArith(ta, tb, '%'));
                 } else {
-                    double r = bcAsDouble(b);
+                    double r = bcAsDouble(tb);
                     if (r == 0.0) throw std::runtime_error("Modulo by zero");
-                    pushDouble(std::fmod(bcAsDouble(a), r));
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = std::fmod(bcAsDouble(ta), r);
+                    ++sp;
                 }
                 ++ip; break;
             }
             case OpCode::POW: {
-                TzdValue b, a; pop(b); pop(a);
-                pushDouble(std::pow(bcAsDouble(a), bcAsDouble(b)));
+                double r = vmAsDouble(*--sp);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) {
+                    double l = vmAsDouble(sp[-1]);
+                    vmRelease(sp[-1]);
+                    sp[-1].tag = VMVal::V_DOUBLE;
+                    sp[-1].dVal = std::pow(l, r);
+                } else {
+                    sp[-1].dVal = std::pow(vmAsDouble(sp[-1]), r);
+                    sp[-1].tag = VMVal::V_DOUBLE;
+                }
                 ++ip; break;
             }
             case OpCode::NEG: {
-                if (m_sp > stackBase) {
-                    TzdValue& a = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT) {
-                        a.lVal = -a.lVal;
-                        ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE) {
-                        a.dVal = -a.dVal;
-                        ++ip; break;
-                    }
+                VMVal& a = sp[-1];
+                if (a.tag == VMVal::V_INT) {
+                    a.iVal = -a.iVal;
+                } else if (a.tag == VMVal::V_DOUBLE) {
+                    a.dVal = -a.dVal;
+                } else {
+                    double d = -vmAsDouble(a);
+                    if (a.tag >= VMVal::V_INSTANCE) vmRelease(a);
+                    a.tag = VMVal::V_DOUBLE;
+                    a.dVal = d;
                 }
-                TzdValue a; pop(a);
-                if (bcIsIntLike(a)) pushInt(-a.lVal);
-                else pushDouble(-bcAsDouble(a));
                 ++ip; break;
             }
 
             // ---- Comparison ----
             case OpCode::EQ: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT) {
-                        bool res = a.lVal == b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE) {
-                        bool res = a.dVal == b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::BOOL && b.type == TzdValue::BOOL) {
-                        bool res = a.bVal == b.bVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) {
+                    a.bVal = (a.iVal == b.iVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                pushBool(TzdInterpreter::valuesEqual(a, b));
-                ++ip; break;
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) {
+                    a.bVal = (a.dVal == b.dVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
+                }
+                if (a.tag == VMVal::V_BOOL && b.tag == VMVal::V_BOOL) {
+                    a.bVal = (a.bVal == b.bVal); --sp; ++ip; break;
+                }
+                TzdValue tb = vmMoveToTzd(*--sp);
+                TzdValue ta = vmMoveToTzd(*--sp);
+                sp->tag = VMVal::V_BOOL;
+                sp->bVal = TzdInterpreter::valuesEqual(ta, tb);
+                ++sp; ++ip; break;
             }
             case OpCode::NE: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT) {
-                        bool res = a.lVal != b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE) {
-                        bool res = a.dVal != b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::BOOL && b.type == TzdValue::BOOL) {
-                        bool res = a.bVal != b.bVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) {
+                    a.bVal = (a.iVal != b.iVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                pushBool(!TzdInterpreter::valuesEqual(a, b));
-                ++ip; break;
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) {
+                    a.bVal = (a.dVal != b.dVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
+                }
+                if (a.tag == VMVal::V_BOOL && b.tag == VMVal::V_BOOL) {
+                    a.bVal = (a.bVal != b.bVal); --sp; ++ip; break;
+                }
+                TzdValue tb = vmMoveToTzd(*--sp);
+                TzdValue ta = vmMoveToTzd(*--sp);
+                sp->tag = VMVal::V_BOOL;
+                sp->bVal = !TzdInterpreter::valuesEqual(ta, tb);
+                ++sp; ++ip; break;
             }
             case OpCode::LT: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT) {
-                        bool res = a.lVal < b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE) {
-                        bool res = a.dVal < b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::INT && b.type == TzdValue::DOUBLE) {
-                        bool res = (double)a.lVal < b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::INT) {
-                        bool res = a.dVal < (double)b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) {
+                    a.bVal = (a.iVal < b.iVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                pushBool(bcAsDouble(a) < bcAsDouble(b));
-                ++ip; break;
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) {
+                    a.bVal = (a.dVal < b.dVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
+                }
+                double da = vmAsDouble(a), db = vmAsDouble(b);
+                if (b.tag >= VMVal::V_INSTANCE) vmRelease(b);
+                if (a.tag >= VMVal::V_INSTANCE) vmRelease(a);
+                a.tag = VMVal::V_BOOL; a.bVal = (da < db);
+                --sp; ++ip; break;
             }
             case OpCode::LE: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT) {
-                        bool res = a.lVal <= b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE) {
-                        bool res = a.dVal <= b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::INT && b.type == TzdValue::DOUBLE) {
-                        bool res = (double)a.lVal <= b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::INT) {
-                        bool res = a.dVal <= (double)b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) {
+                    a.bVal = (a.iVal <= b.iVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                pushBool(bcAsDouble(a) <= bcAsDouble(b));
-                ++ip; break;
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) {
+                    a.bVal = (a.dVal <= b.dVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
+                }
+                double da = vmAsDouble(a), db = vmAsDouble(b);
+                if (b.tag >= VMVal::V_INSTANCE) vmRelease(b);
+                if (a.tag >= VMVal::V_INSTANCE) vmRelease(a);
+                a.tag = VMVal::V_BOOL; a.bVal = (da <= db);
+                --sp; ++ip; break;
             }
             case OpCode::GT: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT) {
-                        bool res = a.lVal > b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE) {
-                        bool res = a.dVal > b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::INT && b.type == TzdValue::DOUBLE) {
-                        bool res = (double)a.lVal > b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::INT) {
-                        bool res = a.dVal > (double)b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) {
+                    a.bVal = (a.iVal > b.iVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                pushBool(bcAsDouble(a) > bcAsDouble(b));
-                ++ip; break;
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) {
+                    a.bVal = (a.dVal > b.dVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
+                }
+                double da = vmAsDouble(a), db = vmAsDouble(b);
+                if (b.tag >= VMVal::V_INSTANCE) vmRelease(b);
+                if (a.tag >= VMVal::V_INSTANCE) vmRelease(a);
+                a.tag = VMVal::V_BOOL; a.bVal = (da > db);
+                --sp; ++ip; break;
             }
             case OpCode::GE: {
-                if (m_sp >= stackBase + 2) {
-                    TzdValue& a = m_stack[m_sp - 2];
-                    TzdValue& b = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::INT && b.type == TzdValue::INT) {
-                        bool res = a.lVal >= b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::DOUBLE) {
-                        bool res = a.dVal >= b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::INT && b.type == TzdValue::DOUBLE) {
-                        bool res = (double)a.lVal >= b.dVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    } else if (a.type == TzdValue::DOUBLE && b.type == TzdValue::INT) {
-                        bool res = a.dVal >= (double)b.lVal;
-                        a.type = TzdValue::BOOL;
-                        a.bVal = res;
-                        --m_sp; ++ip; break;
-                    }
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) {
+                    a.bVal = (a.iVal >= b.iVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
                 }
-                TzdValue b, a; pop(b); pop(a);
-                pushBool(bcAsDouble(a) >= bcAsDouble(b));
-                ++ip; break;
+                if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) {
+                    a.bVal = (a.dVal >= b.dVal); a.tag = VMVal::V_BOOL; --sp; ++ip; break;
+                }
+                double da = vmAsDouble(a), db = vmAsDouble(b);
+                if (b.tag >= VMVal::V_INSTANCE) vmRelease(b);
+                if (a.tag >= VMVal::V_INSTANCE) vmRelease(a);
+                a.tag = VMVal::V_BOOL; a.bVal = (da >= db);
+                --sp; ++ip; break;
             }
 
             // ---- Logical ----
             case OpCode::AND: {
-                TzdValue b, a; pop(b); pop(a);
-                pushBool(TzdInterpreter::isTruthy(a) && TzdInterpreter::isTruthy(b));
-                ++ip; break;
+                bool r = vmIsTruthy(sp[-2]) && vmIsTruthy(sp[-1]);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                if (sp[-2].tag >= VMVal::V_INSTANCE) vmRelease(sp[-2]);
+                sp[-2].tag = VMVal::V_BOOL; sp[-2].bVal = r;
+                --sp; ++ip; break;
             }
             case OpCode::OR: {
-                TzdValue b, a; pop(b); pop(a);
-                pushBool(TzdInterpreter::isTruthy(a) || TzdInterpreter::isTruthy(b));
-                ++ip; break;
+                bool r = vmIsTruthy(sp[-2]) || vmIsTruthy(sp[-1]);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                if (sp[-2].tag >= VMVal::V_INSTANCE) vmRelease(sp[-2]);
+                sp[-2].tag = VMVal::V_BOOL; sp[-2].bVal = r;
+                --sp; ++ip; break;
             }
             case OpCode::NOT: {
-                if (m_sp > stackBase) {
-                    TzdValue& a = m_stack[m_sp - 1];
-                    if (a.type == TzdValue::BOOL) {
-                        a.bVal = !a.bVal;
-                        ++ip; break;
-                    }
+                VMVal& a = sp[-1];
+                if (a.tag == VMVal::V_BOOL) {
+                    a.bVal = !a.bVal;
+                } else {
+                    bool r = !vmIsTruthy(a);
+                    if (a.tag >= VMVal::V_INSTANCE) vmRelease(a);
+                    a.tag = VMVal::V_BOOL;
+                    a.bVal = r;
                 }
-                TzdValue a; pop(a);
-                pushBool(!TzdInterpreter::isTruthy(a));
                 ++ip; break;
             }
 
             // ---- Bitwise ----
             case OpCode::BIT_AND: {
-                TzdValue b, a; pop(b); pop(a);
-                int64_t valA = TzdInterpreter::getAsInt64Internal(a);
-                int64_t valB = TzdInterpreter::getAsInt64Internal(b);
-                pushInt(valA & valB);
-                ++ip; break;
+                int64_t r = vmAsInt64(sp[-2]) & vmAsInt64(sp[-1]);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                if (sp[-2].tag >= VMVal::V_INSTANCE) vmRelease(sp[-2]);
+                sp[-2].tag = VMVal::V_INT; sp[-2].iVal = r;
+                --sp; ++ip; break;
             }
             case OpCode::BIT_OR: {
-                TzdValue b, a; pop(b); pop(a);
-                int64_t valA = TzdInterpreter::getAsInt64Internal(a);
-                int64_t valB = TzdInterpreter::getAsInt64Internal(b);
-                pushInt(valA | valB);
-                ++ip; break;
+                int64_t r = vmAsInt64(sp[-2]) | vmAsInt64(sp[-1]);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                if (sp[-2].tag >= VMVal::V_INSTANCE) vmRelease(sp[-2]);
+                sp[-2].tag = VMVal::V_INT; sp[-2].iVal = r;
+                --sp; ++ip; break;
             }
             case OpCode::BIT_XOR: {
-                TzdValue b, a; pop(b); pop(a);
-                int64_t valA = TzdInterpreter::getAsInt64Internal(a);
-                int64_t valB = TzdInterpreter::getAsInt64Internal(b);
-                pushInt(valA ^ valB);
-                ++ip; break;
+                int64_t r = vmAsInt64(sp[-2]) ^ vmAsInt64(sp[-1]);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                if (sp[-2].tag >= VMVal::V_INSTANCE) vmRelease(sp[-2]);
+                sp[-2].tag = VMVal::V_INT; sp[-2].iVal = r;
+                --sp; ++ip; break;
             }
             case OpCode::BIT_NOT: {
-                TzdValue a; pop(a);
-                int64_t valA = TzdInterpreter::getAsInt64Internal(a);
-                pushInt(~valA);
+                int64_t r = ~vmAsInt64(sp[-1]);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                sp[-1].tag = VMVal::V_INT; sp[-1].iVal = r;
                 ++ip; break;
             }
             case OpCode::SHL: {
-                TzdValue b, a; pop(b); pop(a);
-                int64_t valA = TzdInterpreter::getAsInt64Internal(a);
-                int64_t valB = TzdInterpreter::getAsInt64Internal(b);
-                pushInt(valA << (valB & 63));
-                ++ip; break;
+                int64_t r = vmAsInt64(sp[-2]) << (vmAsInt64(sp[-1]) & 63);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                if (sp[-2].tag >= VMVal::V_INSTANCE) vmRelease(sp[-2]);
+                sp[-2].tag = VMVal::V_INT; sp[-2].iVal = r;
+                --sp; ++ip; break;
             }
             case OpCode::SHR: {
-                TzdValue b, a; pop(b); pop(a);
-                int64_t valA = TzdInterpreter::getAsInt64Internal(a);
-                int64_t valB = TzdInterpreter::getAsInt64Internal(b);
-                pushInt(valA >> (valB & 63));
-                ++ip; break;
+                int64_t r = vmAsInt64(sp[-2]) >> (vmAsInt64(sp[-1]) & 63);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                if (sp[-2].tag >= VMVal::V_INSTANCE) vmRelease(sp[-2]);
+                sp[-2].tag = VMVal::V_INT; sp[-2].iVal = r;
+                --sp; ++ip; break;
             }
             case OpCode::USHR: {
-                TzdValue b, a; pop(b); pop(a);
-                uint64_t valA = (uint64_t)TzdInterpreter::getAsInt64Internal(a);
-                int64_t valB = TzdInterpreter::getAsInt64Internal(b);
-                pushInt((int64_t)(valA >> (valB & 63)));
-                ++ip; break;
+                uint64_t r = (uint64_t)vmAsInt64(sp[-2]) >> (vmAsInt64(sp[-1]) & 63);
+                if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                if (sp[-2].tag >= VMVal::V_INSTANCE) vmRelease(sp[-2]);
+                sp[-2].tag = VMVal::V_INT; sp[-2].iVal = (int64_t)r;
+                --sp; ++ip; break;
             }
 
             // ---- Control flow ----
             case OpCode::JMP: {
-                ip = (size_t)instr.arg1;
+                ip = code + instr.arg1;
                 break;
             }
             case OpCode::JMP_FALSE: {
-                bool truthy = false;
-                if (m_sp > stackBase) {
-                    const TzdValue& top = m_stack[--m_sp];
-                    if (top.type == TzdValue::BOOL) truthy = top.bVal;
-                    else if (top.type == TzdValue::INT || top.type == TzdValue::LONG) truthy = (top.lVal != 0);
-                    else truthy = TzdInterpreter::isTruthy(top);
+                const VMVal& top = *--sp;
+                bool truthy;
+                if (top.tag == VMVal::V_BOOL) truthy = top.bVal;
+                else if (top.tag == VMVal::V_INT) truthy = (top.iVal != 0);
+                else {
+                    truthy = vmIsTruthy(top);
+                    if (top.tag >= VMVal::V_INSTANCE) vmRelease(const_cast<VMVal&>(top));
                 }
-                ip = truthy ? (ip + 1) : (size_t)instr.arg1;
+                ip = truthy ? (ip + 1) : (code + instr.arg1);
                 break;
             }
             case OpCode::JMP_TRUE: {
-                bool truthy = false;
-                if (m_sp > stackBase) {
-                    const TzdValue& top = m_stack[--m_sp];
-                    if (top.type == TzdValue::BOOL) truthy = top.bVal;
-                    else if (top.type == TzdValue::INT || top.type == TzdValue::LONG) truthy = (top.lVal != 0);
-                    else truthy = TzdInterpreter::isTruthy(top);
+                const VMVal& top = *--sp;
+                bool truthy;
+                if (top.tag == VMVal::V_BOOL) truthy = top.bVal;
+                else if (top.tag == VMVal::V_INT) truthy = (top.iVal != 0);
+                else {
+                    truthy = vmIsTruthy(top);
+                    if (top.tag >= VMVal::V_INSTANCE) vmRelease(const_cast<VMVal&>(top));
                 }
-                ip = truthy ? (size_t)instr.arg1 : (ip + 1);
+                ip = truthy ? (code + instr.arg1) : (ip + 1);
+                break;
+            }
+
+            // ---- Fused Compare + Jump Superinstructions ----
+            case OpCode::LT_JMP_FALSE: {
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                bool cond;
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) cond = (a.iVal < b.iVal);
+                else if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) cond = (a.dVal < b.dVal);
+                else { cond = vmAsDouble(a) < vmAsDouble(b); if (b.tag >= VMVal::V_INSTANCE) vmRelease(b); if (a.tag >= VMVal::V_INSTANCE) vmRelease(a); }
+                sp -= 2;
+                ip = cond ? (ip + 1) : (code + instr.arg1);
+                break;
+            }
+            case OpCode::LE_JMP_FALSE: {
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                bool cond;
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) cond = (a.iVal <= b.iVal);
+                else if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) cond = (a.dVal <= b.dVal);
+                else { cond = vmAsDouble(a) <= vmAsDouble(b); if (b.tag >= VMVal::V_INSTANCE) vmRelease(b); if (a.tag >= VMVal::V_INSTANCE) vmRelease(a); }
+                sp -= 2;
+                ip = cond ? (ip + 1) : (code + instr.arg1);
+                break;
+            }
+            case OpCode::GT_JMP_FALSE: {
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                bool cond;
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) cond = (a.iVal > b.iVal);
+                else if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) cond = (a.dVal > b.dVal);
+                else { cond = vmAsDouble(a) > vmAsDouble(b); if (b.tag >= VMVal::V_INSTANCE) vmRelease(b); if (a.tag >= VMVal::V_INSTANCE) vmRelease(a); }
+                sp -= 2;
+                ip = cond ? (ip + 1) : (code + instr.arg1);
+                break;
+            }
+            case OpCode::GE_JMP_FALSE: {
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                bool cond;
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) cond = (a.iVal >= b.iVal);
+                else if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) cond = (a.dVal >= b.dVal);
+                else { cond = vmAsDouble(a) >= vmAsDouble(b); if (b.tag >= VMVal::V_INSTANCE) vmRelease(b); if (a.tag >= VMVal::V_INSTANCE) vmRelease(a); }
+                sp -= 2;
+                ip = cond ? (ip + 1) : (code + instr.arg1);
+                break;
+            }
+            case OpCode::EQ_JMP_FALSE: {
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                bool cond;
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) cond = (a.iVal == b.iVal);
+                else if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) cond = (a.dVal == b.dVal);
+                else if (a.tag == VMVal::V_BOOL && b.tag == VMVal::V_BOOL) cond = (a.bVal == b.bVal);
+                else { cond = TzdInterpreter::valuesEqual(vmToTzd(a), vmToTzd(b)); if (b.tag >= VMVal::V_INSTANCE) vmRelease(b); if (a.tag >= VMVal::V_INSTANCE) vmRelease(a); }
+                sp -= 2;
+                ip = cond ? (ip + 1) : (code + instr.arg1);
+                break;
+            }
+            case OpCode::NE_JMP_FALSE: {
+                VMVal& a = sp[-2]; VMVal& b = sp[-1];
+                bool cond;
+                if (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) cond = (a.iVal != b.iVal);
+                else if (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) cond = (a.dVal != b.dVal);
+                else if (a.tag == VMVal::V_BOOL && b.tag == VMVal::V_BOOL) cond = (a.bVal != b.bVal);
+                else { cond = !TzdInterpreter::valuesEqual(vmToTzd(a), vmToTzd(b)); if (b.tag >= VMVal::V_INSTANCE) vmRelease(b); if (a.tag >= VMVal::V_INSTANCE) vmRelease(a); }
+                sp -= 2;
+                ip = cond ? (ip + 1) : (code + instr.arg1);
+                break;
+            }
+
+            case OpCode::LOCAL_LT_IMM_JF: {
+                const VMVal& v = locals[instr.arg1];
+                bool cond = (v.tag == VMVal::V_INT) ? (v.iVal < instr.arg2) : (vmAsDouble(v) < (double)instr.arg2);
+                ip = cond ? (ip + 1) : (code + instr.cache);
+                break;
+            }
+            case OpCode::LOCAL_LE_IMM_JF: {
+                const VMVal& v = locals[instr.arg1];
+                bool cond = (v.tag == VMVal::V_INT) ? (v.iVal <= instr.arg2) : (vmAsDouble(v) <= (double)instr.arg2);
+                ip = cond ? (ip + 1) : (code + instr.cache);
+                break;
+            }
+            case OpCode::LOCAL_GT_IMM_JF: {
+                const VMVal& v = locals[instr.arg1];
+                bool cond = (v.tag == VMVal::V_INT) ? (v.iVal > instr.arg2) : (vmAsDouble(v) > (double)instr.arg2);
+                ip = cond ? (ip + 1) : (code + instr.cache);
+                break;
+            }
+            case OpCode::LOCAL_GE_IMM_JF: {
+                const VMVal& v = locals[instr.arg1];
+                bool cond = (v.tag == VMVal::V_INT) ? (v.iVal >= instr.arg2) : (vmAsDouble(v) >= (double)instr.arg2);
+                ip = cond ? (ip + 1) : (code + instr.cache);
+                break;
+            }
+            case OpCode::LOCAL_EQ_IMM_JF: {
+                const VMVal& v = locals[instr.arg1];
+                bool cond = (v.tag == VMVal::V_INT) ? (v.iVal == instr.arg2) :
+                            (v.tag == VMVal::V_DOUBLE) ? (v.dVal == (double)instr.arg2) :
+                            TzdInterpreter::valuesEqual(vmToTzd(v), TzdValue((int)instr.arg2));
+                ip = cond ? (ip + 1) : (code + instr.cache);
+                break;
+            }
+            case OpCode::LOCAL_NE_IMM_JF: {
+                const VMVal& v = locals[instr.arg1];
+                bool cond = (v.tag == VMVal::V_INT) ? (v.iVal != instr.arg2) :
+                            (v.tag == VMVal::V_DOUBLE) ? (v.dVal != (double)instr.arg2) :
+                            !TzdInterpreter::valuesEqual(vmToTzd(v), TzdValue((int)instr.arg2));
+                ip = cond ? (ip + 1) : (code + instr.cache);
+                break;
+            }
+
+            case OpCode::LOCAL_LT_LOCAL_JF: {
+                const VMVal& a = locals[instr.arg1];
+                const VMVal& b = locals[instr.arg2];
+                bool cond = (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) ? (a.iVal < b.iVal) :
+                            (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) ? (a.dVal < b.dVal) :
+                            (vmAsDouble(a) < vmAsDouble(b));
+                ip = cond ? (ip + 1) : (code + instr.cache);
+                break;
+            }
+            case OpCode::LOCAL_LE_LOCAL_JF: {
+                const VMVal& a = locals[instr.arg1];
+                const VMVal& b = locals[instr.arg2];
+                bool cond = (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) ? (a.iVal <= b.iVal) :
+                            (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) ? (a.dVal <= b.dVal) :
+                            (vmAsDouble(a) <= vmAsDouble(b));
+                ip = cond ? (ip + 1) : (code + instr.cache);
+                break;
+            }
+            case OpCode::LOCAL_GT_LOCAL_JF: {
+                const VMVal& a = locals[instr.arg1];
+                const VMVal& b = locals[instr.arg2];
+                bool cond = (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) ? (a.iVal > b.iVal) :
+                            (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) ? (a.dVal > b.dVal) :
+                            (vmAsDouble(a) > vmAsDouble(b));
+                ip = cond ? (ip + 1) : (code + instr.cache);
+                break;
+            }
+            case OpCode::LOCAL_GE_LOCAL_JF: {
+                const VMVal& a = locals[instr.arg1];
+                const VMVal& b = locals[instr.arg2];
+                bool cond = (a.tag == VMVal::V_INT && b.tag == VMVal::V_INT) ? (a.iVal >= b.iVal) :
+                            (a.tag == VMVal::V_DOUBLE && b.tag == VMVal::V_DOUBLE) ? (a.dVal >= b.dVal) :
+                            (vmAsDouble(a) >= vmAsDouble(b));
+                ip = cond ? (ip + 1) : (code + instr.cache);
                 break;
             }
 
             // ---- Function calls ----
             case OpCode::CALL_FUNC: {
                 if (instr.cache >= 0) {
-                    if (m_interp && !m_interp->m_noJit) {
+                    if (canJit) {
                         void* jitPtr = instr.cacheClass;
                         if (!jitPtr) {
                             if (instr.cacheIndex < 0 || ++instr.cacheIndex >= 64) {
                                 instr.cacheIndex = 0;
-                                const std::string& name = module.constants[instr.arg1].sVal;
+                                const std::string& name = constsData[instr.arg1].sVal;
                                 if (TzdBytecodeJIT::getInstance().getHotThreshold() < 1000000) {
                                     jitPtr = TzdBytecodeJIT::getInstance().onFunctionCall(module, name, m_interp);
-                                    if (jitPtr) {
-                                        instr.cacheClass = jitPtr;
-                                    }
+                                    if (jitPtr) instr.cacheClass = jitPtr;
                                 }
                             }
                         }
                         if (jitPtr) {
-                            const std::string& name = module.constants[instr.arg1].sVal;
+                            const std::string& name = constsData[instr.arg1].sVal;
                             int argc = instr.arg2;
                             std::vector<TzdValue> callArgs(argc);
-                            for (int i = argc - 1; i >= 0; --i) pop(callArgs[i]);
+                            for (int i = argc - 1; i >= 0; --i) callArgs[i] = vmMoveToTzd(*--sp);
+                            syncSpToMember();
                             TzdValue fv = m_interp->getVariable(name, nullptr);
                             TzdValue r = m_interp->callFunction(fv, callArgs);
-                            pushValueMove(std::move(r));
+                            *sp++ = tzdMoveToVM(std::move(r));
                             ++ip;
                             break;
                         }
                     }
 
-                    if (callFrames.size() >= 10000) {
+                    if (m_frames.size() - initialFrameBase >= 10000) {
                         throw std::runtime_error("Maximum call stack size exceeded in bytecode VM");
                     }
 
                     size_t targetFuncIdx = (size_t)instr.cache;
-                    const BytecodeFunc& calleeFunc = module.functions[targetFuncIdx];
+                    const BytecodeFunc& calleeFunc = funcsData[targetFuncIdx];
                     int calleeLocals = (calleeFunc.localCount > calleeFunc.paramCount) ? calleeFunc.localCount : calleeFunc.paramCount;
                     size_t newLocalBase = m_localTop;
                     size_t neededSlots = newLocalBase + (size_t)calleeLocals + 1;
-                    if (m_locals.size() < neededSlots) {
-                        m_locals.resize(neededSlots * 2);
+                    if (m_vmLocals.size() < neededSlots) {
+                        m_vmLocals.resize((std::max)(m_vmLocals.size() * 2, neededSlots + 256));
+                        localsBasePtr = m_vmLocals.data();
                     }
                     m_localTop = neededSlots;
+                    VMVal* newLocals = localsBasePtr + newLocalBase;
 
                     int argc = instr.arg2;
-                    size_t argsStart = m_sp - argc;
-                    for (int i = 0; i < calleeFunc.paramCount && i < argc; ++i) {
-                        TzdValue argVal = std::move(m_stack[argsStart + i]);
-                        if (i < (int)calleeFunc.localDeclaredTypes.size() && !calleeFunc.localDeclaredTypes[i].empty()) {
-                            const std::string& expectedType = calleeFunc.localDeclaredTypes[i];
-                            TzdValue converted;
-                            if (!isTzdValueCompatibleWithType(expectedType, argVal, &converted)) {
-                                std::string paramName = (i < (int)calleeFunc.localNames.size() && !calleeFunc.localNames[i].empty()) ? calleeFunc.localNames[i] : std::to_string(i);
-                                throw std::runtime_error("类型不匹配: 函数参数 '" + paramName + "' 期望类型 " + expectedType + "，但传入了 " + getTzdValueTypeName(argVal) + " 类型的值");
-                            }
-                            converted.setDeclaredType(expectedType);
-                            argVal = std::move(converted);
+                    VMVal* argsStart = sp - argc;
+                    int copyCount = (calleeFunc.paramCount < argc) ? calleeFunc.paramCount : argc;
+                    if (!calleeFunc.hasDeclaredTypes) {
+                        for (int i = 0; i < copyCount; ++i) {
+                            newLocals[i] = argsStart[i];
+                            argsStart[i].tag = VMVal::V_NONE;
                         }
-                        moveValueFast(m_locals[newLocalBase + i], std::move(argVal));
+                    } else {
+                        for (int i = 0; i < copyCount; ++i) {
+                            if (i < (int)calleeFunc.localDeclaredTypes.size() && !calleeFunc.localDeclaredTypes[i].empty()) {
+                                const std::string& expectedType = calleeFunc.localDeclaredTypes[i];
+                                TzdValue argVal = vmMoveToTzd(argsStart[i]);
+                                TzdValue converted;
+                                if (!isTzdValueCompatibleWithType(expectedType, argVal, &converted)) {
+                                    std::string paramName = (i < (int)calleeFunc.localNames.size() && !calleeFunc.localNames[i].empty()) ? calleeFunc.localNames[i] : std::to_string(i);
+                                    throw std::runtime_error("类型不匹配: 函数参数 '" + paramName + "' 期望类型 " + expectedType + "，但传入了 " + getTzdValueTypeName(argVal) + " 类型的值");
+                                }
+                                converted.setDeclaredType(expectedType);
+                                newLocals[i] = tzdMoveToVM(std::move(converted));
+                            } else {
+                                newLocals[i] = argsStart[i];
+                                argsStart[i].tag = VMVal::V_NONE;
+                            }
+                        }
                     }
-                    for (size_t i = newLocalBase + argc; i < newLocalBase + calleeLocals; ++i) {
-                        releaseResourceIfNeeded(m_locals[i]);
-                        m_locals[i].type = TzdValue::NONE;
-                        m_locals[i].lVal = 0;
+                    // Release any extra args passed beyond paramCount
+                    for (int i = copyCount; i < argc; ++i) {
+                        if (argsStart[i].tag >= VMVal::V_INSTANCE) vmRelease(argsStart[i]);
+                        else argsStart[i].tag = VMVal::V_NONE;
                     }
-                    m_sp = argsStart;
+                    sp = argsStart;
 
-                    callFrames.push_back({
+                    size_t newStackBase = (size_t)(sp - stackBasePtr);
+                    size_t needStack = newStackBase + (size_t)(calleeFunc.maxStackDepth > 0 ? calleeFunc.maxStackDepth : 256) + 32;
+                    if (m_vmStack.size() < needStack) {
+                        m_vmStack.resize((std::max)(m_vmStack.size() * 2, needStack));
+                        stackBasePtr = m_vmStack.data();
+                        sp = stackBasePtr + newStackBase;
+                    }
+
+                    m_frames.push_back({
                         currentFuncIdx,
                         code,
-                        codeSize,
                         ip + 1,
                         localBase,
                         stackBase,
@@ -2676,11 +3249,13 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
 
                     currentFuncIdx = targetFuncIdx;
                     curFunc = &calleeFunc;
+                    curLocalsCount = calleeLocals;
                     code = curFunc->code.data();
-                    codeSize = curFunc->code.size();
-                    ip = 0;
+                    codeEnd = code + curFunc->code.size();
+                    ip = code;
                     localBase = newLocalBase;
-                    stackBase = m_sp;
+                    locals = newLocals;
+                    stackBase = newStackBase;
                     handlerBase = m_handlers.size();
                     break;
                 }
@@ -2688,31 +3263,35 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                 if (instr.cache == -3) {
                     auto now = std::chrono::high_resolution_clock::now();
                     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-                    pushDouble((double)ms);
-                    ++ip; break;
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = (double)ms;
+                    ++sp; ++ip; break;
                 }
                 if (instr.cache == -4) {
-                    TzdValue val;
-                    pop(val);
-                    pushValueMove(TzdValue(bcValueToString(val)));
+                    std::string s = vmToString(sp[-1]);
+                    if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                    sp[-1].tag = VMVal::V_BOXED;
+                    sp[-1].boxed = new BoxedVal(TzdValue(std::move(s)));
                     ++ip; break;
                 }
 
-                const std::string& name = module.constants[instr.arg1].sVal;
+                const std::string& name = constsData[instr.arg1].sVal;
                 int argc = instr.arg2;
 
                 if (name == "clock" && argc == 0) {
                     instr.cache = -3;
                     auto now = std::chrono::high_resolution_clock::now();
                     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-                    pushDouble((double)ms);
-                    ++ip; break;
+                    sp->tag = VMVal::V_DOUBLE;
+                    sp->dVal = (double)ms;
+                    ++sp; ++ip; break;
                 }
                 if (name == "toString" && argc == 1) {
                     instr.cache = -4;
-                    TzdValue val;
-                    pop(val);
-                    pushValueMove(TzdValue(bcValueToString(val)));
+                    std::string s = vmToString(sp[-1]);
+                    if (sp[-1].tag >= VMVal::V_INSTANCE) vmRelease(sp[-1]);
+                    sp[-1].tag = VMVal::V_BOXED;
+                    sp[-1].boxed = new BoxedVal(TzdValue(std::move(s)));
                     ++ip; break;
                 }
 
@@ -2726,38 +3305,41 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
 
                 if (m_interp) {
                     std::vector<TzdValue> callArgs(argc);
-                    for (int i = argc - 1; i >= 0; --i) pop(callArgs[i]);
+                    for (int i = argc - 1; i >= 0; --i) callArgs[i] = vmMoveToTzd(*--sp);
+                    syncSpToMember();
                     TzdValue fv = m_interp->getVariable(name, nullptr);
                     TzdValue r = callValue(module, fv, callArgs);
-                    pushValueMove(std::move(r));
+                    *sp++ = tzdMoveToVM(std::move(r));
                     ++ip; break;
                 } else {
                     throw std::runtime_error("Undefined function: " + name);
                 }
             }
             case OpCode::CALL_NATIVE: {
-                const std::string& name = module.constants[instr.arg1].sVal;
+                const std::string& name = constsData[instr.arg1].sVal;
                 int argc = instr.arg2;
                 std::vector<TzdValue> callArgs(argc);
-                for (int i = argc - 1; i >= 0; --i) pop(callArgs[i]);
+                for (int i = argc - 1; i >= 0; --i) callArgs[i] = vmMoveToTzd(*--sp);
+                syncSpToMember();
                 TzdValue fv = m_interp->getVariable(name, nullptr);
-                pushValueMove(callValue(module, fv, callArgs));
+                *sp++ = tzdMoveToVM(callValue(module, fv, callArgs));
                 ++ip; break;
             }
             case OpCode::CALL_VALUE: {
                 int argc = instr.arg1;
                 std::vector<TzdValue> callArgs(argc);
-                for (int i = argc - 1; i >= 0; --i) pop(callArgs[i]);
-                TzdValue callee; pop(callee);
-                pushValueMove(callValue(module, callee, callArgs));
+                for (int i = argc - 1; i >= 0; --i) callArgs[i] = vmMoveToTzd(*--sp);
+                TzdValue callee = vmMoveToTzd(*--sp);
+                syncSpToMember();
+                *sp++ = tzdMoveToVM(callValue(module, callee, callArgs));
                 ++ip; break;
             }
             case OpCode::CALL_METHOD: {
-                const std::string& mname = module.constants[instr.arg1].sVal;
+                const std::string& mname = constsData[instr.arg1].sVal;
                 int argc = instr.arg2;
                 std::vector<TzdValue> callArgs(argc);
-                for (int i = argc - 1; i >= 0; --i) pop(callArgs[i]);
-                TzdValue receiver; pop(receiver);
+                for (int i = argc - 1; i >= 0; --i) callArgs[i] = vmMoveToTzd(*--sp);
+                TzdValue receiver = vmMoveToTzd(*--sp);
 
                 TzdSelector msel = tzdInternSelector(mname);
                 if (receiver.type == TzdValue::INSTANCE && receiver.instanceVal) {
@@ -2767,20 +3349,22 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                         auto it = module.funcIndex.find(m->name);
                         if (it != module.funcIndex.end()) {
                             size_t targetFuncIdx = it->second;
-                            const BytecodeFunc& calleeFunc = module.functions[targetFuncIdx];
+                            const BytecodeFunc& calleeFunc = funcsData[targetFuncIdx];
                             int calleeLocals = (calleeFunc.localCount > calleeFunc.paramCount) ? calleeFunc.localCount : calleeFunc.paramCount;
                             size_t newLocalBase = m_localTop;
                             size_t neededSlots = newLocalBase + (size_t)calleeLocals + 1;
-                            if (m_locals.size() < neededSlots) {
-                                m_locals.resize(neededSlots * 2);
+                            if (m_vmLocals.size() < neededSlots) {
+                                m_vmLocals.resize((std::max)(m_vmLocals.size() * 2, neededSlots + 256));
+                                localsBasePtr = m_vmLocals.data();
                             }
                             m_localTop = neededSlots;
+                            VMVal* newLocals = localsBasePtr + newLocalBase;
 
-                            moveValueFast(m_locals[newLocalBase], std::move(receiver));
+                            newLocals[0] = tzdMoveToVM(std::move(receiver));
                             for (int i = 0; i < argc && i + 1 < calleeFunc.paramCount; ++i) {
                                 int slot = 1 + i;
                                 TzdValue argVal = std::move(callArgs[i]);
-                                if (slot < (int)calleeFunc.localDeclaredTypes.size() && !calleeFunc.localDeclaredTypes[slot].empty()) {
+                                if (calleeFunc.hasDeclaredTypes && slot < (int)calleeFunc.localDeclaredTypes.size() && !calleeFunc.localDeclaredTypes[slot].empty()) {
                                     const std::string& expectedType = calleeFunc.localDeclaredTypes[slot];
                                     TzdValue converted;
                                     if (!isTzdValueCompatibleWithType(expectedType, argVal, &converted)) {
@@ -2790,18 +3374,20 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                                     converted.setDeclaredType(expectedType);
                                     argVal = std::move(converted);
                                 }
-                                moveValueFast(m_locals[newLocalBase + slot], std::move(argVal));
-                            }
-                            for (size_t i = newLocalBase + 1 + argc; i < newLocalBase + calleeLocals; ++i) {
-                                releaseResourceIfNeeded(m_locals[i]);
-                                m_locals[i].type = TzdValue::NONE;
-                                m_locals[i].lVal = 0;
+                                newLocals[slot] = tzdMoveToVM(std::move(argVal));
                             }
 
-                            callFrames.push_back({
+                            size_t newStackBase = (size_t)(sp - stackBasePtr);
+                            size_t needStack = newStackBase + (size_t)(calleeFunc.maxStackDepth > 0 ? calleeFunc.maxStackDepth : 256) + 32;
+                            if (m_vmStack.size() < needStack) {
+                                m_vmStack.resize((std::max)(m_vmStack.size() * 2, needStack));
+                                stackBasePtr = m_vmStack.data();
+                                sp = stackBasePtr + newStackBase;
+                            }
+
+                            m_frames.push_back({
                                 currentFuncIdx,
                                 code,
-                                codeSize,
                                 ip + 1,
                                 localBase,
                                 stackBase,
@@ -2810,91 +3396,136 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
 
                             currentFuncIdx = targetFuncIdx;
                             curFunc = &calleeFunc;
+                            curLocalsCount = calleeLocals;
                             code = curFunc->code.data();
-                            codeSize = curFunc->code.size();
-                            ip = 0;
+                            codeEnd = code + curFunc->code.size();
+                            ip = code;
                             localBase = newLocalBase;
-                            stackBase = m_sp;
+                            locals = newLocals;
+                            stackBase = newStackBase;
                             handlerBase = m_handlers.size();
                             break;
                         }
-                    } else if (receiver.type == TzdValue::CLASS_DEF && receiver.classDefVal) {
-                        const TzdMemberSlot* slot = receiver.classDefVal->tzdDispatch.find(msel);
-                        ClassMethod* sm = (slot && slot->method) ? slot->method : receiver.classDefVal->findMethod(mname);
-                        if (sm) {
-                            if (receiver.classDefVal && sm->body && m_interp && !m_interp->m_noJit) {
-                                std::string fullMName = receiver.classDefVal->fullName + "_" + mname;
-                                if (!sm->jittedPtr) {
-                                    void* jitPtr = TzdBytecodeJIT::getInstance().onFunctionCall(module, fullMName, m_interp);
-                                    if (jitPtr) {
-                                        sm->jittedPtr = reinterpret_cast<void(*)(void*,void*)>(jitPtr);
-                                    }
-                                }
+                    }
+                } else if (receiver.type == TzdValue::CLASS_DEF && receiver.classDefVal) {
+                    const TzdMemberSlot* slot = receiver.classDefVal->tzdDispatch.find(msel);
+                    ClassMethod* sm = (slot && slot->method) ? slot->method : receiver.classDefVal->findMethod(mname);
+                    if (sm) {
+                        if (receiver.classDefVal && sm->body && canJit) {
+                            std::string fullMName = receiver.classDefVal->fullName + "_" + mname;
+                            if (!sm->jittedPtr) {
+                                void* jitPtr = TzdBytecodeJIT::getInstance().onFunctionCall(module, fullMName, m_interp);
+                                if (jitPtr) sm->jittedPtr = reinterpret_cast<void(*)(void*,void*)>(jitPtr);
                             }
-                            TzdValue bound;
-                            if (sm->templateVal) {
-                                bound = *(sm->templateVal);
-                            } else {
-                                bound = TzdValue(sm->name, sm->params, sm->body);
-                                bound.ensureExtra().paramTypes = sm->paramTypes;
-                            }
-                            bound.ensureExtra().jittedPtr = sm->jittedPtr;
-                            pushValueMove(callValue(module, bound, callArgs));
-                            ++ip; break;
                         }
-                    } else if (receiver.type == TzdValue::MAP) {
-                        auto it = receiver.mapVal.find(mname);
-                        if (it != receiver.mapVal.end()) {
-                            pushValueMove(callValue(module, it->second, callArgs));
-                            ++ip; break;
+                        TzdValue bound;
+                        if (sm->templateVal) {
+                            bound = *(sm->templateVal);
+                        } else {
+                            bound = TzdValue(sm->name, sm->params, sm->body);
+                            bound.ensureExtra().paramTypes = sm->paramTypes;
                         }
+                        bound.ensureExtra().jittedPtr = sm->jittedPtr;
+                        syncSpToMember();
+                        *sp++ = tzdMoveToVM(callValue(module, bound, callArgs));
+                        ++ip; break;
+                    }
+                } else if (receiver.type == TzdValue::MAP) {
+                    auto it = receiver.mapVal.find(mname);
+                    if (it != receiver.mapVal.end()) {
+                        syncSpToMember();
+                        *sp++ = tzdMoveToVM(callValue(module, it->second, callArgs));
+                        ++ip; break;
                     }
                 }
-                pushValueMove(callValue(module, TzdValue(), callArgs));
+                syncSpToMember();
+                *sp++ = tzdMoveToVM(callValue(module, TzdValue(), callArgs));
                 ++ip; break;
             }
 
             // ---- Returns ----
-            case OpCode::RET: {
-                if (!callFrames.empty()) {
-                    bool hasRet = (m_sp > stackBase);
-                    size_t retIdx = m_sp - 1;
+            case OpCode::RET_LOCAL: {
+                VMVal retVal = locals[instr.arg1];
+                if (retVal.tag >= VMVal::V_INSTANCE) {
+                    if (retVal.tag == VMVal::V_INSTANCE) { if (retVal.inst) retVal.inst->retain(); }
+                    else if (retVal.boxed) ++retVal.boxed->refCount;
+                }
+                for (int i = 0; i < curLocalsCount; ++i) {
+                    if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
+                    else locals[i].tag = VMVal::V_NONE;
+                }
+                m_localTop = localBase;
+                if (m_handlers.size() > handlerBase) m_handlers.resize(handlerBase);
 
-                    for (size_t i = localBase; i < m_localTop; ++i) {
-                        releaseResourceIfNeeded(m_locals[i]);
-                        m_locals[i].type = TzdValue::NONE;
-                    }
-                    m_localTop = localBase;
+                // Release any leftover stack items in this frame
+                VMVal* frameStack = stackBasePtr + stackBase;
+                while (sp > frameStack) {
+                    --sp;
+                    if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+                    else sp->tag = VMVal::V_NONE;
+                }
 
-                    if (m_handlers.size() > handlerBase) {
-                        m_handlers.resize(handlerBase);
-                    }
-
-                    const VMCallFrame& prev = callFrames.back();
+                if (m_frames.size() > initialFrameBase) {
+                    const CallFrame& prev = m_frames.back();
                     currentFuncIdx = prev.funcIndex;
-                    curFunc = &module.functions[currentFuncIdx];
+                    curFunc = &funcsData[currentFuncIdx];
+                    curLocalsCount = (curFunc->localCount > curFunc->paramCount) ? curFunc->localCount : curFunc->paramCount;
                     code = prev.code;
-                    codeSize = prev.codeSize;
+                    codeEnd = code + curFunc->code.size();
                     ip = prev.ip;
                     localBase = prev.localBase;
-                    size_t calleeStackBase = stackBase;
+                    locals = localsBasePtr + localBase;
                     stackBase = prev.stackBase;
                     handlerBase = prev.handlerBase;
-                    callFrames.pop_back();
+                    m_frames.pop_back();
 
-                    if (hasRet) {
-                        if (retIdx != calleeStackBase) {
-                            moveValueFast(m_stack[calleeStackBase], std::move(m_stack[retIdx]));
-                        }
-                        m_sp = calleeStackBase + 1;
-                    } else {
-                        m_sp = calleeStackBase;
-                        pushNull();
-                    }
+                    *sp++ = retVal;
                     break;
                 } else {
-                    if (m_sp > stackBase) {
-                        moveValueFast(result, std::move(m_stack[--m_sp]));
+                    result = vmMoveToTzd(retVal);
+                    goto funcExit;
+                }
+            }
+            case OpCode::RET: {
+                if (m_frames.size() > initialFrameBase) {
+                    VMVal* frameStack = stackBasePtr + stackBase;
+                    bool hasRet = (sp > frameStack);
+                    VMVal retVal;
+                    if (hasRet) {
+                        retVal = *--sp;
+                        sp->tag = VMVal::V_NONE;
+                        while (sp > frameStack) {
+                            --sp;
+                            if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+                            else sp->tag = VMVal::V_NONE;
+                        }
+                    }
+
+                    for (int i = 0; i < curLocalsCount; ++i) {
+                        if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
+                        else locals[i].tag = VMVal::V_NONE;
+                    }
+                    m_localTop = localBase;
+                    if (m_handlers.size() > handlerBase) m_handlers.resize(handlerBase);
+
+                    const CallFrame& prev = m_frames.back();
+                    currentFuncIdx = prev.funcIndex;
+                    curFunc = &funcsData[currentFuncIdx];
+                    curLocalsCount = (curFunc->localCount > curFunc->paramCount) ? curFunc->localCount : curFunc->paramCount;
+                    code = prev.code;
+                    codeEnd = code + curFunc->code.size();
+                    ip = prev.ip;
+                    localBase = prev.localBase;
+                    locals = localsBasePtr + localBase;
+                    stackBase = prev.stackBase;
+                    handlerBase = prev.handlerBase;
+                    m_frames.pop_back();
+
+                    *sp++ = retVal;
+                    break;
+                } else {
+                    if (sp > stackBasePtr + stackBase) {
+                        result = vmMoveToTzd(*--sp);
                     } else {
                         result = TzdValue();
                     }
@@ -2902,31 +3533,37 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                 }
             }
             case OpCode::RET_VOID: {
-                for (size_t i = localBase; i < m_localTop; ++i) {
-                    releaseResourceIfNeeded(m_locals[i]);
-                    m_locals[i].type = TzdValue::NONE;
+                for (int i = 0; i < curLocalsCount; ++i) {
+                    if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
+                    else locals[i].tag = VMVal::V_NONE;
                 }
                 m_localTop = localBase;
+                if (m_handlers.size() > handlerBase) m_handlers.resize(handlerBase);
 
-                if (m_handlers.size() > handlerBase) {
-                    m_handlers.resize(handlerBase);
+                VMVal* frameStack = stackBasePtr + stackBase;
+                while (sp > frameStack) {
+                    --sp;
+                    if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+                    else sp->tag = VMVal::V_NONE;
                 }
 
-                if (!callFrames.empty()) {
-                    const VMCallFrame& prev = callFrames.back();
+                if (m_frames.size() > initialFrameBase) {
+                    const CallFrame& prev = m_frames.back();
                     currentFuncIdx = prev.funcIndex;
-                    curFunc = &module.functions[currentFuncIdx];
+                    curFunc = &funcsData[currentFuncIdx];
+                    curLocalsCount = (curFunc->localCount > curFunc->paramCount) ? curFunc->localCount : curFunc->paramCount;
                     code = prev.code;
-                    codeSize = prev.codeSize;
+                    codeEnd = code + curFunc->code.size();
                     ip = prev.ip;
                     localBase = prev.localBase;
-                    size_t calleeStackBase = stackBase;
+                    locals = localsBasePtr + localBase;
                     stackBase = prev.stackBase;
                     handlerBase = prev.handlerBase;
-                    callFrames.pop_back();
+                    m_frames.pop_back();
 
-                    m_sp = calleeStackBase;
-                    pushNull();
+                    sp->tag = VMVal::V_NONE;
+                    sp->iVal = 0;
+                    ++sp;
                     break;
                 } else {
                     result = TzdValue();
@@ -2936,13 +3573,17 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
 
             // ---- Stack ops ----
             case OpCode::POP: {
-                if (m_sp > stackBase) --m_sp;
+                if (sp > stackBasePtr + stackBase) {
+                    --sp;
+                    if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+                    else sp->tag = VMVal::V_NONE;
+                }
                 ++ip; break;
             }
             case OpCode::DUP: {
-                if (m_sp > stackBase) {
-                    const TzdValue& top = m_stack[m_sp - 1];
-                    pushValue(top);
+                if (sp > stackBasePtr + stackBase) {
+                    vmPushCopy(sp, *(sp - 1));
+                    ++sp;
                 }
                 ++ip; break;
             }
@@ -2950,27 +3591,28 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
             // ---- Other ----
             case OpCode::PRINT: {
                 int argc = instr.arg1;
-                std::vector<TzdValue> parts(argc);
-                for (int i = argc - 1; i >= 0; --i) pop(parts[i]);
+                std::vector<VMVal> parts(argc);
+                for (int i = argc - 1; i >= 0; --i) parts[i] = *--sp;
                 for (int i = 0; i < argc; ++i) {
-                    std::cout << bcValueToString(parts[i]);
+                    std::cout << vmToString(parts[i]);
+                    if (parts[i].tag >= VMVal::V_INSTANCE) vmRelease(parts[i]);
                     if (i < argc - 1) std::cout << " ";
                 }
                 std::cout << std::endl;
-                pushNull();
+                sp->tag = VMVal::V_NONE; sp->iVal = 0; ++sp;
                 ++ip; break;
             }
             case OpCode::THROW: {
-                TzdValue v; pop(v);
+                TzdValue v = vmMoveToTzd(*--sp);
                 std::vector<std::string> trace;
                 if (m_interp) trace = m_interp->m_callStackFrames;
-                for (const auto& f : callFrames) {
-                    if (f.funcIndex < module.functions.size()) {
-                        trace.push_back(module.functions[f.funcIndex].name + " (Bytecode)");
+                for (size_t fi = initialFrameBase; fi < m_frames.size(); ++fi) {
+                    if (m_frames[fi].funcIndex < module.functions.size()) {
+                        trace.push_back(funcsData[m_frames[fi].funcIndex].name + " (Bytecode)");
                     }
                 }
                 if (currentFuncIdx < module.functions.size()) {
-                    trace.push_back(module.functions[currentFuncIdx].name + " (Bytecode)");
+                    trace.push_back(funcsData[currentFuncIdx].name + " (Bytecode)");
                 }
                 trace.push_back("<throw>");
                 throw TzdThrowException(std::move(v), trace);
@@ -2981,49 +3623,48 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
 
             // ---- OOP / Container ----
             case OpCode::LOAD_MEMBER: {
-                const std::string& name = module.constants[instr.arg1].sVal;
-                TzdValue obj; pop(obj);
-                if (obj.type == TzdValue::INSTANCE && obj.instanceVal) {
-                    TzdClassDef* cls = obj.instanceVal->definition;
+                VMVal& objSlot = sp[-1];
+                if (objSlot.tag == VMVal::V_INSTANCE && objSlot.inst) {
+                    TzdInstance* inst = objSlot.inst;
+                    TzdClassDef* cls = inst->definition;
                     if (instr.cacheClass == (void*)cls && instr.cacheIndex >= 0) {
-                        const TzdValue& val = obj.instanceVal->fieldValues[instr.cacheIndex];
-                        switch (val.type) {
-                            case TzdValue::DOUBLE: case TzdValue::FLOAT: pushDouble(val.dVal); break;
-                            case TzdValue::INT: case TzdValue::LONG: pushInt(val.lVal); break;
-                            case TzdValue::BOOL: pushBool(val.bVal); break;
-                            default: pushValue(val); break;
-                        }
+                        const TzdValue& val = inst->fieldValues[instr.cacheIndex];
+                        VMVal res = tzdToVM(val);
+                        inst->release();
+                        objSlot = res;
                         ++ip; break;
                     }
+                    const std::string& name = constsData[instr.arg1].sVal;
                     int fieldIdx = cls->getFieldIndex(name);
                     if (fieldIdx >= 0) {
                         instr.cacheClass = (void*)cls;
                         instr.cacheIndex = fieldIdx;
-                        const TzdValue& val = obj.instanceVal->fieldValues[fieldIdx];
-                        switch (val.type) {
-                            case TzdValue::DOUBLE: case TzdValue::FLOAT: pushDouble(val.dVal); break;
-                            case TzdValue::INT: case TzdValue::LONG: pushInt(val.lVal); break;
-                            case TzdValue::BOOL: pushBool(val.bVal); break;
-                            default: pushValue(val); break;
-                        }
+                        const TzdValue& val = inst->fieldValues[fieldIdx];
+                        VMVal res = tzdToVM(val);
+                        inst->release();
+                        objSlot = res;
                     } else {
                         TzdSelector sel = tzdInternSelector(name);
-                        pushValue(obj.instanceVal->getMember(sel, name));
+                        VMVal res = tzdMoveToVM(inst->getMember(sel, name));
+                        inst->release();
+                        objSlot = res;
                     }
                 } else {
-                    pushValue(getMember(obj, name));
+                    const std::string& name = constsData[instr.arg1].sVal;
+                    TzdValue obj = vmMoveToTzd(*--sp);
+                    *sp++ = tzdMoveToVM(getMember(obj, name));
                 }
                 ++ip; break;
             }
             case OpCode::STORE_MEMBER: {
-                const std::string& name = module.constants[instr.arg1].sVal;
-                TzdValue val; pop(val);
-                TzdValue obj; pop(obj);
+                const std::string& name = constsData[instr.arg1].sVal;
+                TzdValue val = vmMoveToTzd(*--sp);
+                TzdValue obj = vmMoveToTzd(*--sp);
                 if (obj.type == TzdValue::INSTANCE && obj.instanceVal) {
                     TzdClassDef* cls = obj.instanceVal->definition;
                     if (instr.cacheClass == (void*)cls && instr.cacheIndex >= 0) {
                         obj.instanceVal->setMemberByIndex(instr.cacheIndex, val);
-                        pushValue(val);
+                        *sp++ = tzdMoveToVM(std::move(val));
                         ++ip; break;
                     }
                     int fieldIdx = cls->getFieldIndex(name);
@@ -3038,74 +3679,104 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                 } else {
                     setMember(obj, name, val);
                 }
-                pushValue(val);
+                *sp++ = tzdMoveToVM(std::move(val));
                 ++ip; break;
             }
             case OpCode::LOAD_INDEX: {
-                TzdValue idx; pop(idx);
-                TzdValue container; pop(container);
+                TzdValue idx = vmMoveToTzd(*--sp);
+                TzdValue container = vmMoveToTzd(*--sp);
                 int i = (idx.type == TzdValue::DOUBLE) ? (int)idx.dVal : (int)idx.lVal;
                 if (container.type == TzdValue::ARRAY) {
-                    if (i < 0 || i >= (int)container.arrVal.size())
-                        throw std::runtime_error("Array index out of bounds: " + std::to_string(i));
-                    pushValue(container.arrVal[i]);
+                    if (container.isNativeDoubleArr) {
+                        if (i < 0 || i >= (int)container.nativeArr.size())
+                            throw std::runtime_error("Array index out of bounds: " + std::to_string(i));
+                        sp->tag = VMVal::V_DOUBLE;
+                        sp->dVal = container.nativeArr[i];
+                        ++sp;
+                    } else {
+                        if (i < 0 || i >= (int)container.arrVal.size())
+                            throw std::runtime_error("Array index out of bounds: " + std::to_string(i));
+                        *sp++ = tzdToVM(container.arrVal[i]);
+                    }
                 } else if (container.type == TzdValue::STRING) {
                     if (i < 0 || i >= (int)container.sVal.size())
                         throw std::runtime_error("String index out of bounds: " + std::to_string(i));
-                    pushValueMove(TzdValue(std::string(1, container.sVal[i])));
+                    *sp++ = tzdMoveToVM(TzdValue(std::string(1, container.sVal[i])));
                 } else if (container.type == TzdValue::MAP) {
                     std::string key = (idx.type == TzdValue::STRING) ? idx.sVal : TzdInterpreter::getAsString(std::any(idx));
                     auto it = container.mapVal.find(key);
-                    pushValue(it != container.mapVal.end() ? it->second : TzdValue());
+                    *sp++ = tzdToVM(it != container.mapVal.end() ? it->second : TzdValue());
                 } else {
                     throw std::runtime_error("Type does not support indexing");
                 }
                 ++ip; break;
             }
             case OpCode::STORE_INDEX: {
-                TzdValue val; pop(val);
-                TzdValue idx; pop(idx);
-                TzdValue container; pop(container);
+                TzdValue val = vmMoveToTzd(*--sp);
+                TzdValue idx = vmMoveToTzd(*--sp);
+                TzdValue container = vmMoveToTzd(*--sp);
                 int i = (idx.type == TzdValue::DOUBLE) ? (int)idx.dVal : (int)idx.lVal;
                 if (container.type == TzdValue::ARRAY) {
-                    if (i < 0) i = (int)container.arrVal.size();
-                    if (i >= (int)container.arrVal.size())
-                        container.arrVal.resize(i + 1);
-                    container.arrVal[i] = val;
+                    if (container.isNativeDoubleArr) {
+                        if (i < 0) i = (int)container.nativeArr.size();
+                        if (i >= (int)container.nativeArr.size())
+                            container.nativeArr.resize(i + 1);
+                        container.nativeArr[i] = bcAsDouble(val);
+                        container.syncFastBuf();
+                    } else {
+                        if (i < 0) i = (int)container.arrVal.size();
+                        if (i >= (int)container.arrVal.size())
+                            container.arrVal.resize(i + 1);
+                        container.arrVal[i] = val;
+                    }
                 } else if (container.type == TzdValue::MAP) {
                     std::string key = (idx.type == TzdValue::STRING) ? idx.sVal : TzdInterpreter::getAsString(std::any(idx));
                     container.mapVal[key] = val;
                 }
-                pushValue(val);
-                pushValueMove(std::move(container));
+                *sp++ = tzdMoveToVM(std::move(val));
+                *sp++ = tzdMoveToVM(std::move(container));
                 ++ip; break;
             }
             case OpCode::NEW_OBJECT: {
-                const std::string& className = module.constants[instr.arg1].sVal;
+                const std::string& className = constsData[instr.arg1].sVal;
                 int argc = instr.arg2;
                 std::vector<TzdValue> ctorArgs(argc);
-                for (int i = argc - 1; i >= 0; --i) pop(ctorArgs[i]);
+                for (int i = argc - 1; i >= 0; --i) ctorArgs[i] = vmMoveToTzd(*--sp);
 
-                TzdClassDef* cls = TzdOopManager::getClass(className);
-                if (!cls)
-                    throw std::runtime_error("Cannot find class definition: " + className);
+                TzdClassDef* cls = static_cast<TzdClassDef*>(instr.cacheClass);
+                if (!cls) {
+                    cls = TzdOopManager::getClass(className);
+                    if (!cls) throw std::runtime_error("Cannot find class definition: " + className);
+                    instr.cacheClass = cls;
+                }
                 TzdInstance* inst = new TzdInstance(cls);
                 TzdValue instVal(inst);
 
                 if (m_interp) {
-                    std::vector<TzdClassDef*> hierarchy;
+                    // Quick check: only walk hierarchy if any class in chain has non-static field initExpr
+                    bool anyInit = false;
                     for (TzdClassDef* cur = cls; cur != nullptr; ) {
-                        hierarchy.insert(hierarchy.begin(), cur);
-                        if (cur->parentName.empty()) break;
+                        for (auto const& [fn, field] : cur->fields) {
+                            if (!field.isStatic && field.initExpr) { anyInit = true; break; }
+                        }
+                        if (anyInit || cur->parentName.empty()) break;
                         cur = TzdOopManager::getClass(cur->parentName);
                     }
-                    for (auto* currentCls : hierarchy) {
-                        for (auto const& [name, field] : currentCls->fields) {
-                            if (!field.isStatic && field.initExpr) {
-                                try {
-                                    TzdValue initVal = std::any_cast<TzdValue>(m_interp->visit(field.initExpr));
-                                    inst->setMember(name, initVal);
-                                } catch (...) {}
+                    if (anyInit) {
+                        std::vector<TzdClassDef*> hierarchy;
+                        for (TzdClassDef* cur = cls; cur != nullptr; ) {
+                            hierarchy.insert(hierarchy.begin(), cur);
+                            if (cur->parentName.empty()) break;
+                            cur = TzdOopManager::getClass(cur->parentName);
+                        }
+                        for (auto* currentCls : hierarchy) {
+                            for (auto const& [name, field] : currentCls->fields) {
+                                if (!field.isStatic && field.initExpr) {
+                                    try {
+                                        TzdValue initVal = std::any_cast<TzdValue>(m_interp->visit(field.initExpr));
+                                        inst->setMember(name, initVal);
+                                    } catch (...) {}
+                                }
                             }
                         }
                     }
@@ -3116,12 +3787,10 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                     ctor = cls->findConstructor(0);
 
                 if (ctor) {
-                    if (ctor->body && m_interp && !m_interp->m_noJit && !ctor->jittedPtr) {
+                    if (ctor->body && canJit && !ctor->jittedPtr) {
                         std::string ctorJitName = cls->fullName + "_" + cls->simpleName;
                         void* jitPtr = TzdBytecodeJIT::getInstance().onFunctionCall(module, ctorJitName, m_interp);
-                        if (jitPtr) {
-                            ctor->jittedPtr = reinterpret_cast<void(*)(void*,void*)>(jitPtr);
-                        }
+                        if (jitPtr) ctor->jittedPtr = reinterpret_cast<void(*)(void*,void*)>(jitPtr);
                     }
                     std::unordered_map<std::string, TzdValue> ctorScope;
                     ctorScope["this"] = instVal;
@@ -3130,6 +3799,7 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                         TzdValue ctorFunc(cls->simpleName, ctor->params, ctor->body);
                         ctorFunc.ensureExtra().jittedPtr = ctor->jittedPtr;
                         ctorFunc.setInstance(inst);
+                        syncSpToMember();
                         m_interp->callFunction(ctorFunc, ctorArgs);
                     } catch (...) {
                         m_interp->scopes.pop_back();
@@ -3137,22 +3807,54 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                     }
                     m_interp->scopes.pop_back();
                 }
-                pushValueMove(std::move(instVal));
+                *sp++ = tzdMoveToVM(std::move(instVal));
                 ++ip; break;
             }
             case OpCode::MAKE_ARRAY: {
                 int count = instr.arg1;
                 std::vector<TzdValue> elems(count);
-                for (int i = count - 1; i >= 0; --i) pop(elems[i]);
-                pushValueMove(TzdValue(elems));
+                for (int i = count - 1; i >= 0; --i) elems[i] = vmMoveToTzd(*--sp);
+                *sp++ = tzdMoveToVM(TzdValue(elems));
+                ++ip; break;
+            }
+            case OpCode::MAKE_MAP: {
+                int count = instr.arg1;
+                std::vector<std::pair<std::string, TzdValue>> entries(count);
+                for (int i = count - 1; i >= 0; --i) {
+                    TzdValue val = vmMoveToTzd(*--sp);
+                    TzdValue key = vmMoveToTzd(*--sp);
+                    std::string kstr = (key.type == TzdValue::STRING) ? key.sVal : TzdInterpreter::getAsString(std::any(key));
+                    entries[i] = {std::move(kstr), std::move(val)};
+                }
+                std::unordered_map<std::string, TzdValue> m;
+                for (auto& kv : entries) {
+                    m[std::move(kv.first)] = std::move(kv.second);
+                }
+                *sp++ = tzdMoveToVM(TzdValue(m));
                 ++ip; break;
             }
             case OpCode::TRY: {
-                m_handlers.push_back({currentFuncIdx, (size_t)instr.arg1, m_sp, localBase, ""});
+                m_handlers.push_back({currentFuncIdx, (size_t)instr.arg1, (size_t)(sp - stackBasePtr), localBase, ""});
                 ++ip; break;
             }
             case OpCode::TRY_END: {
                 if (!m_handlers.empty()) m_handlers.pop_back();
+                ++ip; break;
+            }
+            case OpCode::GPU_LAUNCH: {
+                const std::string& funcName = constsData[instr.arg1].sVal;
+                int argc = instr.arg2;
+                int64_t block = vmAsInt64(*--sp);
+                if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp); else sp->tag = VMVal::V_NONE;
+                int64_t grid = vmAsInt64(*--sp);
+                if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp); else sp->tag = VMVal::V_NONE;
+                std::vector<TzdValue> args(argc);
+                for (int i = argc - 1; i >= 0; --i) {
+                    args[i] = vmMoveToTzd(*--sp);
+                }
+                syncSpToMember();
+                TzdValue r = tzd_gpu::TzdGpuJitManager::getInstance().launch(funcName, args, grid, block, true);
+                *sp++ = tzdMoveToVM(std::move(r));
                 ++ip; break;
             }
             case OpCode::HALT: {
@@ -3161,92 +3863,109 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
             default:
                 ++ip; break;
         }
-    } // end while (ip < codeSize)
+    } // end while (ip < codeEnd)
 
     // Reached end of function without explicit RET/RET_VOID
-    if (!callFrames.empty()) {
-        for (size_t i = localBase; i < m_localTop; ++i) {
-            releaseResourceIfNeeded(m_locals[i]);
-            m_locals[i].type = TzdValue::NONE;
+    if (m_frames.size() > initialFrameBase) {
+        for (int i = 0; i < curLocalsCount; ++i) {
+            if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
+            else locals[i].tag = VMVal::V_NONE;
         }
         m_localTop = localBase;
-        m_sp = stackBase;
-        if (m_handlers.size() > handlerBase) {
-            m_handlers.resize(handlerBase);
+        VMVal* frameStack = stackBasePtr + stackBase;
+        while (sp > frameStack) {
+            --sp;
+            if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+            else sp->tag = VMVal::V_NONE;
         }
-        const VMCallFrame& prev = callFrames.back();
+        if (m_handlers.size() > handlerBase) m_handlers.resize(handlerBase);
+        const CallFrame& prev = m_frames.back();
         currentFuncIdx = prev.funcIndex;
-        curFunc = &module.functions[currentFuncIdx];
+        curFunc = &funcsData[currentFuncIdx];
+        curLocalsCount = (curFunc->localCount > curFunc->paramCount) ? curFunc->localCount : curFunc->paramCount;
         code = prev.code;
-        codeSize = prev.codeSize;
+        codeEnd = code + curFunc->code.size();
         ip = prev.ip;
         localBase = prev.localBase;
+        locals = localsBasePtr + localBase;
         stackBase = prev.stackBase;
         handlerBase = prev.handlerBase;
-        callFrames.pop_back();
+        m_frames.pop_back();
 
-        pushNull();
+        sp->tag = VMVal::V_NONE; sp->iVal = 0; ++sp;
         continue;
     }
     break; // normal exit
     } // end try
     catch (const TzdThrowException& ex) {
         bool handled = false;
-        while (!m_handlers.empty()) {
+        while (m_handlers.size() > initialHandlerBase) {
             CatchFrame cf = m_handlers.back();
             m_handlers.pop_back();
             if (cf.funcIndex == currentFuncIdx) {
-                m_sp = cf.stackBase;
-                pushValue(ex.value);
-                ip = cf.catchIp;
+                VMVal* targetSp = stackBasePtr + cf.stackBase;
+                while (sp > targetSp) {
+                    --sp;
+                    if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+                    else sp->tag = VMVal::V_NONE;
+                }
+                *sp++ = tzdToVM(ex.value);
+                ip = code + cf.catchIp;
                 handled = true;
                 break;
             } else {
                 bool foundInStack = false;
-                for (auto it = callFrames.rbegin(); it != callFrames.rend(); ++it) {
-                    if (it->funcIndex == cf.funcIndex) {
+                for (size_t fi = m_frames.size(); fi > initialFrameBase; --fi) {
+                    if (m_frames[fi - 1].funcIndex == cf.funcIndex) {
                         foundInStack = true;
                         break;
                     }
                 }
                 if (foundInStack) {
-                    while (!callFrames.empty() && currentFuncIdx != cf.funcIndex) {
-                        for (size_t i = localBase; i < m_localTop; ++i) {
-                            releaseResourceIfNeeded(m_locals[i]);
-                            m_locals[i].type = TzdValue::NONE;
+                    while (m_frames.size() > initialFrameBase && currentFuncIdx != cf.funcIndex) {
+                        for (int i = 0; i < curLocalsCount; ++i) {
+                            if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
+                            else locals[i].tag = VMVal::V_NONE;
                         }
                         m_localTop = localBase;
-                        const VMCallFrame& prev = callFrames.back();
+                        const CallFrame& prev = m_frames.back();
                         currentFuncIdx = prev.funcIndex;
-                        curFunc = &module.functions[currentFuncIdx];
+                        curFunc = &funcsData[currentFuncIdx];
+                        curLocalsCount = (curFunc->localCount > curFunc->paramCount) ? curFunc->localCount : curFunc->paramCount;
                         code = prev.code;
-                        codeSize = prev.codeSize;
+                        codeEnd = code + curFunc->code.size();
                         localBase = prev.localBase;
+                        locals = localsBasePtr + localBase;
                         stackBase = prev.stackBase;
                         handlerBase = prev.handlerBase;
-                        callFrames.pop_back();
+                        m_frames.pop_back();
                     }
-                    m_sp = cf.stackBase;
-                    pushValue(ex.value);
-                    ip = cf.catchIp;
+                    VMVal* targetSp = stackBasePtr + cf.stackBase;
+                    while (sp > targetSp) {
+                        --sp;
+                        if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+                        else sp->tag = VMVal::V_NONE;
+                    }
+                    *sp++ = tzdToVM(ex.value);
+                    ip = code + cf.catchIp;
                     handled = true;
                     break;
                 }
             }
         }
         if (!handled) {
-            while (!callFrames.empty()) {
-                const VMCallFrame& prev = callFrames.back();
-                localBase = prev.localBase;
-                stackBase = prev.stackBase;
-                handlerBase = prev.handlerBase;
-                callFrames.pop_back();
-            }
+            m_frames.resize(initialFrameBase);
             for (size_t i = initialLocalBase; i < m_localTop; ++i) {
-                releaseResourceIfNeeded(m_locals[i]);
-                m_locals[i].type = TzdValue::NONE;
+                if (localsBasePtr[i].tag >= VMVal::V_INSTANCE) vmRelease(localsBasePtr[i]);
+                else localsBasePtr[i].tag = VMVal::V_NONE;
             }
             m_localTop = initialLocalBase;
+            VMVal* initSp = stackBasePtr + initialStackBase;
+            while (sp > initSp) {
+                --sp;
+                if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+                else sp->tag = VMVal::V_NONE;
+            }
             m_sp = initialStackBase;
             m_handlers.resize(initialHandlerBase);
             throw;
@@ -3256,43 +3975,43 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
     catch (const std::exception& ex) {
         std::vector<std::string> trace;
         if (m_interp) trace = m_interp->m_callStackFrames;
-        for (const auto& f : callFrames) {
-            if (f.funcIndex < module.functions.size()) {
-                trace.push_back(module.functions[f.funcIndex].name + " (Bytecode)");
+        for (size_t fi = initialFrameBase; fi < m_frames.size(); ++fi) {
+            if (m_frames[fi].funcIndex < module.functions.size()) {
+                trace.push_back(funcsData[m_frames[fi].funcIndex].name + " (Bytecode)");
             }
         }
         if (currentFuncIdx < module.functions.size()) {
-            trace.push_back(module.functions[currentFuncIdx].name + " (Bytecode)");
+            trace.push_back(funcsData[currentFuncIdx].name + " (Bytecode)");
         }
-        while (!callFrames.empty()) {
-            const VMCallFrame& prev = callFrames.back();
-            localBase = prev.localBase;
-            stackBase = prev.stackBase;
-            handlerBase = prev.handlerBase;
-            callFrames.pop_back();
-        }
+        m_frames.resize(initialFrameBase);
         for (size_t i = initialLocalBase; i < m_localTop; ++i) {
-            releaseResourceIfNeeded(m_locals[i]);
-            m_locals[i].type = TzdValue::NONE;
+            if (localsBasePtr[i].tag >= VMVal::V_INSTANCE) vmRelease(localsBasePtr[i]);
+            else localsBasePtr[i].tag = VMVal::V_NONE;
         }
         m_localTop = initialLocalBase;
+        VMVal* initSp = stackBasePtr + initialStackBase;
+        while (sp > initSp) {
+            --sp;
+            if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+            else sp->tag = VMVal::V_NONE;
+        }
         m_sp = initialStackBase;
         m_handlers.resize(initialHandlerBase);
         throw TzdRuntimeException(ex.what(), 0, 0, trace);
     }
     catch (...) {
-        while (!callFrames.empty()) {
-            const VMCallFrame& prev = callFrames.back();
-            localBase = prev.localBase;
-            stackBase = prev.stackBase;
-            handlerBase = prev.handlerBase;
-            callFrames.pop_back();
-        }
+        m_frames.resize(initialFrameBase);
         for (size_t i = initialLocalBase; i < m_localTop; ++i) {
-            releaseResourceIfNeeded(m_locals[i]);
-            m_locals[i].type = TzdValue::NONE;
+            if (localsBasePtr[i].tag >= VMVal::V_INSTANCE) vmRelease(localsBasePtr[i]);
+            else localsBasePtr[i].tag = VMVal::V_NONE;
         }
         m_localTop = initialLocalBase;
+        VMVal* initSp = stackBasePtr + initialStackBase;
+        while (sp > initSp) {
+            --sp;
+            if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+            else sp->tag = VMVal::V_NONE;
+        }
         m_sp = initialStackBase;
         m_handlers.resize(initialHandlerBase);
         throw;
@@ -3300,18 +4019,18 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
     } // end for(;;)
 
 funcExit:
-    while (!callFrames.empty()) {
-        const VMCallFrame& prev = callFrames.back();
-        localBase = prev.localBase;
-        stackBase = prev.stackBase;
-        handlerBase = prev.handlerBase;
-        callFrames.pop_back();
-    }
+    m_frames.resize(initialFrameBase);
     for (size_t i = initialLocalBase; i < m_localTop; ++i) {
-        releaseResourceIfNeeded(m_locals[i]);
-        m_locals[i].type = TzdValue::NONE;
+        if (localsBasePtr[i].tag >= VMVal::V_INSTANCE) vmRelease(localsBasePtr[i]);
+        else localsBasePtr[i].tag = VMVal::V_NONE;
     }
     m_localTop = initialLocalBase;
+    VMVal* initSp = stackBasePtr + initialStackBase;
+    while (sp > initSp) {
+        --sp;
+        if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
+        else sp->tag = VMVal::V_NONE;
+    }
     m_sp = initialStackBase;
     m_handlers.resize(initialHandlerBase);
     return result;

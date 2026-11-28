@@ -785,9 +785,11 @@ public:
     virtual std::any visitClassDeclStmt(TzdLangParser::ClassDeclStmtContext* ctx) override;
     virtual std::any visitExprStmt(TzdLangParser::ExprStmtContext* ctx) override;
     virtual std::any visitVarDeclStmt(TzdLangParser::VarDeclStmtContext* ctx) override;
+    virtual std::any visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext* ctx) override;
     virtual std::any visitVariableDeclaration(TzdLangParser::VariableDeclarationContext* ctx) override;
     virtual std::any visitBlock(TzdLangParser::BlockContext* ctx) override;
     virtual std::any visitArrayLiteralExpr(TzdLangParser::ArrayLiteralExprContext* ctx) override;
+    virtual std::any visitTupleLiteralExpr(TzdLangParser::TupleLiteralExprContext* ctx) override;
     virtual std::any visitMapLiteralExpr(TzdLangParser::MapLiteralExprContext* ctx) override;
     virtual std::any visitIndexExpr(TzdLangParser::IndexExprContext* ctx) override;
     virtual std::any visitLambdaExpr(TzdLangParser::LambdaExprContext* ctx) override;
@@ -866,6 +868,7 @@ public:
     virtual std::any visitEnumDeclaration(TzdLangParser::EnumDeclarationContext* ctx) override;
     virtual std::any visitSuperExpr(TzdLangParser::SuperExprContext* ctx) override;
     virtual std::any visitCallExpr(TzdLangParser::CallExprContext* ctx) override;
+    virtual std::any visitGpuLaunchExpr(TzdLangParser::GpuLaunchExprContext* ctx) override;
 
     virtual std::any visitNullExpr(TzdLangParser::NullExprContext* ctx) override;
     std::vector<FunctionRedefinedCallback> redefinitionListeners;

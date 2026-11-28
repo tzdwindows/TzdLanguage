@@ -54,6 +54,12 @@ export default class TzdLangVisitor extends antlr4.tree.ParseTreeVisitor {
 	}
 
 
+	// Visit a parse tree produced by TzdLangParser#TupleUnpackStmt.
+	visitTupleUnpackStmt(ctx) {
+	  return this.visitChildren(ctx);
+	}
+
+
 	// Visit a parse tree produced by TzdLangParser#VarDeclStmt.
 	visitVarDeclStmt(ctx) {
 	  return this.visitChildren(ctx);
@@ -86,6 +92,12 @@ export default class TzdLangVisitor extends antlr4.tree.ParseTreeVisitor {
 
 	// Visit a parse tree produced by TzdLangParser#ForStmt.
 	visitForStmt(ctx) {
+	  return this.visitChildren(ctx);
+	}
+
+
+	// Visit a parse tree produced by TzdLangParser#ForEachStmt.
+	visitForEachStmt(ctx) {
 	  return this.visitChildren(ctx);
 	}
 
@@ -276,6 +288,12 @@ export default class TzdLangVisitor extends antlr4.tree.ParseTreeVisitor {
 	}
 
 
+	// Visit a parse tree produced by TzdLangParser#forEachInit.
+	visitForEachInit(ctx) {
+	  return this.visitChildren(ctx);
+	}
+
+
 	// Visit a parse tree produced by TzdLangParser#importStatement.
 	visitImportStatement(ctx) {
 	  return this.visitChildren(ctx);
@@ -450,6 +468,12 @@ export default class TzdLangVisitor extends antlr4.tree.ParseTreeVisitor {
 	}
 
 
+	// Visit a parse tree produced by TzdLangParser#GpuLaunchExpr.
+	visitGpuLaunchExpr(ctx) {
+	  return this.visitChildren(ctx);
+	}
+
+
 	// Visit a parse tree produced by TzdLangParser#LambdaExpr.
 	visitLambdaExpr(ctx) {
 	  return this.visitChildren(ctx);
@@ -482,6 +506,12 @@ export default class TzdLangVisitor extends antlr4.tree.ParseTreeVisitor {
 
 	// Visit a parse tree produced by TzdLangParser#NewExpr.
 	visitNewExpr(ctx) {
+	  return this.visitChildren(ctx);
+	}
+
+
+	// Visit a parse tree produced by TzdLangParser#TupleLiteralExpr.
+	visitTupleLiteralExpr(ctx) {
 	  return this.visitChildren(ctx);
 	}
 
@@ -542,6 +572,12 @@ export default class TzdLangVisitor extends antlr4.tree.ParseTreeVisitor {
 
 	// Visit a parse tree produced by TzdLangParser#mapKey.
 	visitMapKey(ctx) {
+	  return this.visitChildren(ctx);
+	}
+
+
+	// Visit a parse tree produced by TzdLangParser#gpuLaunchConfig.
+	visitGpuLaunchConfig(ctx) {
 	  return this.visitChildren(ctx);
 	}
 

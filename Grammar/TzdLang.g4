@@ -18,6 +18,7 @@ statement
     | enumDeclaration                                                       # EnumDeclStmt
     | functionDeclaration                                                   # FunDeclStmt
     | nativeFunctionDeclaration                                             # NativeFunDeclStmt
+    | KW_VAR? '(' IDENTIFIER (',' IDENTIFIER)+ ')' ASSIGN expression ';'    # TupleUnpackStmt
     | variableDeclaration ';'                                               # VarDeclStmt
     | importStatement                                                       # ImportStmt
     | KW_RET expression? ';'                                                # ReturnStmt
@@ -151,6 +152,7 @@ expression
 
 atom
     : '(' expression ')'                               # ParenExpr
+    | '(' expression ',' expression (',' expression)* ')' # TupleLiteralExpr
     | '[' exprList? ']'                                # ArrayLiteralExpr
     | '{' mapEntryList? '}'                            # MapLiteralExpr
     | '{' exprList? '}'                                # ArrayLiteralExpr
@@ -164,6 +166,7 @@ atom
     | KW_SUPER '(' exprList? ')'                       # SuperExpr    
     | printFunction                                    # PrintFunExpr
     | atom '(' exprList? ')'                           # CallExpr 
+    | atom TRIPLE_LT gpuLaunchConfig? USHR '(' exprList? ')' # GpuLaunchExpr
     | atom '.' IDENTIFIER                              # MemberAccessExpr
     // New: new org.tzd.Test() { ... }
     | KW_NEW qualifiedName '(' exprList? ')' classOverrideBlock? # NewExpr 
@@ -177,6 +180,7 @@ exprList : expression (',' expression)* ;
 mapEntryList : mapEntry (',' mapEntry)* ','? ;
 mapEntry : mapKey ':' expression ;
 mapKey : STRING | IDENTIFIER | INTEGER | '(' expression ')' ;
+gpuLaunchConfig : mapEntryList | exprList ;
 
 
 // ???????
@@ -233,6 +237,7 @@ T_FUNCTION : 'function' | 'fn';
 
 INC : '++'; DEC : '--';
 GXXX : 'gxxx';
+TRIPLE_LT : '<<<';
 USHR_ASSIGN : '>>>=';
 SHR_ASSIGN  : '>>=';
 SHL_ASSIGN  : '<<=';

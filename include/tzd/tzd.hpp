@@ -351,6 +351,49 @@ public:
     }
 };
 
+class GpuJit {
+public:
+    static bool isAvailable() {
+        return tzd_gpu_is_available() != 0;
+    }
+
+    static void setDebug(bool enabled) {
+        tzd_gpu_set_debug(enabled ? 1 : 0);
+    }
+
+    static bool getDebug() {
+        return tzd_gpu_get_debug() != 0;
+    }
+
+    static bool inject(const std::string& name, double value) {
+        return tzd_gpu_inject_double(name.c_str(), value) == TZD_OK;
+    }
+
+    static bool inject(const std::string& name, const std::vector<double>& data) {
+        return tzd_gpu_inject_double_array(name.c_str(), data.data(), data.size()) == TZD_OK;
+    }
+
+    static bool compile(const std::string& funcName) {
+        return tzd_gpu_compile(funcName.c_str()) == TZD_OK;
+    }
+
+    static std::string getCudaSource(const std::string& funcName) {
+        std::vector<char> buf(65536, 0);
+        if (tzd_gpu_get_cuda_source(funcName.c_str(), buf.data(), buf.size()) == TZD_OK) {
+            return std::string(buf.data());
+        }
+        return "";
+    }
+
+    static void clearPool() {
+        tzd_gpu_clear_pool();
+    }
+
+    static void reset() {
+        tzd_gpu_reset();
+    }
+};
+
 } // namespace tzd
 
 #endif /* TZD_CPP_API_HPP */

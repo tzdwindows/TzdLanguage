@@ -38,6 +38,7 @@ namespace std
 #include "TzdUiModule.h"
 #include "TzdCryptoModule.h"
 #include "TzdSysModule.h"
+#include "../src/TzdGpuJit.h"
 
 #include <iostream>
 #include <fstream>
@@ -346,6 +347,7 @@ void TzdNativeModule::init(TzdInterpreter *interp)
     regBenchmark(interp);
     regEncoding(interp);
     regByteBuffer(interp);
+    regGpu(interp);
     TzdNetModule::init(interp);
     TzdGlModule::init(interp);
     TzdUiModule::init(interp);
@@ -4846,4 +4848,36 @@ void TzdNativeModule::regByteBuffer(TzdInterpreter *interp)
 
     TzdOopManager::registerClass(bbCls);
     interp->setGlobalVariable("ByteBuffer", TzdValue(bbCls));
+}
+
+// =========================================================================
+// 19. GPU Context Native Module (`gpu.inject(name, value)`)
+// =========================================================================
+void TzdNativeModule::regGpu(TzdInterpreter* interp) {
+    if (TzdClassDef* existing = TzdOopManager::getClass("gpu")) {
+        interp->setGlobalVariable("gpu", TzdValue(existing));
+        return;
+    }
+
+    TzdClassDef* gpuCls = new TzdClassDef("gpu");
+    auto addStatic = [gpuCls](const std::string& mname, NativeWrapper fn) {
+        ClassMethod m;
+        m.name = mname;
+        m.isStatic = true;
+        m.isNative = true;
+        m.nativeWrapper = fn;
+        gpuCls->methods[mname] = m;
+    };
+
+    addStatic("inject", [](const std::vector<TzdValue>& args) -> TzdValue {
+        if (args.size() < 2) {
+            throw std::runtime_error("gpu.inject(name, value) 需要 2 个参数");
+        }
+        std::string key = TzdInterpreter::getAsString(std::any(args[0]));
+        tzd_gpu::TzdGpuJitManager::getInstance().injectObject(key, args[1]);
+        return TzdValue(true);
+    });
+
+    TzdOopManager::registerClass(gpuCls);
+    interp->setGlobalVariable("gpu", TzdValue(gpuCls));
 }

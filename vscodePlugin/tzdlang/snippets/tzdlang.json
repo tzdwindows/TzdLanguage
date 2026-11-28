@@ -1,0 +1,58 @@
+{
+  "JitToGpu Scalar Kernel": {
+    "prefix": ["jittogpu", "@JitToGpu"],
+    "body": [
+      "@JitToGpu",
+      "fun ${1:kernel_name}(gpu, ${2:a}: f32[], ${3:b}: f32[]) -> f32 {",
+      "\tvar i = gpu.global_id();",
+      "\treturn ${4:a[i] + b[i]};",
+      "}"
+    ],
+    "description": "Define a @JitToGpu scalar GPU kernel function"
+  },
+  "JitToGpu Batch Map Kernel": {
+    "prefix": ["jittogpumap", "@JitToGpuMap"],
+    "body": [
+      "@JitToGpu",
+      "fun ${1:batch_kernel}(gpu, ${2:angles}: f32[]) -> Map {",
+      "\tvar i = gpu.global_id();",
+      "\tvar x = ${2:angles}[i];",
+      "\treturn {",
+      "\t\t\"${3:sin}\": gpu.math.sin(x),",
+      "\t\t\"${4:cos}\": gpu.math.cos(x)",
+      "\t};",
+      "}"
+    ],
+    "description": "Define a @JitToGpu batch kernel returning a static Map"
+  },
+  "GPU Kernel Launch": {
+    "prefix": ["gpulaunch", "<<<"],
+    "body": [
+      "${1:kernel_name}<<<grid: ${2:1}, block: ${3:256}>>>(${4:args});"
+    ],
+    "description": "Launch a @JitToGpu kernel with explicit grid and block dimensions"
+  },
+  "GPU Inject Object": {
+    "prefix": ["gpuinject", "gpu.inject"],
+    "body": [
+      "gpu.inject(\"${1:name}\", ${2:value});"
+    ],
+    "description": "Inject a CPU variable, array, or object into gpu.<name> for @JitToGpu kernels"
+  },
+  "Multi-Return Function": {
+    "prefix": ["multiret", "funret"],
+    "body": [
+      "fun ${1:compute}(${2:x}) {",
+      "\tret (${3:x + 1}, ${4:x * 2});",
+      "}"
+    ],
+    "description": "Define a function returning multiple values via ret (...)"
+  },
+  "Tuple Unpack": {
+    "prefix": ["unpack", "destructure"],
+    "body": [
+      "(${1:a}, ${2:b}) = ${3:fn}(${4:args});"
+    ],
+    "description": "Destructure multiple return values into variables"
+  }
+}

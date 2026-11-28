@@ -1,6 +1,7 @@
 {
   "classes": [
-    "Runtime"
+    "Runtime",
+    "gpu"
   ],
   "functions": [
     "Demangle",
@@ -1933,6 +1934,2374 @@
       ],
       "returns": "void",
       "example": "PdbInfo(\"C:/Symbols/game.pdb\");"
+    },
+    "gpu.inject": {
+      "signature": "gpu.inject(name: string, value: any) -> bool",
+      "summary": "向 GPU 上下文 `gpu.` 注入数值标量、数值数组、Map/纯数对象或 @JitToGpu 函数，使其可在 @JitToGpu 核函数内部通过 `gpu.<name>` 直接访问。",
+      "params": [
+        {
+          "name": "name",
+          "type": "string",
+          "desc": "注入到 gpu. 下的名称"
+        },
+        {
+          "name": "value",
+          "type": "any",
+          "desc": "要注入的数值、数组、Map、纯数类实例或 @JitToGpu 函数"
+        }
+      ],
+      "returns": "bool",
+      "example": "gpu.inject(\"cfg\", { \"gain\": 2.0, \"bias\": 0.5 });"
+    },
+    "gpu.global_id": {
+      "signature": "gpu.global_id(dim?: int) -> int",
+      "summary": "获取当前 GPU 线程的全局唯一索引 (blockIdx * blockDim + threadIdx)。",
+      "params": [
+        {
+          "name": "dim",
+          "type": "int",
+          "desc": "维度 (0=x, 1=y, 2=z)，默认 0"
+        }
+      ],
+      "returns": "int",
+      "example": "var i = gpu.global_id();"
+    },
+    "JitToGpu": {
+      "signature": "@JitToGpu fun name(gpu, ...) -> f32 | Map | void",
+      "summary": "将纯数值函数即时编译 (NVRTC) 为 CUDA GPU 核函数，支持 `fn<<<grid: G, block: B>>>(...)` 或直接 `fn(...)` 调用。",
+      "params": [],
+      "returns": "Array | Map | void",
+      "example": "@JitToGpu\nfun vector_add(gpu, a: f32[], b: f32[]) -> f32 { return a[gpu.global_id()] + b[gpu.global_id()]; }"
+    },
+    "E": {
+      "signature": "E: double",
+      "returnType": "double",
+      "description": "自然常数 e (2.718281828459045)。"
+    },
+    "EPSILON": {
+      "signature": "EPSILON: double",
+      "returnType": "double",
+      "description": "双精度浮点机器精度常量 (约 2.22e-16)。"
+    },
+    "GOLDEN_RATIO": {
+      "signature": "GOLDEN_RATIO: double",
+      "returnType": "double",
+      "description": "黄金分割比常量 φ = (1 + √5) / 2 ≈ 1.6180339887。"
+    },
+    "INF": {
+      "signature": "INF: double",
+      "returnType": "double",
+      "description": "IEEE 754 正无穷大常量 (+Infinity)。"
+    },
+    "NAN": {
+      "signature": "NAN: double",
+      "returnType": "double",
+      "description": "IEEE 754 非数值常量 (NaN)。"
+    },
+    "PI": {
+      "signature": "PI: double",
+      "returnType": "double",
+      "description": "圆周率常量 π (3.141592653589793)。"
+    },
+    "SQRT2": {
+      "signature": "SQRT2: double",
+      "returnType": "double",
+      "description": "2 的平方根常量 √2 (1.4142135623730951)。"
+    },
+    "TAU": {
+      "signature": "TAU: double",
+      "returnType": "double",
+      "description": "圆周常量 τ = 2π (6.283185307179586)。"
+    },
+    "addIncludePath": {
+      "signature": "addIncludePath(path: string) -> void",
+      "returnType": "void",
+      "description": "向模块导入系统添加自定义 `.tzd` 搜索路径。"
+    },
+    "argmax": {
+      "signature": "argmax(arr: array) -> int",
+      "returnType": "int",
+      "description": "返回数组中最大元素的索引。"
+    },
+    "argmin": {
+      "signature": "argmin(arr: array) -> int",
+      "returnType": "int",
+      "description": "返回数组中最小元素的索引。"
+    },
+    "base64Encode": {
+      "signature": "base64Encode(text: string) -> string",
+      "returnType": "string",
+      "description": "将字符串编码为 Base64 格式。"
+    },
+    "base64Decode": {
+      "signature": "base64Decode(b64: string) -> string",
+      "returnType": "string",
+      "description": "将 Base64 字符串解码为原始文本。"
+    },
+    "bigint": {
+      "signature": "bigint(val: int|string) -> bigint",
+      "returnType": "bigint",
+      "description": "构造任意精度大整数对象。"
+    },
+    "bigintFactorial": {
+      "signature": "bigintFactorial(n: int) -> bigint",
+      "returnType": "bigint",
+      "description": "计算高精度大整数阶乘 n!。"
+    },
+    "bigintGcd": {
+      "signature": "bigintGcd(a: bigint, b: bigint) -> bigint",
+      "returnType": "bigint",
+      "description": "计算两个大整数的最大公约数。"
+    },
+    "bit": {
+      "signature": "bit(val: int) -> string",
+      "returnType": "string",
+      "description": "返回整数的二进制位表示。"
+    },
+    "changeDir": {
+      "signature": "changeDir(path: string) -> bool",
+      "returnType": "bool",
+      "description": "切换当前进程工作目录。"
+    },
+    "comb": {
+      "signature": "comb(n: int, k: int) -> int",
+      "returnType": "int",
+      "description": "计算组合数 C(n, k)。"
+    },
+    "copyFile": {
+      "signature": "copyFile(src: string, dst: string) -> bool",
+      "returnType": "bool",
+      "description": "复制文件到目标路径。"
+    },
+    "countSubstr": {
+      "signature": "countSubstr(str: string, sub: string) -> int",
+      "returnType": "int",
+      "description": "统计子串在字符串中出现的次数。"
+    },
+    "crc32": {
+      "signature": "crc32(data: string) -> int",
+      "returnType": "int",
+      "description": "计算字符串的 CRC32 校验码。"
+    },
+    "cumsum": {
+      "signature": "cumsum(arr: array) -> array",
+      "returnType": "array",
+      "description": "计算数值数组的前缀累加和。"
+    },
+    "currentDir": {
+      "signature": "currentDir() -> string",
+      "returnType": "string",
+      "description": "获取当前进程工作目录路径。"
+    },
+    "dateDiff": {
+      "signature": "dateDiff(t1: int, t2: int, unit?: string) -> float",
+      "returnType": "float",
+      "description": "计算两个时间戳之间的差值。"
+    },
+    "dateParts": {
+      "signature": "dateParts(ts?: int) -> Map",
+      "returnType": "Map",
+      "description": "将时间戳解析为年/月/日/时/分/秒字典。"
+    },
+    "deepCopy": {
+      "signature": "deepCopy(val: any) -> any",
+      "returnType": "any",
+      "description": "对数组、字典或对象执行深拷贝。"
+    },
+    "degrees": {
+      "signature": "degrees(rad: float) -> float",
+      "returnType": "float",
+      "description": "将弧度转换为角度。"
+    },
+    "radians": {
+      "signature": "radians(deg: float) -> float",
+      "returnType": "float",
+      "description": "将角度转换为弧度。"
+    },
+    "derivative": {
+      "signature": "derivative(expr: string, varName: string) -> string",
+      "returnType": "string",
+      "description": "对符号数学表达式求导。"
+    },
+    "det": {
+      "signature": "det(matrix: array) -> float",
+      "returnType": "float",
+      "description": "计算二维方阵的行列式。"
+    },
+    "diff": {
+      "signature": "diff(arr: array) -> array",
+      "returnType": "array",
+      "description": "计算数组相邻元素的差分。"
+    },
+    "dot": {
+      "signature": "dot(a: array, b: array) -> float",
+      "returnType": "float",
+      "description": "计算两个向量的点积。"
+    },
+    "erf": {
+      "signature": "erf(x: float) -> float",
+      "returnType": "float",
+      "description": "计算高斯误差函数 erf(x)。"
+    },
+    "escape": {
+      "signature": "escape(str: string) -> string",
+      "returnType": "string",
+      "description": "转义字符串中的特殊控制字符。"
+    },
+    "unescape": {
+      "signature": "unescape(str: string) -> string",
+      "returnType": "string",
+      "description": "还原已转义的字符串。"
+    },
+    "expm1": {
+      "signature": "expm1(x: float) -> float",
+      "returnType": "float",
+      "description": "高精度计算 exp(x) - 1。"
+    },
+    "log1p": {
+      "signature": "log1p(x: float) -> float",
+      "returnType": "float",
+      "description": "高精度计算 ln(1 + x)。"
+    },
+    "logBase": {
+      "signature": "logBase(x: float, base: float) -> float",
+      "returnType": "float",
+      "description": "计算以 base 为底 x 的对数。"
+    },
+    "fib": {
+      "signature": "fib(n: int) -> int",
+      "returnType": "int",
+      "description": "计算第 n 个斐波那契数。"
+    },
+    "fileSize": {
+      "signature": "fileSize(path: string) -> int",
+      "returnType": "int",
+      "description": "获取文件字节大小。"
+    },
+    "fill": {
+      "signature": "fill(n: int, val: any) -> array",
+      "returnType": "array",
+      "description": "创建长度为 n 且元素全为 val 的数组。"
+    },
+    "filter": {
+      "signature": "filter(arr: array, fn: function) -> array",
+      "returnType": "array",
+      "description": "按谓词函数过滤数组元素。"
+    },
+    "find": {
+      "signature": "find(arr: array, fn: function) -> any",
+      "returnType": "any",
+      "description": "返回数组中第一个满足谓词的元素。"
+    },
+    "flatten": {
+      "signature": "flatten(arr: array) -> array",
+      "returnType": "array",
+      "description": "将嵌套多维数组展平为一维数组。"
+    },
+    "format": {
+      "signature": "format(fmt: string, ...args) -> string",
+      "returnType": "string",
+      "description": "按格式化模板拼接字符串。"
+    },
+    "formatTime": {
+      "signature": "formatTime(ts: int, fmt?: string) -> string",
+      "returnType": "string",
+      "description": "将 Unix 时间戳格式化为可读时间字符串。"
+    },
+    "fromBinary": {
+      "signature": "fromBinary(bin: string) -> int",
+      "returnType": "int",
+      "description": "将二进制字符串解析为整数。"
+    },
+    "fromHex": {
+      "signature": "fromHex(hex: string) -> int",
+      "returnType": "int",
+      "description": "将十六进制字符串解析为整数。"
+    },
+    "fromJSON": {
+      "signature": "fromJSON(json: string) -> any",
+      "returnType": "any",
+      "description": "将 JSON 字符串反序列化为 TzdLang 对象/数组/Map。"
+    },
+    "toJSON": {
+      "signature": "toJSON(val: any) -> string",
+      "returnType": "string",
+      "description": "将 TzdLang 值序列化为 JSON 字符串。"
+    },
+    "jsonParse": {
+      "signature": "jsonParse(json: string) -> any",
+      "returnType": "any",
+      "description": "解析 JSON 字符串为数据结构。"
+    },
+    "jsonStringify": {
+      "signature": "jsonStringify(val: any) -> string",
+      "returnType": "string",
+      "description": "将数据结构序列化为 JSON 字符串。"
+    },
+    "getArraysInfo": {
+      "signature": "getArraysInfo() -> Map",
+      "returnType": "Map",
+      "description": "获取运行时当前数组内存与压缩统计信息。"
+    },
+    "getBigIntMaxDigits": {
+      "signature": "getBigIntMaxDigits() -> int",
+      "returnType": "int",
+      "description": "获取大整数允许的最大位数上限。"
+    },
+    "setBigIntMaxDigits": {
+      "signature": "setBigIntMaxDigits(digits: int) -> void",
+      "returnType": "void",
+      "description": "设置大整数允许的最大位数上限。"
+    },
+    "getClassInfo": {
+      "signature": "getClassInfo(name: string) -> Map",
+      "returnType": "Map",
+      "description": "反射获取指定类的字段与方法元信息。"
+    },
+    "getEnv": {
+      "signature": "getEnv(name: string) -> string",
+      "returnType": "string",
+      "description": "读取系统环境变量的值。"
+    },
+    "setEnv": {
+      "signature": "setEnv(name: string, value: string) -> bool",
+      "returnType": "bool",
+      "description": "设置当前进程的环境变量。"
+    },
+    "getFunctions": {
+      "signature": "getFunctions() -> array",
+      "returnType": "array",
+      "description": "列出当前作用域中已注册的用户函数名列表。"
+    },
+    "getNativeFunctions": {
+      "signature": "getNativeFunctions() -> array",
+      "returnType": "array",
+      "description": "列出所有已注册的 C++ 本地内置函数名列表。"
+    },
+    "getOsInfo": {
+      "signature": "getOsInfo() -> Map",
+      "returnType": "Map",
+      "description": "获取操作系统名称、架构与主机信息。"
+    },
+    "getScriptDir": {
+      "signature": "getScriptDir() -> string",
+      "returnType": "string",
+      "description": "获取当前执行脚本所在目录路径。"
+    },
+    "getScriptPath": {
+      "signature": "getScriptPath() -> string",
+      "returnType": "string",
+      "description": "获取当前执行脚本的完整文件路径。"
+    },
+    "getSymbols": {
+      "signature": "getSymbols() -> array",
+      "returnType": "array",
+      "description": "获取当前运行时符号表中的所有标识符。"
+    },
+    "hash": {
+      "signature": "hash(val: any) -> int",
+      "returnType": "int",
+      "description": "计算任意值的哈希值。"
+    },
+    "hexDump": {
+      "signature": "hexDump(data: string) -> string",
+      "returnType": "string",
+      "description": "将字符串或字节流格式化为十六进制转储视图。"
+    },
+    "hypot": {
+      "signature": "hypot(x: float, y: float) -> float",
+      "returnType": "float",
+      "description": "计算直角三角形斜边长度 √(x² + y²)。"
+    },
+    "identity": {
+      "signature": "identity(n: int) -> array",
+      "returnType": "array",
+      "description": "生成 n×n 单位矩阵。"
+    },
+    "includes": {
+      "signature": "includes(container: array|string, item: any) -> bool",
+      "returnType": "bool",
+      "description": "检查数组或字符串是否包含指定元素/子串。"
+    },
+    "indexOfArr": {
+      "signature": "indexOfArr(arr: array, item: any) -> int",
+      "returnType": "int",
+      "description": "查找元素在数组中的首次出现索引（未找到返回 -1）。"
+    },
+    "inverse": {
+      "signature": "inverse(matrix: array) -> array",
+      "returnType": "array",
+      "description": "计算可逆方阵的逆矩阵。"
+    },
+    "isBigint": {
+      "signature": "isBigint(val: any) -> bool",
+      "returnType": "bool",
+      "description": "判断值是否为高精度大整数。"
+    },
+    "isFinite": {
+      "signature": "isFinite(x: float) -> bool",
+      "returnType": "bool",
+      "description": "判断浮点数是否为有限数值。"
+    },
+    "isNaN": {
+      "signature": "isNaN(x: float) -> bool",
+      "returnType": "bool",
+      "description": "判断浮点数是否为 NaN。"
+    },
+    "isfinite_t": {
+      "signature": "isfinite_t(x: float) -> bool",
+      "returnType": "bool",
+      "description": "判断数值是否为有限数（C99 isfinite）。"
+    },
+    "isinf_t": {
+      "signature": "isinf_t(x: float) -> bool",
+      "returnType": "bool",
+      "description": "判断数值是否为无穷大。"
+    },
+    "isnan_t": {
+      "signature": "isnan_t(x: float) -> bool",
+      "returnType": "bool",
+      "description": "判断数值是否为 NaN。"
+    },
+    "isPowerOf2": {
+      "signature": "isPowerOf2(n: int) -> bool",
+      "returnType": "bool",
+      "description": "判断整数是否为 2 的正整数次幂。"
+    },
+    "nextPowerOf2": {
+      "signature": "nextPowerOf2(n: int) -> int",
+      "returnType": "int",
+      "description": "返回大于等于 n 的最小 2 的幂。"
+    },
+    "isPrime": {
+      "signature": "isPrime(n: int) -> bool",
+      "returnType": "bool",
+      "description": "判断整数是否为素数。"
+    },
+    "levenshtein": {
+      "signature": "levenshtein(a: string, b: string) -> int",
+      "returnType": "int",
+      "description": "计算两个字符串的 Levenshtein 编辑距离。"
+    },
+    "linspace_arr": {
+      "signature": "linspace_arr(start: float, end: float, n: int) -> array",
+      "returnType": "array",
+      "description": "生成从 start 到 end 均匀分布的 n 个数值数组。"
+    },
+    "map": {
+      "signature": "map(arr: array, fn: function) -> array",
+      "returnType": "array",
+      "description": "对数组每个元素应用映射函数并返回新数组。"
+    },
+    "reduce": {
+      "signature": "reduce(arr: array, fn: function, init?: any) -> any",
+      "returnType": "any",
+      "description": "按归约函数将数组折叠为单个值。"
+    },
+    "mapFilter": {
+      "signature": "mapFilter(m: Map, fn: function) -> Map",
+      "returnType": "Map",
+      "description": "按谓词过滤 Map 键值对。"
+    },
+    "mapFromEntries": {
+      "signature": "mapFromEntries(entries: array) -> Map",
+      "returnType": "Map",
+      "description": "由 `[key, value]` 二元组数组构建 Map。"
+    },
+    "mapMap": {
+      "signature": "mapMap(m: Map, fn: function) -> Map",
+      "returnType": "Map",
+      "description": "对 Map 中的每个键值对进行映射变换。"
+    },
+    "match": {
+      "signature": "match(str: string, pattern: string) -> array",
+      "returnType": "array",
+      "description": "使用正则表达式在字符串中查找匹配项。"
+    },
+    "replaceRegex": {
+      "signature": "replaceRegex(str: string, pattern: string, repl: string) -> string",
+      "returnType": "string",
+      "description": "使用正则表达式替换字符串内容。"
+    },
+    "splitRegex": {
+      "signature": "splitRegex(str: string, pattern: string) -> array",
+      "returnType": "array",
+      "description": "按正则表达式分隔符拆分字符串。"
+    },
+    "matrixMul": {
+      "signature": "matrixMul(a: array, b: array) -> array",
+      "returnType": "array",
+      "description": "计算两个二维矩阵的乘积。"
+    },
+    "maxArr": {
+      "signature": "maxArr(arr: array) -> float",
+      "returnType": "float",
+      "description": "返回数组中的最大值。"
+    },
+    "minArr": {
+      "signature": "minArr(arr: array) -> float",
+      "returnType": "float",
+      "description": "返回数组中的最小值。"
+    },
+    "measure": {
+      "signature": "measure(fn: function) -> float",
+      "returnType": "float",
+      "description": "测量函数执行的耗时（毫秒）。"
+    },
+    "moveFile": {
+      "signature": "moveFile(src: string, dst: string) -> bool",
+      "returnType": "bool",
+      "description": "移动或重命名文件。"
+    },
+    "norm": {
+      "signature": "norm(vec: array, p?: float) -> float",
+      "returnType": "float",
+      "description": "计算向量的范数（默认 L2 欧氏范数）。"
+    },
+    "now": {
+      "signature": "now() -> int",
+      "returnType": "int",
+      "description": "返回当前毫秒级时间戳。"
+    },
+    "time": {
+      "signature": "time() -> int",
+      "returnType": "int",
+      "description": "返回当前秒级 Unix 时间戳。"
+    },
+    "timestamp": {
+      "signature": "timestamp() -> int",
+      "returnType": "int",
+      "description": "返回高精度当前时间戳。"
+    },
+    "ones": {
+      "signature": "ones(n: int) -> array",
+      "returnType": "array",
+      "description": "生成全 1 的数值数组。"
+    },
+    "zeros": {
+      "signature": "zeros(n: int) -> array",
+      "returnType": "array",
+      "description": "生成全 0 的数值数组。"
+    },
+    "padLeft": {
+      "signature": "padLeft(str: string, len: int, ch?: string) -> string",
+      "returnType": "string",
+      "description": "在字符串左侧填充字符至指定长度。"
+    },
+    "padRight": {
+      "signature": "padRight(str: string, len: int, ch?: string) -> string",
+      "returnType": "string",
+      "description": "在字符串右侧填充字符至指定长度。"
+    },
+    "parseInt": {
+      "signature": "parseInt(str: string, radix?: int) -> int",
+      "returnType": "int",
+      "description": "将字符串解析为整数。"
+    },
+    "parseFloat": {
+      "signature": "parseFloat(str: string) -> float",
+      "returnType": "float",
+      "description": "将字符串解析为浮点数。"
+    },
+    "perm": {
+      "signature": "perm(n: int, k: int) -> int",
+      "returnType": "int",
+      "description": "计算排列数 P(n, k)。"
+    },
+    "plot": {
+      "signature": "plot(...args) -> void",
+      "returnType": "void",
+      "description": "使用内置绘图引擎渲染函数曲线或数据图像。"
+    },
+    "powmod": {
+      "signature": "powmod(base: int, exp: int, mod: int) -> int",
+      "returnType": "int",
+      "description": "快速计算模幂 `(base^exp) % mod`。"
+    },
+    "queuePush": {
+      "signature": "queuePush(q: array, val: any) -> void",
+      "returnType": "void",
+      "description": "向队列尾部入队元素。"
+    },
+    "queuePop": {
+      "signature": "queuePop(q: array) -> any",
+      "returnType": "any",
+      "description": "从队列头部出队并返回元素。"
+    },
+    "queuePopAll": {
+      "signature": "queuePopAll(q: array) -> array",
+      "returnType": "array",
+      "description": "一次性弹出队列中的所有元素。"
+    },
+    "stackPush": {
+      "signature": "stackPush(s: array, val: any) -> void",
+      "returnType": "void",
+      "description": "向栈顶压入元素。"
+    },
+    "stackPop": {
+      "signature": "stackPop(s: array) -> any",
+      "returnType": "any",
+      "description": "弹出并返回栈顶元素。"
+    },
+    "randomSeed": {
+      "signature": "randomSeed(seed: int) -> void",
+      "returnType": "void",
+      "description": "设置伪随机数生成器种子。"
+    },
+    "rank": {
+      "signature": "rank(matrix: array) -> int",
+      "returnType": "int",
+      "description": "计算矩阵的秩。"
+    },
+    "rational": {
+      "signature": "rational(num: int, den: int) -> Map",
+      "returnType": "Map",
+      "description": "构造精确有理数表示。"
+    },
+    "rationalAdd": {
+      "signature": "rationalAdd(a: Map, b: Map) -> Map",
+      "returnType": "Map",
+      "description": "计算两个有理数的精确加法。"
+    },
+    "rationalMul": {
+      "signature": "rationalMul(a: Map, b: Map) -> Map",
+      "returnType": "Map",
+      "description": "计算两个有理数的精确乘法。"
+    },
+    "readLines": {
+      "signature": "readLines(path: string) -> array",
+      "returnType": "array",
+      "description": "按行读取文本文件为字符串数组。"
+    },
+    "writeLines": {
+      "signature": "writeLines(path: string, lines: array) -> bool",
+      "returnType": "bool",
+      "description": "将字符串数组按行写入文件。"
+    },
+    "repeat": {
+      "signature": "repeat(str: string, count: int) -> string",
+      "returnType": "string",
+      "description": "将字符串重复指定次数。"
+    },
+    "reshape": {
+      "signature": "reshape(arr: array, rows: int, cols: int) -> array",
+      "returnType": "array",
+      "description": "将一维数组重塑为二维矩阵。"
+    },
+    "reverseStr": {
+      "signature": "reverseStr(str: string) -> string",
+      "returnType": "string",
+      "description": "反转字符串。"
+    },
+    "sample": {
+      "signature": "sample(arr: array, k: int) -> array",
+      "returnType": "array",
+      "description": "从数组中随机抽样 k 个元素。"
+    },
+    "shuffle": {
+      "signature": "shuffle(arr: array) -> array",
+      "returnType": "array",
+      "description": "随机打乱数组元素顺序。"
+    },
+    "setCreate": {
+      "signature": "setCreate(...items) -> array",
+      "returnType": "array",
+      "description": "创建去重集合容器。"
+    },
+    "setAdd": {
+      "signature": "setAdd(s: array, item: any) -> bool",
+      "returnType": "bool",
+      "description": "向集合中添加元素。"
+    },
+    "setRemove": {
+      "signature": "setRemove(s: array, item: any) -> bool",
+      "returnType": "bool",
+      "description": "从集合中移除指定元素。"
+    },
+    "setContains": {
+      "signature": "setContains(s: array, item: any) -> bool",
+      "returnType": "bool",
+      "description": "判断集合是否包含指定元素。"
+    },
+    "setSize": {
+      "signature": "setSize(s: array) -> int",
+      "returnType": "int",
+      "description": "返回集合中元素的个数。"
+    },
+    "setUnion": {
+      "signature": "setUnion(a: array, b: array) -> array",
+      "returnType": "array",
+      "description": "计算两个集合的并集。"
+    },
+    "setIntersect": {
+      "signature": "setIntersect(a: array, b: array) -> array",
+      "returnType": "array",
+      "description": "计算两个集合的交集。"
+    },
+    "setDifference": {
+      "signature": "setDifference(a: array, b: array) -> array",
+      "returnType": "array",
+      "description": "计算集合 a 与 b 的差集。"
+    },
+    "sign": {
+      "signature": "sign(x: float) -> int",
+      "returnType": "int",
+      "description": "返回数值的符号（正数 1，负数 -1，零 0）。"
+    },
+    "simplifySym": {
+      "signature": "simplifySym(expr: string) -> string",
+      "returnType": "string",
+      "description": "化简符号代数表达式。"
+    },
+    "solve": {
+      "signature": "solve(expr: string, varName?: string) -> any",
+      "returnType": "any",
+      "description": "求解数学方程或表达式。"
+    },
+    "solveEq": {
+      "signature": "solveEq(eq: string, varName?: string) -> any",
+      "returnType": "any",
+      "description": "符号求解代数方程。"
+    },
+    "solveIneq": {
+      "signature": "solveIneq(ineq: string, varName?: string) -> any",
+      "returnType": "any",
+      "description": "求解符号不等式。"
+    },
+    "solveSym": {
+      "signature": "solveSym(expr: string, varName?: string) -> any",
+      "returnType": "any",
+      "description": "使用符号引擎求解表达式。"
+    },
+    "sys_thread_start": {
+      "signature": "sys_thread_start(fn: function, ...args) -> int",
+      "returnType": "int",
+      "description": "启动原生系统线程执行目标函数并返回线程 ID。"
+    },
+    "sys_thread_join": {
+      "signature": "sys_thread_join(tid: int) -> void",
+      "returnType": "void",
+      "description": "等待指定系统线程执行完毕。"
+    },
+    "sys_thread_detach": {
+      "signature": "sys_thread_detach(tid: int) -> void",
+      "returnType": "void",
+      "description": "分离指定系统线程。"
+    },
+    "tgamma": {
+      "signature": "tgamma(x: float) -> float",
+      "returnType": "float",
+      "description": "计算伽马函数 Γ(x)。"
+    },
+    "toCamelCase": {
+      "signature": "toCamelCase(str: string) -> string",
+      "returnType": "string",
+      "description": "将字符串转换为驼峰命名 (camelCase)。"
+    },
+    "toSnakeCase": {
+      "signature": "toSnakeCase(str: string) -> string",
+      "returnType": "string",
+      "description": "将字符串转换为蛇形命名 (snake_case)。"
+    },
+    "toTitleCase": {
+      "signature": "toTitleCase(str: string) -> string",
+      "returnType": "string",
+      "description": "将字符串每个单词首字母大写。"
+    },
+    "toFixed": {
+      "signature": "toFixed(num: float, digits: int) -> string",
+      "returnType": "string",
+      "description": "将数值格式化为保留指定小数位数的字符串。"
+    },
+    "toPrecision": {
+      "signature": "toPrecision(num: float, sig: int) -> string",
+      "returnType": "string",
+      "description": "将数值格式化为指定有效数字的字符串。"
+    },
+    "toFraction": {
+      "signature": "toFraction(x: float) -> string",
+      "returnType": "string",
+      "description": "将浮点数近似转换为分数字符串。"
+    },
+    "trace": {
+      "signature": "trace(matrix: array) -> float",
+      "returnType": "float",
+      "description": "计算方阵的迹（主对角线元素之和）。"
+    },
+    "transpose": {
+      "signature": "transpose(matrix: array) -> array",
+      "returnType": "array",
+      "description": "计算二维矩阵的转置。"
+    },
+    "unique": {
+      "signature": "unique(arr: array) -> array",
+      "returnType": "array",
+      "description": "去除数组中的重复元素。"
+    },
+    "uuid": {
+      "signature": "uuid() -> string",
+      "returnType": "string",
+      "description": "生成随机 UUID v4 字符串。"
+    },
+    "warn": {
+      "signature": "warn(...args) -> void",
+      "returnType": "void",
+      "description": "向标准错误输出打印警告信息。"
+    },
+    "wordCount": {
+      "signature": "wordCount(str: string) -> int",
+      "returnType": "int",
+      "description": "统计文本中的单词数量。"
+    },
+    "zip": {
+      "signature": "zip(a: array, b: array) -> array",
+      "returnType": "array",
+      "description": "将两个数组按索引配对合并为二元组数组。"
+    },
+    "gpu.call_cpu": {
+      "signature": "gpu.call_cpu(fn: string|function, ...args) -> void",
+      "returnType": "void",
+      "description": "从 @JitToGpu GPU 核函数或 __device__ 辅助函数中触发 CPU 上下文函数回调（最多 8 个数值参数）。"
+    },
+    "gpu.thread_id": {
+      "signature": "gpu.thread_id(dim?: int) -> int",
+      "returnType": "int",
+      "description": "返回当前线程在线程块内的索引 (threadIdx.x/y/z)。"
+    },
+    "gpu.block_id": {
+      "signature": "gpu.block_id(dim?: int) -> int",
+      "returnType": "int",
+      "description": "返回当前线程块在网格内的索引 (blockIdx.x/y/z)。"
+    },
+    "gpu.block_dim": {
+      "signature": "gpu.block_dim(dim?: int) -> int",
+      "returnType": "int",
+      "description": "返回每个线程块的线程数 (blockDim.x/y/z)。"
+    },
+    "gpu.grid_dim": {
+      "signature": "gpu.grid_dim(dim?: int) -> int",
+      "returnType": "int",
+      "description": "返回网格中的线程块数 (gridDim.x/y/z)。"
+    },
+    "gpu.sync": {
+      "signature": "gpu.sync() -> void",
+      "returnType": "void",
+      "description": "块内线程同步屏障 (__syncthreads())。"
+    },
+    "gpu.barrier": {
+      "signature": "gpu.barrier() -> void",
+      "returnType": "void",
+      "description": "块内线程屏障同步。"
+    },
+    "gpu.math": {
+      "signature": "gpu.math.<fn>(...)",
+      "returnType": "float",
+      "description": "GPU 设备端数学内建库（sin, cos, tan, sqrt, exp, log, pow, fma, clamp 等）。"
+    },
+    "torch_abs": {
+      "signature": "torch_abs(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `abs`。"
+    },
+    "torch_adagrad": {
+      "signature": "torch_adagrad(params: array, lr: float, ...) -> Optimizer",
+      "returnType": "Optimizer",
+      "description": "创建 PyTorch `ADAGRAD` 优化器实例。"
+    },
+    "torch_adam": {
+      "signature": "torch_adam(params: array, lr: float, ...) -> Optimizer",
+      "returnType": "Optimizer",
+      "description": "创建 PyTorch `ADAM` 优化器实例。"
+    },
+    "torch_adamax": {
+      "signature": "torch_adamax(params: array, lr: float, ...) -> Optimizer",
+      "returnType": "Optimizer",
+      "description": "创建 PyTorch `ADAMAX` 优化器实例。"
+    },
+    "torch_adamw": {
+      "signature": "torch_adamw(params: array, lr: float, ...) -> Optimizer",
+      "returnType": "Optimizer",
+      "description": "创建 PyTorch `ADAMW` 优化器实例。"
+    },
+    "torch_adaptive_avg_pool1d": {
+      "signature": "torch_adaptive_avg_pool1d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `adaptive_avg_pool1d`。"
+    },
+    "torch_adaptive_avg_pool2d": {
+      "signature": "torch_adaptive_avg_pool2d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `adaptive_avg_pool2d`。"
+    },
+    "torch_add": {
+      "signature": "torch_add(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `add`。"
+    },
+    "torch_add_": {
+      "signature": "torch_add_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `add_`。"
+    },
+    "torch_all": {
+      "signature": "torch_all(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `all`。"
+    },
+    "torch_allclose": {
+      "signature": "torch_allclose(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `allclose`。"
+    },
+    "torch_any": {
+      "signature": "torch_any(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `any`。"
+    },
+    "torch_arange": {
+      "signature": "torch_arange(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`arange`)。"
+    },
+    "torch_argmax": {
+      "signature": "torch_argmax(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `argmax`。"
+    },
+    "torch_argmin": {
+      "signature": "torch_argmin(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `argmin`。"
+    },
+    "torch_argsort": {
+      "signature": "torch_argsort(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `argsort`。"
+    },
+    "torch_atan2_t": {
+      "signature": "torch_atan2_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `atan2_t`。"
+    },
+    "torch_auto_cleanup": {
+      "signature": "torch_auto_cleanup(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `auto_cleanup`。"
+    },
+    "torch_avg_pool2d": {
+      "signature": "torch_avg_pool2d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `avg_pool2d`。"
+    },
+    "torch_backward": {
+      "signature": "torch_backward(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `backward`。"
+    },
+    "torch_batch_norm": {
+      "signature": "torch_batch_norm(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `batch_norm`。"
+    },
+    "torch_batch_norm1d": {
+      "signature": "torch_batch_norm1d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `batch_norm1d`。"
+    },
+    "torch_batch_norm2d": {
+      "signature": "torch_batch_norm2d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `batch_norm2d`。"
+    },
+    "torch_bce_loss": {
+      "signature": "torch_bce_loss(pred: Tensor, target: Tensor) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 损失函数: `bce_loss`。"
+    },
+    "torch_bernoulli": {
+      "signature": "torch_bernoulli(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `bernoulli`。"
+    },
+    "torch_bincount": {
+      "signature": "torch_bincount(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `bincount`。"
+    },
+    "torch_bmm": {
+      "signature": "torch_bmm(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `bmm`。"
+    },
+    "torch_broadcast_shapes": {
+      "signature": "torch_broadcast_shapes(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `broadcast_shapes`。"
+    },
+    "torch_broadcast_tensors": {
+      "signature": "torch_broadcast_tensors(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `broadcast_tensors`。"
+    },
+    "torch_broadcast_to": {
+      "signature": "torch_broadcast_to(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `broadcast_to`。"
+    },
+    "torch_cat": {
+      "signature": "torch_cat(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `cat`。"
+    },
+    "torch_ceil": {
+      "signature": "torch_ceil(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `ceil`。"
+    },
+    "torch_chain_matmul": {
+      "signature": "torch_chain_matmul(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `chain_matmul`。"
+    },
+    "torch_cholesky": {
+      "signature": "torch_cholesky(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `cholesky`。"
+    },
+    "torch_chunk": {
+      "signature": "torch_chunk(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `chunk`。"
+    },
+    "torch_clamp": {
+      "signature": "torch_clamp(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `clamp`。"
+    },
+    "torch_clamp_": {
+      "signature": "torch_clamp_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `clamp_`。"
+    },
+    "torch_clip_grad_norm": {
+      "signature": "torch_clip_grad_norm(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `clip_grad_norm`。"
+    },
+    "torch_clip_grad_value": {
+      "signature": "torch_clip_grad_value(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `clip_grad_value`。"
+    },
+    "torch_clone": {
+      "signature": "torch_clone(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `clone`。"
+    },
+    "torch_contiguous": {
+      "signature": "torch_contiguous(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `contiguous`。"
+    },
+    "torch_conv1d": {
+      "signature": "torch_conv1d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `conv1d`。"
+    },
+    "torch_conv2d": {
+      "signature": "torch_conv2d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `conv2d`。"
+    },
+    "torch_conv_transpose2d": {
+      "signature": "torch_conv_transpose2d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `conv_transpose2d`。"
+    },
+    "torch_copy_": {
+      "signature": "torch_copy_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `copy_`。"
+    },
+    "torch_corrcoef": {
+      "signature": "torch_corrcoef(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `corrcoef`。"
+    },
+    "torch_cos": {
+      "signature": "torch_cos(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `cos`。"
+    },
+    "torch_cosine_similarity": {
+      "signature": "torch_cosine_similarity(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `cosine_similarity`。"
+    },
+    "torch_count_nonzero": {
+      "signature": "torch_count_nonzero(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `count_nonzero`。"
+    },
+    "torch_count_params": {
+      "signature": "torch_count_params(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `count_params`。"
+    },
+    "torch_cov": {
+      "signature": "torch_cov(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `cov`。"
+    },
+    "torch_create_param": {
+      "signature": "torch_create_param(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `create_param`。"
+    },
+    "torch_cross_entropy": {
+      "signature": "torch_cross_entropy(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `cross_entropy`。"
+    },
+    "torch_cuda_is_available": {
+      "signature": "torch_cuda_is_available() -> any",
+      "returnType": "any",
+      "description": "PyTorch CUDA 设备查询/管理函数: `cuda_is_available`。"
+    },
+    "torch_cuda_max_memory_allocated": {
+      "signature": "torch_cuda_max_memory_allocated() -> any",
+      "returnType": "any",
+      "description": "PyTorch CUDA 设备查询/管理函数: `cuda_max_memory_allocated`。"
+    },
+    "torch_cuda_memory_allocated": {
+      "signature": "torch_cuda_memory_allocated() -> any",
+      "returnType": "any",
+      "description": "PyTorch CUDA 设备查询/管理函数: `cuda_memory_allocated`。"
+    },
+    "torch_cuda_memory_reserved": {
+      "signature": "torch_cuda_memory_reserved() -> any",
+      "returnType": "any",
+      "description": "PyTorch CUDA 设备查询/管理函数: `cuda_memory_reserved`。"
+    },
+    "torch_cuda_reset_peak_memory": {
+      "signature": "torch_cuda_reset_peak_memory() -> any",
+      "returnType": "any",
+      "description": "PyTorch CUDA 设备查询/管理函数: `cuda_reset_peak_memory`。"
+    },
+    "torch_cuda_synchronize": {
+      "signature": "torch_cuda_synchronize() -> any",
+      "returnType": "any",
+      "description": "PyTorch CUDA 设备查询/管理函数: `cuda_synchronize`。"
+    },
+    "torch_cumprod": {
+      "signature": "torch_cumprod(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `cumprod`。"
+    },
+    "torch_cumsum": {
+      "signature": "torch_cumsum(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `cumsum`。"
+    },
+    "torch_current_device": {
+      "signature": "torch_current_device(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `current_device`。"
+    },
+    "torch_dequantize": {
+      "signature": "torch_dequantize(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `dequantize`。"
+    },
+    "torch_det": {
+      "signature": "torch_det(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `det`。"
+    },
+    "torch_det_t": {
+      "signature": "torch_det_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `det_t`。"
+    },
+    "torch_detach": {
+      "signature": "torch_detach(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `detach`。"
+    },
+    "torch_device_count": {
+      "signature": "torch_device_count(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `device_count`。"
+    },
+    "torch_device_str": {
+      "signature": "torch_device_str(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `device_str`。"
+    },
+    "torch_diag": {
+      "signature": "torch_diag(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `diag`。"
+    },
+    "torch_diagflat": {
+      "signature": "torch_diagflat(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `diagflat`。"
+    },
+    "torch_digamma": {
+      "signature": "torch_digamma(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `digamma`。"
+    },
+    "torch_dim": {
+      "signature": "torch_dim(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `dim`。"
+    },
+    "torch_div": {
+      "signature": "torch_div(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `div`。"
+    },
+    "torch_div_": {
+      "signature": "torch_div_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `div_`。"
+    },
+    "torch_dropout": {
+      "signature": "torch_dropout(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `dropout`。"
+    },
+    "torch_dtype": {
+      "signature": "torch_dtype(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `dtype`。"
+    },
+    "torch_dtype_str": {
+      "signature": "torch_dtype_str(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `dtype_str`。"
+    },
+    "torch_eig": {
+      "signature": "torch_eig(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `eig`。"
+    },
+    "torch_element_size": {
+      "signature": "torch_element_size(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `element_size`。"
+    },
+    "torch_elu": {
+      "signature": "torch_elu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `elu`。"
+    },
+    "torch_embedding": {
+      "signature": "torch_embedding(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `embedding`。"
+    },
+    "torch_empty": {
+      "signature": "torch_empty(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`empty`)。"
+    },
+    "torch_empty_cache": {
+      "signature": "torch_empty_cache(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `empty_cache`。"
+    },
+    "torch_empty_like": {
+      "signature": "torch_empty_like(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `empty_like`。"
+    },
+    "torch_eq": {
+      "signature": "torch_eq(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `eq`。"
+    },
+    "torch_equal": {
+      "signature": "torch_equal(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `equal`。"
+    },
+    "torch_erf": {
+      "signature": "torch_erf(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `erf`。"
+    },
+    "torch_erfc": {
+      "signature": "torch_erfc(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `erfc`。"
+    },
+    "torch_exp": {
+      "signature": "torch_exp(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `exp`。"
+    },
+    "torch_expand": {
+      "signature": "torch_expand(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `expand`。"
+    },
+    "torch_eye": {
+      "signature": "torch_eye(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`eye`)。"
+    },
+    "torch_fill_": {
+      "signature": "torch_fill_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `fill_`。"
+    },
+    "torch_flatten": {
+      "signature": "torch_flatten(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `flatten`。"
+    },
+    "torch_flatten_t": {
+      "signature": "torch_flatten_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `flatten_t`。"
+    },
+    "torch_floor": {
+      "signature": "torch_floor(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `floor`。"
+    },
+    "torch_fmod": {
+      "signature": "torch_fmod(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `fmod`。"
+    },
+    "torch_frac": {
+      "signature": "torch_frac(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `frac`。"
+    },
+    "torch_from_array": {
+      "signature": "torch_from_array(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`from_array`)。"
+    },
+    "torch_full": {
+      "signature": "torch_full(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`full`)。"
+    },
+    "torch_full_like": {
+      "signature": "torch_full_like(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `full_like`。"
+    },
+    "torch_fused_linear_bias_gelu": {
+      "signature": "torch_fused_linear_bias_gelu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `fused_linear_bias_gelu`。"
+    },
+    "torch_fused_residual_layernorm": {
+      "signature": "torch_fused_residual_layernorm(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `fused_residual_layernorm`。"
+    },
+    "torch_fused_silu_mul": {
+      "signature": "torch_fused_silu_mul(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `fused_silu_mul`。"
+    },
+    "torch_fused_softmax_mask": {
+      "signature": "torch_fused_softmax_mask(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `fused_softmax_mask`。"
+    },
+    "torch_gather": {
+      "signature": "torch_gather(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `gather`。"
+    },
+    "torch_gc": {
+      "signature": "torch_gc(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `gc`。"
+    },
+    "torch_ge": {
+      "signature": "torch_ge(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `ge`。"
+    },
+    "torch_gelu": {
+      "signature": "torch_gelu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `gelu`。"
+    },
+    "torch_get_num_threads": {
+      "signature": "torch_get_num_threads(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `get_num_threads`。"
+    },
+    "torch_glu": {
+      "signature": "torch_glu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `glu`。"
+    },
+    "torch_grad": {
+      "signature": "torch_grad(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `grad`。"
+    },
+    "torch_grad_fn": {
+      "signature": "torch_grad_fn(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `grad_fn`。"
+    },
+    "torch_gt": {
+      "signature": "torch_gt(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `gt`。"
+    },
+    "torch_hardswish": {
+      "signature": "torch_hardswish(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `hardswish`。"
+    },
+    "torch_hardtanh": {
+      "signature": "torch_hardtanh(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `hardtanh`。"
+    },
+    "torch_histc": {
+      "signature": "torch_histc(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `histc`。"
+    },
+    "torch_identity": {
+      "signature": "torch_identity(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `identity`。"
+    },
+    "torch_index_copy_": {
+      "signature": "torch_index_copy_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `index_copy_`。"
+    },
+    "torch_index_put": {
+      "signature": "torch_index_put(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `index_put`。"
+    },
+    "torch_index_select": {
+      "signature": "torch_index_select(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `index_select`。"
+    },
+    "torch_init_kaiming": {
+      "signature": "torch_init_kaiming(tensor: Tensor, ...args) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 权重初始化方法: `init_kaiming`。"
+    },
+    "torch_init_normal": {
+      "signature": "torch_init_normal(tensor: Tensor, ...args) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 权重初始化方法: `init_normal`。"
+    },
+    "torch_init_ones": {
+      "signature": "torch_init_ones(tensor: Tensor, ...args) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 权重初始化方法: `init_ones`。"
+    },
+    "torch_init_uniform": {
+      "signature": "torch_init_uniform(tensor: Tensor, ...args) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 权重初始化方法: `init_uniform`。"
+    },
+    "torch_init_xavier": {
+      "signature": "torch_init_xavier(tensor: Tensor, ...args) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 权重初始化方法: `init_xavier`。"
+    },
+    "torch_init_zeros": {
+      "signature": "torch_init_zeros(tensor: Tensor, ...args) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 权重初始化方法: `init_zeros`。"
+    },
+    "torch_interpolate": {
+      "signature": "torch_interpolate(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `interpolate`。"
+    },
+    "torch_inv": {
+      "signature": "torch_inv(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `inv`。"
+    },
+    "torch_inverse": {
+      "signature": "torch_inverse(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `inverse`。"
+    },
+    "torch_inverse_t": {
+      "signature": "torch_inverse_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `inverse_t`。"
+    },
+    "torch_is_contiguous": {
+      "signature": "torch_is_contiguous(tensor: Tensor) -> bool",
+      "returnType": "bool",
+      "description": "PyTorch 张量属性检查: `is_contiguous`。"
+    },
+    "torch_is_floating_point": {
+      "signature": "torch_is_floating_point(tensor: Tensor) -> bool",
+      "returnType": "bool",
+      "description": "PyTorch 张量属性检查: `is_floating_point`。"
+    },
+    "torch_is_grad_enabled": {
+      "signature": "torch_is_grad_enabled(tensor: Tensor) -> bool",
+      "returnType": "bool",
+      "description": "PyTorch 张量属性检查: `is_grad_enabled`。"
+    },
+    "torch_is_integer": {
+      "signature": "torch_is_integer(tensor: Tensor) -> bool",
+      "returnType": "bool",
+      "description": "PyTorch 张量属性检查: `is_integer`。"
+    },
+    "torch_is_leaf": {
+      "signature": "torch_is_leaf(tensor: Tensor) -> bool",
+      "returnType": "bool",
+      "description": "PyTorch 张量属性检查: `is_leaf`。"
+    },
+    "torch_is_pinned": {
+      "signature": "torch_is_pinned(tensor: Tensor) -> bool",
+      "returnType": "bool",
+      "description": "PyTorch 张量属性检查: `is_pinned`。"
+    },
+    "torch_is_requires_grad": {
+      "signature": "torch_is_requires_grad(tensor: Tensor) -> bool",
+      "returnType": "bool",
+      "description": "PyTorch 张量属性检查: `is_requires_grad`。"
+    },
+    "torch_is_tensor": {
+      "signature": "torch_is_tensor(tensor: Tensor) -> bool",
+      "returnType": "bool",
+      "description": "PyTorch 张量属性检查: `is_tensor`。"
+    },
+    "torch_isfinite": {
+      "signature": "torch_isfinite(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `isfinite`。"
+    },
+    "torch_isinf": {
+      "signature": "torch_isinf(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `isinf`。"
+    },
+    "torch_isnan": {
+      "signature": "torch_isnan(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `isnan`。"
+    },
+    "torch_item": {
+      "signature": "torch_item(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `item`。"
+    },
+    "torch_jit_eval": {
+      "signature": "torch_jit_eval(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `jit_eval`。"
+    },
+    "torch_jit_load": {
+      "signature": "torch_jit_load(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `jit_load`。"
+    },
+    "torch_jit_save": {
+      "signature": "torch_jit_save(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `jit_save`。"
+    },
+    "torch_jit_train": {
+      "signature": "torch_jit_train(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `jit_train`。"
+    },
+    "torch_kl_div": {
+      "signature": "torch_kl_div(pred: Tensor, target: Tensor) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 损失函数: `kl_div`。"
+    },
+    "torch_l1_loss": {
+      "signature": "torch_l1_loss(pred: Tensor, target: Tensor) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 损失函数: `l1_loss`。"
+    },
+    "torch_layer_norm": {
+      "signature": "torch_layer_norm(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `layer_norm`。"
+    },
+    "torch_le": {
+      "signature": "torch_le(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `le`。"
+    },
+    "torch_leaky_relu": {
+      "signature": "torch_leaky_relu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `leaky_relu`。"
+    },
+    "torch_lerp": {
+      "signature": "torch_lerp(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `lerp`。"
+    },
+    "torch_lgamma": {
+      "signature": "torch_lgamma(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `lgamma`。"
+    },
+    "torch_linear": {
+      "signature": "torch_linear(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `linear`。"
+    },
+    "torch_linspace": {
+      "signature": "torch_linspace(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`linspace`)。"
+    },
+    "torch_load": {
+      "signature": "torch_load(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `load`。"
+    },
+    "torch_load_state_dict": {
+      "signature": "torch_load_state_dict(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `load_state_dict`。"
+    },
+    "torch_log": {
+      "signature": "torch_log(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `log`。"
+    },
+    "torch_log_softmax": {
+      "signature": "torch_log_softmax(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `log_softmax`。"
+    },
+    "torch_logcumsumexp": {
+      "signature": "torch_logcumsumexp(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `logcumsumexp`。"
+    },
+    "torch_logical_and": {
+      "signature": "torch_logical_and(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `logical_and`。"
+    },
+    "torch_logical_not": {
+      "signature": "torch_logical_not(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `logical_not`。"
+    },
+    "torch_logical_or": {
+      "signature": "torch_logical_or(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `logical_or`。"
+    },
+    "torch_logspace": {
+      "signature": "torch_logspace(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`logspace`)。"
+    },
+    "torch_logsumexp": {
+      "signature": "torch_logsumexp(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `logsumexp`。"
+    },
+    "torch_lstsq": {
+      "signature": "torch_lstsq(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `lstsq`。"
+    },
+    "torch_lt": {
+      "signature": "torch_lt(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `lt`。"
+    },
+    "torch_make_contiguous": {
+      "signature": "torch_make_contiguous(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `make_contiguous`。"
+    },
+    "torch_manual_seed": {
+      "signature": "torch_manual_seed(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `manual_seed`。"
+    },
+    "torch_masked_fill": {
+      "signature": "torch_masked_fill(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `masked_fill`。"
+    },
+    "torch_masked_fill_": {
+      "signature": "torch_masked_fill_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `masked_fill_`。"
+    },
+    "torch_masked_select": {
+      "signature": "torch_masked_select(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `masked_select`。"
+    },
+    "torch_matmul": {
+      "signature": "torch_matmul(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `matmul`。"
+    },
+    "torch_matrix_exp": {
+      "signature": "torch_matrix_exp(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `matrix_exp`。"
+    },
+    "torch_max_pool2d": {
+      "signature": "torch_max_pool2d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `max_pool2d`。"
+    },
+    "torch_max_t": {
+      "signature": "torch_max_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `max_t`。"
+    },
+    "torch_mean": {
+      "signature": "torch_mean(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `mean`。"
+    },
+    "torch_median": {
+      "signature": "torch_median(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `median`。"
+    },
+    "torch_memory_allocated": {
+      "signature": "torch_memory_allocated(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `memory_allocated`。"
+    },
+    "torch_memory_allocated_str": {
+      "signature": "torch_memory_allocated_str(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `memory_allocated_str`。"
+    },
+    "torch_min_t": {
+      "signature": "torch_min_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `min_t`。"
+    },
+    "torch_mish": {
+      "signature": "torch_mish(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `mish`。"
+    },
+    "torch_mm": {
+      "signature": "torch_mm(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `mm`。"
+    },
+    "torch_mse_loss": {
+      "signature": "torch_mse_loss(pred: Tensor, target: Tensor) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 损失函数: `mse_loss`。"
+    },
+    "torch_mul": {
+      "signature": "torch_mul(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `mul`。"
+    },
+    "torch_mul_": {
+      "signature": "torch_mul_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `mul_`。"
+    },
+    "torch_multinomial": {
+      "signature": "torch_multinomial(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `multinomial`。"
+    },
+    "torch_nadam": {
+      "signature": "torch_nadam(params: array, lr: float, ...) -> Optimizer",
+      "returnType": "Optimizer",
+      "description": "创建 PyTorch `NADAM` 优化器实例。"
+    },
+    "torch_nbytes": {
+      "signature": "torch_nbytes(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `nbytes`。"
+    },
+    "torch_ne": {
+      "signature": "torch_ne(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `ne`。"
+    },
+    "torch_neg": {
+      "signature": "torch_neg(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `neg`。"
+    },
+    "torch_nll_loss": {
+      "signature": "torch_nll_loss(pred: Tensor, target: Tensor) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 损失函数: `nll_loss`。"
+    },
+    "torch_no_grad": {
+      "signature": "torch_no_grad(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `no_grad`。"
+    },
+    "torch_no_grad_scope": {
+      "signature": "torch_no_grad_scope(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `no_grad_scope`。"
+    },
+    "torch_nonzero": {
+      "signature": "torch_nonzero(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `nonzero`。"
+    },
+    "torch_norm_t": {
+      "signature": "torch_norm_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `norm_t`。"
+    },
+    "torch_num_tensors": {
+      "signature": "torch_num_tensors(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `num_tensors`。"
+    },
+    "torch_numel": {
+      "signature": "torch_numel(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `numel`。"
+    },
+    "torch_one_hot": {
+      "signature": "torch_one_hot(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `one_hot`。"
+    },
+    "torch_ones": {
+      "signature": "torch_ones(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`ones`)。"
+    },
+    "torch_ones_like": {
+      "signature": "torch_ones_like(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `ones_like`。"
+    },
+    "torch_optim_delete": {
+      "signature": "torch_optim_delete(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `optim_delete`。"
+    },
+    "torch_optim_step": {
+      "signature": "torch_optim_step(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `optim_step`。"
+    },
+    "torch_optim_zero_grad": {
+      "signature": "torch_optim_zero_grad(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `optim_zero_grad`。"
+    },
+    "torch_optimizer_create": {
+      "signature": "torch_optimizer_create(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `optimizer_create`。"
+    },
+    "torch_orth": {
+      "signature": "torch_orth(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `orth`。"
+    },
+    "torch_pad": {
+      "signature": "torch_pad(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `pad`。"
+    },
+    "torch_pairwise_distance": {
+      "signature": "torch_pairwise_distance(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `pairwise_distance`。"
+    },
+    "torch_pca": {
+      "signature": "torch_pca(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `pca`。"
+    },
+    "torch_permute": {
+      "signature": "torch_permute(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `permute`。"
+    },
+    "torch_pow": {
+      "signature": "torch_pow(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `pow`。"
+    },
+    "torch_prelu": {
+      "signature": "torch_prelu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `prelu`。"
+    },
+    "torch_print": {
+      "signature": "torch_print(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `print`。"
+    },
+    "torch_prod": {
+      "signature": "torch_prod(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `prod`。"
+    },
+    "torch_q_scale": {
+      "signature": "torch_q_scale(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `q_scale`。"
+    },
+    "torch_q_zero_point": {
+      "signature": "torch_q_zero_point(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `q_zero_point`。"
+    },
+    "torch_quantize_per_channel": {
+      "signature": "torch_quantize_per_channel(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `quantize_per_channel`。"
+    },
+    "torch_quantize_per_tensor": {
+      "signature": "torch_quantize_per_tensor(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `quantize_per_tensor`。"
+    },
+    "torch_rand": {
+      "signature": "torch_rand(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`rand`)。"
+    },
+    "torch_randint": {
+      "signature": "torch_randint(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `randint`。"
+    },
+    "torch_randint_like": {
+      "signature": "torch_randint_like(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `randint_like`。"
+    },
+    "torch_randn": {
+      "signature": "torch_randn(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`randn`)。"
+    },
+    "torch_randperm": {
+      "signature": "torch_randperm(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `randperm`。"
+    },
+    "torch_reciprocal": {
+      "signature": "torch_reciprocal(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `reciprocal`。"
+    },
+    "torch_release_all": {
+      "signature": "torch_release_all(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `release_all`。"
+    },
+    "torch_release_tensor": {
+      "signature": "torch_release_tensor(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `release_tensor`。"
+    },
+    "torch_relu": {
+      "signature": "torch_relu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `relu`。"
+    },
+    "torch_remainder": {
+      "signature": "torch_remainder(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `remainder`。"
+    },
+    "torch_repeat": {
+      "signature": "torch_repeat(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `repeat`。"
+    },
+    "torch_requires_grad": {
+      "signature": "torch_requires_grad(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `requires_grad`。"
+    },
+    "torch_requires_grad_params": {
+      "signature": "torch_requires_grad_params(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `requires_grad_params`。"
+    },
+    "torch_reshape": {
+      "signature": "torch_reshape(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `reshape`。"
+    },
+    "torch_rmsprop": {
+      "signature": "torch_rmsprop(params: array, lr: float, ...) -> Optimizer",
+      "returnType": "Optimizer",
+      "description": "创建 PyTorch `RMSPROP` 优化器实例。"
+    },
+    "torch_round_t": {
+      "signature": "torch_round_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `round_t`。"
+    },
+    "torch_save": {
+      "signature": "torch_save(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `save`。"
+    },
+    "torch_save_state_dict": {
+      "signature": "torch_save_state_dict(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `save_state_dict`。"
+    },
+    "torch_scalar_value": {
+      "signature": "torch_scalar_value(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `scalar_value`。"
+    },
+    "torch_scatter": {
+      "signature": "torch_scatter(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `scatter`。"
+    },
+    "torch_scatter_": {
+      "signature": "torch_scatter_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `scatter_`。"
+    },
+    "torch_selu": {
+      "signature": "torch_selu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `selu`。"
+    },
+    "torch_set_device": {
+      "signature": "torch_set_device(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `set_device`。"
+    },
+    "torch_set_grad_enabled": {
+      "signature": "torch_set_grad_enabled(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `set_grad_enabled`。"
+    },
+    "torch_set_num_threads": {
+      "signature": "torch_set_num_threads(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `set_num_threads`。"
+    },
+    "torch_sgd": {
+      "signature": "torch_sgd(params: array, lr: float, ...) -> Optimizer",
+      "returnType": "Optimizer",
+      "description": "创建 PyTorch `SGD` 优化器实例。"
+    },
+    "torch_shape": {
+      "signature": "torch_shape(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `shape`。"
+    },
+    "torch_sigmoid": {
+      "signature": "torch_sigmoid(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `sigmoid`。"
+    },
+    "torch_sigmoid_fn": {
+      "signature": "torch_sigmoid_fn(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `sigmoid_fn`。"
+    },
+    "torch_sign": {
+      "signature": "torch_sign(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `sign`。"
+    },
+    "torch_silu": {
+      "signature": "torch_silu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `silu`。"
+    },
+    "torch_sin": {
+      "signature": "torch_sin(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `sin`。"
+    },
+    "torch_smooth_l1_loss": {
+      "signature": "torch_smooth_l1_loss(pred: Tensor, target: Tensor) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 损失函数: `smooth_l1_loss`。"
+    },
+    "torch_softmax": {
+      "signature": "torch_softmax(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `softmax`。"
+    },
+    "torch_softmin": {
+      "signature": "torch_softmin(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `softmin`。"
+    },
+    "torch_softplus": {
+      "signature": "torch_softplus(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `softplus`。"
+    },
+    "torch_solve": {
+      "signature": "torch_solve(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `solve`。"
+    },
+    "torch_solve_t": {
+      "signature": "torch_solve_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `solve_t`。"
+    },
+    "torch_sort_t": {
+      "signature": "torch_sort_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `sort_t`。"
+    },
+    "torch_split_t": {
+      "signature": "torch_split_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `split_t`。"
+    },
+    "torch_sqrt": {
+      "signature": "torch_sqrt(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `sqrt`。"
+    },
+    "torch_squeeze": {
+      "signature": "torch_squeeze(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `squeeze`。"
+    },
+    "torch_stack": {
+      "signature": "torch_stack(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `stack`。"
+    },
+    "torch_std": {
+      "signature": "torch_std(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `std`。"
+    },
+    "torch_std_mean": {
+      "signature": "torch_std_mean(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `std_mean`。"
+    },
+    "torch_sub": {
+      "signature": "torch_sub(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `sub`。"
+    },
+    "torch_sub_": {
+      "signature": "torch_sub_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `sub_`。"
+    },
+    "torch_sum": {
+      "signature": "torch_sum(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `sum`。"
+    },
+    "torch_svd": {
+      "signature": "torch_svd(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `svd`。"
+    },
+    "torch_tanh": {
+      "signature": "torch_tanh(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `tanh`。"
+    },
+    "torch_tensor": {
+      "signature": "torch_tensor(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`tensor`)。"
+    },
+    "torch_threshold": {
+      "signature": "torch_threshold(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `threshold`。"
+    },
+    "torch_to_array": {
+      "signature": "torch_to_array(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_array`。"
+    },
+    "torch_to_bool": {
+      "signature": "torch_to_bool(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_bool`。"
+    },
+    "torch_to_cpu": {
+      "signature": "torch_to_cpu(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_cpu`。"
+    },
+    "torch_to_cuda": {
+      "signature": "torch_to_cuda(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_cuda`。"
+    },
+    "torch_to_device": {
+      "signature": "torch_to_device(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_device`。"
+    },
+    "torch_to_double": {
+      "signature": "torch_to_double(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_double`。"
+    },
+    "torch_to_dtype": {
+      "signature": "torch_to_dtype(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_dtype`。"
+    },
+    "torch_to_float": {
+      "signature": "torch_to_float(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_float`。"
+    },
+    "torch_to_int": {
+      "signature": "torch_to_int(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_int`。"
+    },
+    "torch_to_long": {
+      "signature": "torch_to_long(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_long`。"
+    },
+    "torch_to_string": {
+      "signature": "torch_to_string(tensor: Tensor) -> any",
+      "returnType": "any",
+      "description": "PyTorch 张量类型/设备转换: `to_string`。"
+    },
+    "torch_topk": {
+      "signature": "torch_topk(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `topk`。"
+    },
+    "torch_trace_t": {
+      "signature": "torch_trace_t(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `trace_t`。"
+    },
+    "torch_transpose": {
+      "signature": "torch_transpose(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `transpose`。"
+    },
+    "torch_tril": {
+      "signature": "torch_tril(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `tril`。"
+    },
+    "torch_triple_margin_loss": {
+      "signature": "torch_triple_margin_loss(pred: Tensor, target: Tensor) -> Tensor",
+      "returnType": "Tensor",
+      "description": "PyTorch 损失函数: `triple_margin_loss`。"
+    },
+    "torch_triu": {
+      "signature": "torch_triu(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `triu`。"
+    },
+    "torch_trunc": {
+      "signature": "torch_trunc(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `trunc`。"
+    },
+    "torch_unique": {
+      "signature": "torch_unique(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `unique`。"
+    },
+    "torch_unsqueeze": {
+      "signature": "torch_unsqueeze(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `unsqueeze`。"
+    },
+    "torch_upsample_bilinear2d": {
+      "signature": "torch_upsample_bilinear2d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `upsample_bilinear2d`。"
+    },
+    "torch_upsample_nearest2d": {
+      "signature": "torch_upsample_nearest2d(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `upsample_nearest2d`。"
+    },
+    "torch_var": {
+      "signature": "torch_var(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `var`。"
+    },
+    "torch_var_mean": {
+      "signature": "torch_var_mean(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `var_mean`。"
+    },
+    "torch_version": {
+      "signature": "torch_version(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `version`。"
+    },
+    "torch_view": {
+      "signature": "torch_view(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `view`。"
+    },
+    "torch_where": {
+      "signature": "torch_where(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `where`。"
+    },
+    "torch_zero_": {
+      "signature": "torch_zero_(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `zero_`。"
+    },
+    "torch_zero_grad_params": {
+      "signature": "torch_zero_grad_params(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `zero_grad_params`。"
+    },
+    "torch_zeros": {
+      "signature": "torch_zeros(...shape_or_data) -> Tensor",
+      "returnType": "Tensor",
+      "description": "创建 PyTorch 张量 (`zeros`)。"
+    },
+    "torch_zeros_like": {
+      "signature": "torch_zeros_like(...args) -> any",
+      "returnType": "any",
+      "description": "PyTorch 内置张量/神经网络算子: `zeros_like`。"
     }
   }
 }

@@ -1,0 +1,38 @@
+var totalAlerts = 0;
+
+fun on_cpu_alert(tid, val) {
+    totalAlerts = totalAlerts + 1;
+    print("[CPU Callback] tid=" + toString(tid) + " val=" + toString(val));
+}
+
+fun on_injected_cb(tid, scaled) {
+    print("[CPU Injected] tid=" + toString(tid) + " scaled=" + toString(scaled));
+}
+
+@JitToGpu
+fun gpu_helper_notify(gpu, tid, v) {
+    var bonus = gpu.helper_bias;
+    if (v + bonus > 20.0) {
+        gpu.call_cpu(on_cpu_alert, tid, v + bonus);
+    }
+}
+
+@JitToGpu
+fun check_and_notify(gpu, arr: f32[]) -> f32 {
+    var i = gpu.global_id();
+    var v = arr[i];
+    gpu_helper_notify(i, v);
+    if (i == 0) {
+        gpu.call_cpu("on_cpu_alert", i, v + 100.0);
+        gpu.cb(i, v * 10.0);
+    }
+    return v * 2.0 + gpu.helper_bias;
+}
+
+fun main() {
+    gpu.inject("helper_bias", 1.0);
+    gpu.inject("cb", on_injected_cb);
+    var data = [5.0, 25.0, 12.0, 30.0];
+    var outArr = check_and_notify(data);
+    print("totalAlerts=" + toString(totalAlerts) + " out[1]=" + toString(outArr[1]));
+}

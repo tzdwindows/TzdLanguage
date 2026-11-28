@@ -253,6 +253,7 @@ exit /B 0</Command>
     <ClInclude Include="Generated\TzdLangVisitor.h" />
     <ClInclude Include="Generated\TzdNativeLib.h" />
     <ClInclude Include="Generated\TzdNativeModule.h" />
+    <ClInclude Include="src\TzdGpuJit.h" />
     <ClInclude Include="Generated\TzdOop.h" />
     <ClInclude Include="Generated\TzdPyTorch.h" />
     <ClInclude Include="Generated\TzdExperimentalCompute.h" />

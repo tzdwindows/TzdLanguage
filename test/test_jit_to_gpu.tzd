@@ -1,0 +1,113 @@
+// test_jit_to_gpu.tzd - End-to-end tests for @JitToGpu CUDA/NVRTC JIT & <<<grid, block>>> launch
+
+@JitToGpu
+fun gpu_scale_add(x: f32, y: f32) -> f32 {
+    return x * 2.0 + y;
+}
+
+@JitToGpu
+fun vector_add(gpu, a: f32[], b: f32[]) -> f32 {
+    var i = gpu.global_id();
+    return a[i] + b[i];
+}
+
+@JitToGpu
+fun vector_fused(gpu, a: f32[], b: f32[]) -> f32 {
+    var i = gpu.global_id();
+    // Calls another @JitToGpu device function inside GPU context
+    return gpu_scale_add(a[i], b[i]);
+}
+
+@JitToGpu
+fun trig_batch(gpu, angles: f32[]) -> Map {
+    var i = gpu.global_id();
+    var a = angles[i];
+    return {
+        "sin": gpu.math.sin(a),
+        "cos": gpu.math.cos(a),
+        "tan": gpu.math.tan(a)
+    };
+}
+
+@JitToGpu
+fun loop_sum_gpu(gpu, arr: f32[], k: int) -> f32 {
+    var i = gpu.global_id();
+    var acc = 0.0;
+    for (var j = 0; j < k; j = j + 1) {
+        if (j % 2 == 0) {
+            acc = acc + arr[i];
+        } else {
+            acc = acc + arr[i] * 0.5;
+        }
+    }
+    return acc;
+}
+
+class GpuParams {
+    var float gain;
+    var float bias;
+    GpuParams(g, b) {
+        this.gain = g;
+        this.bias = b;
+    }
+
+    fun toString() -> String {
+        return "GpuParams(gain=" + this.gain + ", bias=" + this.bias + ")";
+    }
+}
+
+@JitToGpu
+fun apply_injected(gpu, x: f32[]) -> f32 {
+    var i = gpu.global_id();
+    return x[i] * gpu.cfg.gain + gpu.cfg.bias + gpu.lut[i] + gpu.offset;
+}
+
+@JitToGpu
+fun apply_injected_obj(gpu, x: f32[]) -> f32 {
+    var i = gpu.global_id();
+    print(gpu.obj.toString());
+    return x[i] * gpu.obj.gain + gpu.obj.bias;
+}
+
+fun main() {
+    print("=== Testing @JitToGpu ===");
+
+    var a = [1.0, 2.0, 3.0, 4.0];
+    var b = [10.0, 20.0, 30.0, 40.0];
+
+    // 1. Explicit CUDA launch syntax: <<<grid: G, block: B>>>
+    var c1 = vector_add<<<grid: 1, block: 256>>>(a, b);
+    print("c1[0]=" + toString(c1[0]) + " c1[3]=" + toString(c1[3]));
+
+    // 2. Implicit CPU-style call: auto grid/block
+    var c2 = vector_add(a, b);
+    print("c2[1]=" + toString(c2[1]) + " c2[2]=" + toString(c2[2]));
+
+    // 3. GPU-to-GPU @JitToGpu function call
+    var c3 = vector_fused<<<grid: 1, block: 64>>>(a, b);
+    print("c3[0]=" + toString(c3[0]) + " c3[3]=" + toString(c3[3]));
+
+    // 4. Batch Map return: trig_batch
+    var angles = [0.0, 1.5707963, 3.1415926];
+    var res = trig_batch(angles);
+    print("sin[0]=" + toString(res["sin"][0]) + " cos[0]=" + toString(res["cos"][0]) + " tan[0]=" + toString(res["tan"][0]));
+    print("sin[1]=" + toString(res["sin"][1]) + " cos[2]=" + toString(res["cos"][2]));
+
+    // 5. Loop + if/else inside GPU kernel
+    var c4 = loop_sum_gpu(a, 4);
+    print("loop_sum[1]=" + toString(c4[1]));
+
+    // 6. gpu.inject (scalar, array, Map, and class instance) in both JIT and VM modes
+    gpu.inject("offset", 5.0);
+    gpu.inject("lut", [100.0, 200.0, 300.0, 400.0]);
+    gpu.inject("cfg", { "gain": 2.0, "bias": 1.0 });
+    var c5 = apply_injected<<<grid: 1, block: 64>>>(a);
+    print("inj[0]=" + toString(c5[0]) + " inj[3]=" + toString(c5[3]));
+
+    var pObj = new GpuParams(3.0, 0.5);
+    gpu.inject("obj", pObj);
+    var c6 = apply_injected_obj(a);
+    print("injObj[0]=" + toString(c6[0]) + " injObj[2]=" + toString(c6[2]));
+
+    print("=== @JitToGpu Tests Done ===");
+}

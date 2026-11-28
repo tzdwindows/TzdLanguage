@@ -2,7 +2,7 @@
     "name": "tzdlang",
     "displayName": "TzdLang",
     "description": "现代化、高性能面向对象编程语言 TzdLang 官方插件，支持语法高亮、LSP代码补全、DAP可视化交互断点调试",
-    "version": "0.2.21",
+    "version": "0.3.0",
     "publisher": "tzdwindows7",
     "repository": {
         "type": "git",
@@ -48,6 +48,12 @@
                 "language": "tzdlang",
                 "scopeName": "source.tzdlang",
                 "path": "./syntaxes/tzdlang.tmLanguage.json"
+            }
+        ],
+        "snippets": [
+            {
+                "language": "tzdlang",
+                "path": "./snippets/tzdlang.json"
             }
         ],
         "breakpoints": [
@@ -103,6 +109,11 @@
                                 "type": "boolean",
                                 "description": "是否开启循环展开优化 (Loop Unrolling)。",
                                 "default": true
+                            },
+                            "gpuDebug": {
+                                "type": "boolean",
+                                "description": "是否开启 @JitToGpu GPU 核函数调试日志 (TZD_GPU_DEBUG=1)，输出 CUDA 源码、启动耗时与 CPU 回调详情。",
+                                "default": false
                             },
                             "args": {
                                 "type": "array",

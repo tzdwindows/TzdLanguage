@@ -1,0 +1,19 @@
+@JitToGpu
+fun gpu_print_demo(gpu, arr: f32[]) -> f32 {
+    var i = gpu.global_id();
+    var v = arr[i] * 2.0;
+    if (i == 0) {
+        print("GPU thread 0: v=", v);
+        print("GPU string+toString: i=" + toString(i) + " v=" + toString(v));
+        out("GPU out: ");
+        print(true, 42);
+        printf("GPU printf: i=%lld v=%.1f\n", i, (double)v);
+    }
+    return v;
+}
+
+fun main() {
+    var a = [1.5, 2.5, 3.5, 4.5];
+    var res = gpu_print_demo<<<grid: 1, block: 4>>>(a);
+    print("res[0]=" + toString(res[0]) + " res[3]=" + toString(res[3]));
+}

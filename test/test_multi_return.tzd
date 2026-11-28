@@ -1,0 +1,40 @@
+// CPU multi-return + destructuring (both `(a, b, c) = ...` and `var (x, y) = ...`)
+fun cpu_multi(x) {
+    ret (x + 1, x * 2, x * x);
+}
+
+fun cpu_pair(a, b) {
+    return (b, a);
+}
+
+// GPU __device__ helper multi-return + destructuring inside GPU kernel
+@JitToGpu
+fun gpu_swap_add(gpu, x, y) {
+    ret (y + 1.0, x + 2.0);
+}
+
+// GPU kernel multi-return unpacked on CPU
+@JitToGpu
+fun gpu_multi_kernel(gpu, a: f32[], b: f32[]) {
+    var i = gpu.global_id();
+    (u, v) = gpu_swap_add(a[i], b[i]);
+    ret (u + v, u - v, u * v);
+}
+
+fun main() {
+    (a, b, c) = cpu_multi(5);
+    print("cpu_multi: a=" + toString(a) + " b=" + toString(b) + " c=" + toString(c));
+
+    var (p, q) = cpu_pair(10, 20);
+    print("cpu_pair: p=" + toString(p) + " q=" + toString(q));
+
+    // Reassign existing variables
+    (a, b) = cpu_pair(100, 200);
+    print("reassign: a=" + toString(a) + " b=" + toString(b));
+
+    var arr1 = [1.0, 2.0, 3.0, 4.0];
+    var arr2 = [10.0, 20.0, 30.0, 40.0];
+    (sumArr, diffArr, prodArr) = gpu_multi_kernel<<<grid: 1, block: 4>>>(arr1, arr2);
+    print("gpu_multi[0]: sum=" + toString(sumArr[0]) + " diff=" + toString(diffArr[0]) + " prod=" + toString(prodArr[0]));
+    print("gpu_multi[3]: sum=" + toString(sumArr[3]) + " diff=" + toString(diffArr[3]) + " prod=" + toString(prodArr[3]));
+}

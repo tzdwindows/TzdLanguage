@@ -61,6 +61,7 @@
 #include "TzdJit.h"
 #include "TzdInterpreter.h"
 #include "../TzdDebugger.h"
+#include "../src/TzdGpuJit.h"
 
 #pragma comment(lib, "LLVMX86CodeGen.lib")
 #pragma comment(lib, "LLVMX86Desc.lib")
@@ -456,6 +457,8 @@ static bool isTreePureNumeric(antlr4::tree::ParseTree *tree, const std::string &
         return false;
     if (dynamic_cast<TzdLangParser::TryCatchStmtContext *>(tree))
         return false;
+    if (dynamic_cast<TzdLangParser::GpuLaunchExprContext *>(tree))
+        return false;
 
     if (auto call = dynamic_cast<TzdLangParser::CallExprContext *>(tree))
     {
@@ -514,6 +517,8 @@ static bool isExprNonDouble(antlr4::tree::ParseTree *tree, antlr4::tree::ParseTr
     if (dynamic_cast<TzdLangParser::NewExprContext *>(tree))
         return true;
     if (dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(tree))
+        return true;
+    if (dynamic_cast<TzdLangParser::TupleLiteralExprContext *>(tree))
         return true;
     if (dynamic_cast<TzdLangParser::MapLiteralExprContext *>(tree))
         return true;
@@ -668,6 +673,17 @@ static bool isExprNonDouble(antlr4::tree::ParseTree *tree, antlr4::tree::ParseTr
         {
             if (!node || isDeclNonDouble)
                 return;
+            if (auto tupDecl = dynamic_cast<TzdLangParser::TupleUnpackStmtContext *>(node))
+            {
+                for (auto *idNode : tupDecl->IDENTIFIER())
+                {
+                    if (idNode && idNode->getText() == text)
+                    {
+                        isDeclNonDouble = true;
+                        return;
+                    }
+                }
+            }
             if (auto varDecl = dynamic_cast<TzdLangParser::VariableDeclarationContext *>(node))
             {
                 if (varDecl->IDENTIFIER() && varDecl->IDENTIFIER()->getText() == text)
@@ -1430,6 +1446,20 @@ extern "C"
     }
 
     void *rt_tzd_call_method(void *objPtr, int32_t selector, const char *name, int argCount, TzdValue *args);
+
+    void *rt_gpu_launch(const char *funcName, double grid, double block, int argCount, TzdValue *args)
+    {
+        std::vector<TzdValue> vargs;
+        if (argCount > 0 && args)
+        {
+            vargs.assign(args, args + argCount);
+        }
+        TzdValue res = tzd_gpu::TzdGpuJitManager::getInstance().launch(
+            funcName ? funcName : "", vargs, (int64_t)grid, (int64_t)block, true);
+        TzdValue *out = g_JitPool.next();
+        *out = std::move(res);
+        return out;
+    }
 
     // Cached method frame string — avoids per-call string concatenation/heap allocation.
     static const std::string &getCachedMethodFrame(const std::string &fullName, const char *name,
@@ -6083,6 +6113,7 @@ void TzdCompiler::setupExternalFunctions()
     addFunc("rt_tzd_get_member", {m_ptrTy, m_int32Ty, m_ptrTy});
     addFunc("rt_tzd_store_member", {m_ptrTy, m_int32Ty, m_ptrTy, m_ptrTy}, m_voidTy);
     addFunc("rt_tzd_call_method", {m_ptrTy, m_int32Ty, m_ptrTy, m_int32Ty, m_ptrTy});
+    addFunc("rt_gpu_launch", {m_ptrTy, m_doubleTy, m_doubleTy, m_int32Ty, m_ptrTy});
     // F1: readonly on get_member enables LLVM CSE/LICM to eliminate
     // redundant field reads in loops (same obj+selector = same result)
     // Note: ReadOnly attr not supported on functions in this LLVM version;
@@ -6562,6 +6593,7 @@ void TzdJitEngine::registerRuntimeSymbols()
     bind("rt_store_member", (void *)&rt_store_member);
     bind("rt_tzd_store_member", (void *)&rt_tzd_store_member);
     bind("rt_tzd_call_method", (void *)&rt_tzd_call_method);
+    bind("rt_gpu_launch", (void *)&rt_gpu_launch);
     bind("rt_store_field_ptr", (void *)&rt_store_field_ptr);
     bind("rt_cast", (void *)&rt_cast);
     bind("rt_type_check", (void *)&rt_type_check);
@@ -6893,6 +6925,63 @@ std::any TzdCompiler::visitBlock(TzdLangParser::BlockContext *ctx)
 std::any TzdCompiler::visitVarDeclStmt(TzdLangParser::VarDeclStmtContext *ctx)
 {
     return visit(ctx->variableDeclaration());
+}
+
+std::any TzdCompiler::visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext *ctx)
+{
+    Value *rhsVal = std::any_cast<Value *>(visit(ctx->expression()));
+    Value *boxedRhs = boxToTzdValue(rhsVal);
+    Function *curF = m_builder.GetInsertBlock()->getParent();
+    bool isTopLevel = (curF && curF->getName() == "main_module_entry");
+    auto ids = ctx->IDENTIFIER();
+    for (size_t i = 0; i < ids.size(); ++i)
+    {
+        std::string name = ids[i]->getText();
+        Value *elemPtr = m_builder.CreateCall(
+            getRtFunc("rt_get_index_fast"),
+            {boxedRhs, ConstantFP::get(m_doubleTy, (double)i)});
+        if (m_nativeDoubleLocals.count(name) && !ctx->KW_VAR())
+        {
+            Value *dVal = m_builder.CreateCall(getRtFunc("rt_unbox_double"), {elemPtr});
+            m_builder.CreateStore(dVal, m_nativeDoubleLocals[name]);
+            if (isTopLevel)
+            {
+                Value *nameStr = m_builder.CreateGlobalStringPtr(name);
+                m_builder.CreateCall(getRtFunc("rt_store_var"), {nameStr, elemPtr});
+            }
+            continue;
+        }
+        m_declaredLocals.insert(name);
+        auto it = m_namedValues.find(name);
+        if (it != m_namedValues.end())
+        {
+            Value *destPtr = m_builder.CreateLoad(m_ptrTy, it->second, name + "_ptr");
+            m_builder.CreateCall(getRtFunc("rt_copy_value"), {destPtr, elemPtr});
+        }
+        else
+        {
+            Value *alloca = CreateEntryBlockAlloca(m_ptrTy, nullptr, name);
+            m_namedValues[name] = alloca;
+            BasicBlock *curBB = m_builder.GetInsertBlock();
+            BasicBlock &entryBB = curBB->getParent()->getEntryBlock();
+            Instruction *insertPt = &entryBB.front();
+            while (isa<AllocaInst>(insertPt))
+                insertPt = insertPt->getNextNode();
+            m_builder.SetInsertPoint(insertPt);
+            Value *nullVal = m_builder.CreateCall(getRtFunc("rt_create_null"));
+            Value *stableVal = m_builder.CreateCall(getRtFunc("rt_stabilize_value"), {nullVal});
+            m_builder.CreateStore(stableVal, alloca);
+            m_builder.SetInsertPoint(curBB);
+            Value *destPtr = m_builder.CreateLoad(m_ptrTy, alloca, name + "_ptr");
+            m_builder.CreateCall(getRtFunc("rt_copy_value"), {destPtr, elemPtr});
+        }
+        if (isTopLevel)
+        {
+            Value *nameStr = m_builder.CreateGlobalStringPtr(name);
+            m_builder.CreateCall(getRtFunc("rt_store_var"), {nameStr, elemPtr});
+        }
+    }
+    return std::any();
 }
 
 std::any TzdCompiler::visitVariableDeclaration(TzdLangParser::VariableDeclarationContext *decl)
@@ -7974,6 +8063,18 @@ static void collectDeclaredVariables(antlr4::tree::ParseTree *tree, std::set<std
 {
     if (!tree)
         return;
+    if (auto *tup = dynamic_cast<TzdLangParser::TupleUnpackStmtContext *>(tree))
+    {
+        for (auto *idNode : tup->IDENTIFIER())
+        {
+            if (idNode)
+            {
+                std::string vName = idNode->getText();
+                if (!vName.empty())
+                    vars.insert(vName);
+            }
+        }
+    }
     if (auto *decl = dynamic_cast<TzdLangParser::VariableDeclarationContext *>(tree))
     {
         if (decl->IDENTIFIER())
@@ -10748,6 +10849,18 @@ std::any TzdCompiler::visitArrayLiteralExpr(TzdLangParser::ArrayLiteralExprConte
     }
     return arr;
 }
+
+std::any TzdCompiler::visitTupleLiteralExpr(TzdLangParser::TupleLiteralExprContext *ctx)
+{
+    Value *arr = m_builder.CreateCall(getRtFunc("rt_create_array"));
+    for (auto e : ctx->expression())
+    {
+        Value *v = std::any_cast<Value *>(visit(e));
+        Value *boxedV = boxToTzdValue(v);
+        m_builder.CreateCall(getRtFunc("rt_array_push"), {arr, boxedV});
+    }
+    return arr;
+}
 std::any TzdCompiler::visitMapLiteralExpr(TzdLangParser::MapLiteralExprContext *ctx)
 {
     Value *mapVal = m_builder.CreateCall(getRtFunc("rt_create_map"));
@@ -12401,6 +12514,7 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
         for (int i = 0; i < argCount; ++i)
         {
             if (dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(exprs[i]) ||
+                dynamic_cast<TzdLangParser::TupleLiteralExprContext *>(exprs[i]) ||
                 dynamic_cast<TzdLangParser::MapLiteralExprContext *>(exprs[i]) ||
                 dynamic_cast<TzdLangParser::StringExprContext *>(exprs[i]) ||
                 dynamic_cast<TzdLangParser::NewExprContext *>(exprs[i]))
@@ -13023,4 +13137,68 @@ llvm::Value *TzdCompiler::boxDouble(llvm::Value *nativeVal)
     if (nativeVal->getType()->isPointerTy())
         return nativeVal;
     return m_builder.CreateCall(getRtFunc("rt_create_num"), {nativeVal});
+}
+
+std::any TzdCompiler::visitGpuLaunchExpr(TzdLangParser::GpuLaunchExprContext *ctx)
+{
+    std::string funcName = ctx->atom() ? ctx->atom()->getText() : "";
+    Value *funcNameStr = m_builder.CreateGlobalStringPtr(funcName);
+
+    TzdLangParser::ExpressionContext *gridExpr = nullptr;
+    TzdLangParser::ExpressionContext *blockExpr = nullptr;
+    if (auto *cfg = ctx->gpuLaunchConfig())
+    {
+        if (cfg->mapEntryList())
+        {
+            for (auto *entry : cfg->mapEntryList()->mapEntry())
+            {
+                std::string k = entry->mapKey()->getText();
+                if (k.size() >= 2 && (k.front() == '"' || k.front() == '\''))
+                    k = k.substr(1, k.size() - 2);
+                if (k == "grid" || k == "blocks")
+                    gridExpr = entry->expression();
+                else if (k == "block" || k == "threads")
+                    blockExpr = entry->expression();
+            }
+        }
+        else if (cfg->exprList())
+        {
+            const auto &exprs = cfg->exprList()->expression();
+            if (exprs.size() >= 1)
+                gridExpr = exprs[0];
+            if (exprs.size() >= 2)
+                blockExpr = exprs[1];
+        }
+    }
+
+    Value *gridVal = gridExpr ? inlineToDoubleFast(castAnyToValue(visit(gridExpr), "gpuLaunch.grid"))
+                              : ConstantFP::get(m_doubleTy, 0.0);
+    Value *blockVal = blockExpr ? inlineToDoubleFast(castAnyToValue(visit(blockExpr), "gpuLaunch.block"))
+                                : ConstantFP::get(m_doubleTy, 0.0);
+
+    std::vector<TzdLangParser::ExpressionContext *> argExprs;
+    if (ctx->exprList())
+    {
+        argExprs = ctx->exprList()->expression();
+    }
+    int argCount = (int)argExprs.size();
+    Value *argsArray = CreateEntryBlockAlloca(m_tzdValueTy, m_builder.getInt32(argCount > 0 ? argCount : 1), "gpu_args");
+    if (argCount > 0)
+    {
+        m_builder.CreateCall(getRtFunc("rt_init_tzd_value"), {argsArray, m_builder.getInt32(argCount)});
+        for (int i = 0; i < argCount; ++i)
+        {
+            Value *argRaw = castAnyToValue(visit(argExprs[i]), "gpuLaunch.arg");
+            Value *argPtr = m_builder.CreateGEP(m_tzdValueTy, argsArray, m_builder.getInt32(i));
+            m_builder.CreateCall(getRtFunc("rt_write_fast_ret"), {argPtr, boxToTzdValue(argRaw)});
+        }
+    }
+
+    Value *resPtr = m_builder.CreateCall(getRtFunc("rt_gpu_launch"),
+                                         {funcNameStr, gridVal, blockVal, m_builder.getInt32(argCount), argsArray});
+    if (argCount > 0)
+    {
+        m_builder.CreateCall(getRtFunc("rt_destruct_values"), {argsArray, m_builder.getInt32(argCount)});
+    }
+    return std::any((Value *)resPtr);
 }

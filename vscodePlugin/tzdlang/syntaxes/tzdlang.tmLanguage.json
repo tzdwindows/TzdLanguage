@@ -57,7 +57,7 @@
         },
         {
           "name": "constant.language.tzdlang",
-          "match": "\\b(true|false|null|super)\\b"
+          "match": "\\b(true|false|null|this|super)\\b"
         }
       ]
     },
@@ -65,7 +65,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.tzdlang",
-          "match": "\\b(int|float|double|long|char|byte|short|string|bool|void|ptr|pointer|hwnd|function|fn|any|object)\\b"
+          "match": "\\b(int|float|double|long|char|byte|short|string|bool|void|ptr|pointer|hwnd|function|fn|any|object|f32|f64|i32|i64|Map)\\b"
         }
       ]
     },
@@ -101,7 +101,7 @@
         },
         {
           "name": "keyword.operator.assignment.tzdlang",
-          "match": "(>>>=|>>=|<<=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|\\b=\\b)"
+          "match": "(\\*\\*=|>>>=|>>=|<<=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|\\b=\\b)"
         },
         {
           "name": "keyword.operator.comparison.tzdlang",
@@ -109,7 +109,7 @@
         },
         {
           "name": "keyword.operator.bitwise.tzdlang",
-          "match": "(>>>|>>|<<|&|\\||\\^|~)"
+          "match": "(<<<|>>>|>>|<<|&|\\||\\^|~)"
         },
         {
           "name": "keyword.operator.logical.tzdlang",

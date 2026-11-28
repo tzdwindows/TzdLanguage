@@ -6,6 +6,7 @@
 #include "TzdBytecode.h"
 #include "TzdJit.h"
 #include "TzdThreadManager.h"
+#include "../src/TzdGpuJit.h"
 #include <charconv>
 
 bool tzdStackNearOverflow()
@@ -4486,6 +4487,7 @@ void TzdInterpreter::loadScript(std::string code)
 
     loadedModules.push_back(mod);
     initNativeFunctions(); // 确保内建函数可用
+    tzd_gpu::TzdGpuJitManager::getInstance().preRegisterFromProgram(mod->tree);
 
     if (m_forceInterpreter || TzdDebugger::g_DebugActive)
     {
@@ -5917,6 +5919,18 @@ std::any TzdInterpreter::visitArrayLiteralExpr(TzdLangParser::ArrayLiteralExprCo
     return res;
 }
 
+std::any TzdInterpreter::visitTupleLiteralExpr(TzdLangParser::TupleLiteralExprContext *ctx)
+{
+    std::vector<TzdValue> elements;
+    auto exprs = ctx->expression();
+    elements.reserve(exprs.size());
+    for (size_t i = 0; i < exprs.size(); ++i)
+    {
+        elements.push_back(std::any_cast<TzdValue>(visit(exprs[i])));
+    }
+    return TzdValue(elements);
+}
+
 std::any TzdInterpreter::visitMapLiteralExpr(TzdLangParser::MapLiteralExprContext *ctx)
 {
     std::unordered_map<std::string, TzdValue> mapData;
@@ -6097,6 +6111,19 @@ void TzdInterpreter::jitAllFunctions()
 std::any TzdInterpreter::visitFunctionDeclaration(TzdLangParser::FunctionDeclarationContext *ctx)
 {
     std::string funcName = ctx->IDENTIFIER()->getText();
+
+    if (tzd_gpu::TzdGpuJitManager::isJitToGpuFunction(ctx))
+    {
+        tzd_gpu::TzdGpuJitManager::getInstance().compileFunction(funcName, true);
+        TzdValue gpuLauncher(
+            [funcName](const std::vector<TzdValue>& args) -> TzdValue {
+                return tzd_gpu::TzdGpuJitManager::getInstance().launch(funcName, args, 0, 0, false);
+            },
+            funcName);
+        scopes.back()[funcName] = gpuLauncher;
+        return gpuLauncher;
+    }
+
     std::string internalJitName = funcName + "_v" + std::to_string(m_funcVersion++);
 
     std::vector<std::string> params;
@@ -6453,6 +6480,50 @@ std::any TzdInterpreter::visitExprStmt(TzdLangParser::ExprStmtContext *ctx)
 std::any TzdInterpreter::visitVarDeclStmt(TzdLangParser::VarDeclStmtContext *ctx)
 {
     return visit(ctx->variableDeclaration());
+}
+
+std::any TzdInterpreter::visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext *ctx)
+{
+    TzdValue rhs = std::any_cast<TzdValue>(visit(ctx->expression()));
+    if (rhs.type != TzdValue::ARRAY)
+    {
+        throw TzdRuntimeException("解构赋值错误: 右侧返回值不是多值元组或数组", ctx->getStart());
+    }
+    auto ids = ctx->IDENTIFIER();
+    size_t rhsLen = rhs.isNativeDoubleArr ? rhs.nativeArr.size() : rhs.arrVal.size();
+    if (rhsLen < ids.size())
+    {
+        throw TzdRuntimeException("解构赋值错误: 期望至少 " + std::to_string(ids.size()) + " 个返回值，实际只有 " + std::to_string(rhsLen) + " 个", ctx->getStart());
+    }
+    bool forceNew = (ctx->KW_VAR() != nullptr);
+    for (size_t i = 0; i < ids.size(); ++i)
+    {
+        std::string varName = ids[i]->getText();
+        TzdValue elem = rhs.isNativeDoubleArr ? TzdValue(rhs.nativeArr[i]) : rhs.arrVal[i];
+        if (forceNew)
+        {
+            scopes.back()[varName] = elem;
+        }
+        else
+        {
+            bool assigned = false;
+            for (int si = (int)scopes.size() - 1; si >= 0; --si)
+            {
+                auto it = scopes[si].find(varName);
+                if (it != scopes[si].end())
+                {
+                    it->second = elem;
+                    assigned = true;
+                    break;
+                }
+            }
+            if (!assigned)
+            {
+                scopes.back()[varName] = elem;
+            }
+        }
+    }
+    return std::any();
 }
 
 std::any TzdInterpreter::visitVariableDeclaration(TzdLangParser::VariableDeclarationContext *decl)
@@ -9634,4 +9705,47 @@ TzdValue TzdInterpreter::executeFunction(const TzdValue &funcVal, const std::vec
     std::string actualType = (finalFunc.type >= 0 && finalFunc.type <= 19) ? typeNames[finalFunc.type] : "UNKNOWN";
 
     throw std::runtime_error("尝试调用一个非函数类型对象 (实际类型: " + actualType + ")");
+}
+
+std::any TzdInterpreter::visitGpuLaunchExpr(TzdLangParser::GpuLaunchExprContext *ctx)
+{
+    std::string funcName = ctx->atom() ? ctx->atom()->getText() : "";
+    int64_t grid = 0;
+    int64_t block = 0;
+
+    if (auto* cfg = ctx->gpuLaunchConfig())
+    {
+        if (cfg->mapEntryList())
+        {
+            for (auto* entry : cfg->mapEntryList()->mapEntry())
+            {
+                std::string k = entry->mapKey()->getText();
+                if (k.size() >= 2 && (k.front() == '"' || k.front() == '\''))
+                    k = k.substr(1, k.size() - 2);
+                TzdValue val = castAnyToTzdValue(visit(entry->expression()), "gpuLaunchConfig");
+                int64_t iv = getAsInt64Internal(val);
+                if (k == "grid" || k == "blocks") grid = iv;
+                else if (k == "block" || k == "threads") block = iv;
+            }
+        }
+        else if (cfg->exprList())
+        {
+            const auto& exprs = cfg->exprList()->expression();
+            if (exprs.size() >= 1)
+                grid = getAsInt64Internal(castAnyToTzdValue(visit(exprs[0]), "gpuLaunchConfig"));
+            if (exprs.size() >= 2)
+                block = getAsInt64Internal(castAnyToTzdValue(visit(exprs[1]), "gpuLaunchConfig"));
+        }
+    }
+
+    std::vector<TzdValue> args;
+    if (ctx->exprList())
+    {
+        for (auto* e : ctx->exprList()->expression())
+        {
+            args.push_back(castAnyToTzdValue(visit(e), "gpuLaunchArg"));
+        }
+    }
+
+    return tzd_gpu::TzdGpuJitManager::getInstance().launch(funcName, args, grid, block, true);
 }

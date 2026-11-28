@@ -35,6 +35,8 @@ public:
 
     virtual std::any visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmtContext *context) = 0;
 
+    virtual std::any visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext *context) = 0;
+
     virtual std::any visitVarDeclStmt(TzdLangParser::VarDeclStmtContext *context) = 0;
 
     virtual std::any visitImportStmt(TzdLangParser::ImportStmtContext *context) = 0;
@@ -171,6 +173,8 @@ public:
 
     virtual std::any visitSuperExpr(TzdLangParser::SuperExprContext *context) = 0;
 
+    virtual std::any visitGpuLaunchExpr(TzdLangParser::GpuLaunchExprContext *context) = 0;
+
     virtual std::any visitLambdaExpr(TzdLangParser::LambdaExprContext *context) = 0;
 
     virtual std::any visitNullExpr(TzdLangParser::NullExprContext *context) = 0;
@@ -182,6 +186,8 @@ public:
     virtual std::any visitMapLiteralExpr(TzdLangParser::MapLiteralExprContext *context) = 0;
 
     virtual std::any visitNewExpr(TzdLangParser::NewExprContext *context) = 0;
+
+    virtual std::any visitTupleLiteralExpr(TzdLangParser::TupleLiteralExprContext *context) = 0;
 
     virtual std::any visitCallExpr(TzdLangParser::CallExprContext *context) = 0;
 
@@ -202,6 +208,8 @@ public:
     virtual std::any visitMapEntry(TzdLangParser::MapEntryContext *context) = 0;
 
     virtual std::any visitMapKey(TzdLangParser::MapKeyContext *context) = 0;
+
+    virtual std::any visitGpuLaunchConfig(TzdLangParser::GpuLaunchConfigContext *context) = 0;
 
     virtual std::any visitTypeType(TzdLangParser::TypeTypeContext *context) = 0;
 
