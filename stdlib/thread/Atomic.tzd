@@ -3,6 +3,7 @@
  * 提供 AtomicInt 与 AtomicBool 线程安全原子读写与 CAS 操作
  */
 
+module thread.Atomic {
 class AtomicInt {
     var any id;
 
@@ -115,4 +116,6 @@ class AtomicBool {
             this.id = 0;
         }
     }
+}
+
 }

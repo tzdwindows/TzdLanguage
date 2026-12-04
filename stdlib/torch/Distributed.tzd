@@ -4,6 +4,7 @@
 
 import "torch/Module.tzd";
 
+module torch.Distributed {
 class DistributedProcessGroup {
     var string backend;
     var int rank;
@@ -220,4 +221,6 @@ class RPCContext {
     fun rpcAsync(target_worker, func_name, args) {
         return true;
     }
+}
+
 }

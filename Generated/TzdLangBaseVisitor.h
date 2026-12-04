@@ -31,6 +31,10 @@ public:
     return visitChildren(ctx);
   }
 
+  virtual std::any visitModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
   virtual std::any visitAnnotationDeclStmt(TzdLangParser::AnnotationDeclStmtContext *ctx) override {
     return visitChildren(ctx);
   }
@@ -204,6 +208,10 @@ public:
   }
 
   virtual std::any visitForEachInit(TzdLangParser::ForEachInitContext *ctx) override {
+    return visitChildren(ctx);
+  }
+
+  virtual std::any visitModuleDeclaration(TzdLangParser::ModuleDeclarationContext *ctx) override {
     return visitChildren(ctx);
   }
 

@@ -2,6 +2,7 @@
  * TzdLang 线程同步标准库 - CondVar 条件变量
  */
 
+module thread.CondVar {
 class CondVar {
     var any id;
 
@@ -35,4 +36,6 @@ class CondVar {
             this.id = 0;
         }
     }
+}
+
 }

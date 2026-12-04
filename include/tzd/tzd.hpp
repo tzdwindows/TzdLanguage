@@ -394,6 +394,23 @@ public:
     }
 };
 
+// =========================================================================
+// Script Execution Policy Wrapper (Zero-Overhead When Disabled)
+// =========================================================================
+class Policy {
+public:
+    static void reset(tzd_context_t* ctx = nullptr) { tzd_policy_reset(ctx); }
+    static void setEnabled(bool enabled, tzd_context_t* ctx = nullptr) { tzd_policy_set_enabled(ctx, enabled ? 1 : 0); }
+    static bool isEnabled(tzd_context_t* ctx = nullptr) { return tzd_policy_is_enabled(ctx) != 0; }
+    static void setFlags(uint64_t allowedFlags, tzd_context_t* ctx = nullptr) { tzd_policy_set_flags(ctx, allowedFlags); }
+    static uint64_t getFlags(tzd_context_t* ctx = nullptr) { return tzd_policy_get_flags(ctx); }
+    static void setFeature(uint64_t flag, bool allowed, tzd_context_t* ctx = nullptr) { tzd_policy_set_feature(ctx, flag, allowed ? 1 : 0); }
+    static void setAllowlistMode(bool allowlistOnly, tzd_context_t* ctx = nullptr) { tzd_policy_set_allowlist_mode(ctx, allowlistOnly ? 1 : 0); }
+    static void allowApi(const std::string& apiName, tzd_context_t* ctx = nullptr) { tzd_policy_allow_api(ctx, apiName.c_str()); }
+    static void blockApi(const std::string& apiName, tzd_context_t* ctx = nullptr) { tzd_policy_block_api(ctx, apiName.c_str()); }
+    static void clearApiRules(tzd_context_t* ctx = nullptr) { tzd_policy_clear_api_rules(ctx); }
+};
+
 } // namespace tzd
 
 #endif /* TZD_CPP_API_HPP */

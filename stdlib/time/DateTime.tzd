@@ -2,6 +2,7 @@
  * TzdLang 时间与日期标准库 - DateTime, TimeSpan, Stopwatch
  */
 
+module time.DateTime {
 class TimeSpan {
     var float totalMilliseconds;
     var float totalSeconds;
@@ -153,4 +154,6 @@ class Stopwatch {
     fun elapsedSec() {
         return this.elapsedMs() / 1000.0;
     }
+}
+
 }

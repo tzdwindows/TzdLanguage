@@ -2,6 +2,7 @@
  * TzdLang OpenGL 标准库 - 窗口与渲染循环
  */
 
+module gl.GLWindow {
 class GLWindow {
     var ptr handle;
     var string title;
@@ -99,4 +100,6 @@ class GLWindow {
         }
         this.close();
     }
+}
+
 }

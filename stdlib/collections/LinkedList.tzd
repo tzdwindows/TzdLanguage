@@ -2,6 +2,7 @@
  * TzdLang 集合标准库 - LinkedList 双向链表
  */
 
+module collections.LinkedList {
 class LinkedListNode {
     var ptr value;
     var ptr next;
@@ -112,4 +113,6 @@ class LinkedList {
         }
         return arr;
     }
+}
+
 }

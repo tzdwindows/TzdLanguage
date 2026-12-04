@@ -6,6 +6,7 @@
 
 import "math.Calculus";
 
+module math.Optimization {
 class Optimization {
 
     // =========================================================================
@@ -486,4 +487,6 @@ class Optimization {
 
         return { "point": simplex[0], "value": f(simplex[0]), "iterations": iter };
     }
+}
+
 }

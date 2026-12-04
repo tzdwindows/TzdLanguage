@@ -3,6 +3,7 @@
  * 支持代数运算 (加减乘除、乘方)、共轭、模长、辐角、极坐标与复变超越函数 (exp, log, sqrt, sin, cos, tan 等)
  */
 
+module math.Complex {
 class Complex {
     var float real;
     var float imag;
@@ -31,21 +32,21 @@ class Complex {
     }
 
     fun add(other) {
-        if (other != null && other.real != null && other.imag != null) {
+        if (other != null && (other in Complex)) {
             return new Complex(this.real + other.real, this.imag + other.imag);
         }
         return new Complex(this.real + valToDouble(other), this.imag);
     }
 
     fun sub(other) {
-        if (other != null && other.real != null && other.imag != null) {
+        if (other != null && (other in Complex)) {
             return new Complex(this.real - other.real, this.imag - other.imag);
         }
         return new Complex(this.real - valToDouble(other), this.imag);
     }
 
     fun mul(other) {
-        if (other != null && other.real != null && other.imag != null) {
+        if (other != null && (other in Complex)) {
             var a = this.real;
             var b = this.imag;
             var c = other.real;
@@ -57,7 +58,7 @@ class Complex {
     }
 
     fun div(other) {
-        if (other != null && other.real != null && other.imag != null) {
+        if (other != null && (other in Complex)) {
             var a = this.real;
             var b = this.imag;
             var c = other.real;
@@ -120,7 +121,7 @@ class Complex {
         }
         var lz = this.log();
         var p = null;
-        if (other != null && other.real != null && other.imag != null) {
+        if (other != null && (other in Complex)) {
             p = lz.mul(other);
         } else {
             p = lz.mul(valToDouble(other));
@@ -149,7 +150,7 @@ class Complex {
     }
 
     fun equals(other) {
-        if (other != null && other.real != null && other.imag != null) {
+        if (other != null && (other in Complex)) {
             return this.real == other.real && this.imag == other.imag;
         }
         return this.real == valToDouble(other) && this.imag == 0.0;
@@ -205,4 +206,6 @@ class Complex {
     static fun one() {
         return new Complex(1.0, 0.0);
     }
+}
+
 }

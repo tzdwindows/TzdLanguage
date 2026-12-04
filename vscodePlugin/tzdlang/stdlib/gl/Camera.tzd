@@ -2,6 +2,7 @@
  * TzdLang OpenGL 标准库 - 3D 摄像机控制器
  */
 
+module gl.Camera {
 class Camera {
     var float x;
     var float y;
@@ -50,4 +51,6 @@ class Camera {
         this.y = this.y + dy;
         this.z = this.z + dz;
     }
+}
+
 }

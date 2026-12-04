@@ -12,8 +12,8 @@ import urllib.request
 import urllib.parse
 import urllib.error
 
-TAG = "v0.3.0"
-RELEASE_NAME = "TzdTools v0.3.0 - @JitToGpu CUDA/NVRTC JIT 编译、GPU 调试断点、多返回值解构与 VS Code 智能感知全面升级"
+TAG = "v0.3.1"
+RELEASE_NAME = "TzdTools v0.3.1 - tzdpkg 包管理器、跨平台 Native FFI、Load_TzdNative 钩子、类方法重载与签名 JIT+ANTLR4 缓存"
 REPO_OWNER = "tzdwindows"
 REPO_NAME = "TzdLanguage"
 PROXY_CANDIDATES = [
@@ -85,14 +85,31 @@ except urllib.error.HTTPError as e:
     if e.code == 404:
         print(f"  -> Release {TAG} does not exist yet. Creating...")
         create_url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases"
-        body_text = """## 🚀 TzdTools v0.3.0 发布说明
+        body_text = """## 🚀 TzdTools v0.3.1 发布说明
 
 ### 💎 核心亮点
 
-1. **`@JitToGpu` CUDA/NVRTC GPU JIT 编译引擎**：
-   - 原生支持 `@JitToGpu` 注解，将 Tzd 函数实时编译为 CUDA PTX 并通过 `<<<grid: G, block: B>>>` 或自动调度在 GPU 上并行执行
-   - 支持 GPU 端调用其他 `@JitToGpu` 设备函数、`gpu.math.*` 数学库、循环与分支控制、批量 `Map` 返回
-   - 支持 `gpu.inject` 注入标量、数组、`Map` 与 `Class` 实例（基于延迟编译 `GpuDeferredCompileException` 与 `__TzdGpuInjCtx` 跨函数透传）
+1. **`tzdpkg` 包管理器与多 DLL 依赖体系 (`tzdpkg.exe`)**：
+   - 全新 `.tzdpkg` 包管理 CLI：`init [--native]`、`add-native`（支持一次添加多个 `.dll`/`.so`/`.dylib` 依赖）、`pack`（zlib + SHA-256 校验）、`install`（自动关联平台原生库并预热缓存）、`uninstall`、`list`、`info`、`cache`
+   - 支持 `tzdpkg.json` 跨平台原生库映射（`native.windows` / `native.linux` / `native.macos`）及模块内跨平台 `native fun` 属性（`dll_win` / `dll_linux` / `dll_macos` / `dll`）
+2. **`Load_TzdNative` 原生库初始化钩子（类比 Java `JNI_OnLoad`）**：
+   - 每次原生库首次加载到内存时自动扫描并执行 `Load_TzdNative(tzd_context_t* ctx, tzd_env_t env, void* reserved)`，开放完整 TNI 接口表与上下文注册能力
+3. **类方法按参数个数（Arity）重载与 `-> bool` JIT 精确装箱**：
+   - 支持同类内同名不同参方法（如 `query(sql)` 与 `query(sql, params)`）在解释器、字节码 VM 与 LLVM JIT PIC 下的精确派发与继承覆盖
+   - 修复类方法 `-> bool` 在 JIT 模式下的返回值类型装箱一致性
+4. **防篡改签名 `.tzdjit` 缓存、ANTLR4 解析跳过与标准库一键预热**：
+   - `.tzdjit` 缓存采用 HMAC-SHA256 + Windows DPAPI 密钥签名防篡改，支持命中缓存时直接跳过 ANTLR4 词法/语法分析
+   - 新增 `cache-stdlib` 命令与 `TzdProgressBar` 现代终端进度条组件，支持一键预热全部标准库
+5. **VS Code 官方插件 `tzdlang-0.3.1.vsix` 全面升级**：
+   - 内置 `tzdpkg` 管理面板、右键快捷新建模板 / 添加 DLL / 打包 / 安装、`cache-stdlib` 命令
+   - LSP 自动将 `tzd_packages/` 纳入 `import` 扫描与缓存范围
+
+### 📦 资产列表 (Release Assets)
+- `TzdTools_Setup_v0.3.1.exe`：包含全套 CUDA 12.6 运行库、LibTorch GPU 运行时、编译器与 `tzdpkg.exe` 的 Windows 完整安装包
+- `TzdTools_Setup_v0.3.1_CPU.exe`：轻量级 CPU 纯享版 Windows 安装包
+- `TzdSDK-v0.3.1-windows-x64.zip`：面向 C/C++ 及 Java 开发者的高性能 SDK（头文件、`tzd.lib`、`tzd.dll`、`tzd-java-sdk.jar`）
+- `tzdlang-0.3.1.vsix`：VS Code 官方语言扩展（语法高亮、LSP 智能感知、DAP 调试器、`tzdpkg` 集成）
+"""
    - 支持 `gpu.call_cpu`（基于无锁 Device-to-Host 队列异步回调宿主 CPU 函数）及设备端 `print` 输出
    - 严格 GPU 隔离与 CPU 风格异常堆栈：编译期拒绝非法 CPU 调用/对象方法，并输出带源行列号的 `TzdRuntimeException` 堆栈
    - 性能优化：`m_devPool` 显存池复用、`ScalarSlot[64]` 批量传参及 `thread_local` staging 缓冲区
@@ -143,23 +160,23 @@ existing_assets = {a["name"]: a for a in release.get("assets", [])}
 
 assets = [
     {
-        "name": "tzdlang-0.3.0.vsix",
-        "path": os.path.join(REPO_ROOT, "dist", "tzdlang-0.3.0.vsix"),
+        "name": "tzdlang-0.3.1.vsix",
+        "path": os.path.join(REPO_ROOT, "dist", "tzdlang-0.3.1.vsix"),
         "type": "application/octet-stream"
     },
     {
-        "name": "TzdSDK-v0.3.0-windows-x64.zip",
-        "path": os.path.join(REPO_ROOT, "dist", "TzdSDK-v0.3.0-windows-x64.zip"),
+        "name": "TzdSDK-v0.3.1-windows-x64.zip",
+        "path": os.path.join(REPO_ROOT, "dist", "TzdSDK-v0.3.1-windows-x64.zip"),
         "type": "application/zip"
     },
     {
-        "name": "TzdTools_Setup_v0.3.0.exe",
-        "path": os.path.join(REPO_ROOT, "dist", "TzdTools_Setup_v0.3.0.exe"),
+        "name": "TzdTools_Setup_v0.3.1.exe",
+        "path": os.path.join(REPO_ROOT, "dist", "TzdTools_Setup_v0.3.1.exe"),
         "type": "application/vnd.microsoft.portable-executable"
     },
     {
-        "name": "TzdTools_Setup_v0.3.0_CPU.exe",
-        "path": os.path.join(REPO_ROOT, "dist", "TzdTools_Setup_v0.3.0_CPU.exe"),
+        "name": "TzdTools_Setup_v0.3.1_CPU.exe",
+        "path": os.path.join(REPO_ROOT, "dist", "TzdTools_Setup_v0.3.1_CPU.exe"),
         "type": "application/vnd.microsoft.portable-executable"
     }
 ]

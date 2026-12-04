@@ -1,4 +1,4 @@
-// Generated from Grammar/TzdLang.g4 by ANTLR 4.13.1
+﻿// Generated from Grammar/TzdLang.g4 by ANTLR 4.13.1
 // jshint ignore: start
 import antlr4 from 'antlr4';
 
@@ -38,6 +38,15 @@ export default class TzdLangListener extends antlr4.tree.ParseTreeListener {
 
 	// Exit a parse tree produced by TzdLangParser#ClassDeclStmt.
 	exitClassDeclStmt(ctx) {
+	}
+
+
+	// Enter a parse tree produced by TzdLangParser#ModuleDeclStmt.
+	enterModuleDeclStmt(ctx) {
+	}
+
+	// Exit a parse tree produced by TzdLangParser#ModuleDeclStmt.
+	exitModuleDeclStmt(ctx) {
 	}
 
 
@@ -434,6 +443,15 @@ export default class TzdLangListener extends antlr4.tree.ParseTreeListener {
 
 	// Exit a parse tree produced by TzdLangParser#forEachInit.
 	exitForEachInit(ctx) {
+	}
+
+
+	// Enter a parse tree produced by TzdLangParser#moduleDeclaration.
+	enterModuleDeclaration(ctx) {
+	}
+
+	// Exit a parse tree produced by TzdLangParser#moduleDeclaration.
+	exitModuleDeclaration(ctx) {
 	}
 
 

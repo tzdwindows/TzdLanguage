@@ -73,6 +73,11 @@ TzdLang is an independently developed, high-performance object-oriented programm
     - Zero-overhead GPU breakpoints & `TZD_GPU_DEBUG=1` telemetry + pooled device buffers
     - Multi-return & tuple destructuring (`ret (a, b, c);` / `(a, b, c) = fn();`) across CPU & GPU
     - VS Code Extension **v0.3.0** (full 542+ native docs, IDEA-grade context/postfix completion, conditional/logpoint/GPU DAP debugging)
+14. [**`tzdpkg` Package Manager, Cross-Platform Native FFI & Signed JIT Cache**](Package-Manager-and-Native-FFI.md)
+    - `tzdpkg` CLI (`init`, `add-native` multi-DLL, `pack`, `install`, `cache`) & `tzdpkg.json` platform manifests
+    - Modular cross-platform `native fun` (`dll_win` / `dll_linux` / `dll_macos`) & `import "<pkg>" from <module>;`
+    - `Load_TzdNative(tzd_context_t*, tzd_env_t, void*)` JNI_OnLoad-style DLL initialization hook
+    - Class method arity overloading, `-> bool` JIT return boxing, HMAC-SHA256 + DPAPI signed `.tzdjit` cache, and `cache-stdlib`
 
 ---
 

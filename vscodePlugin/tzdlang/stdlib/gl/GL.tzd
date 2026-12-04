@@ -2,6 +2,7 @@
  * TzdLang OpenGL 标准库 - GL 常量与核心 API 封装
  */
 
+module gl.GL {
 class GL {
     // Buffer Bits
     const COLOR_BUFFER_BIT = 16384;      // 0x4000
@@ -156,4 +157,6 @@ class GL {
     static fun saveScreenshot(path) {
         return gl_save_screenshot(path);
     }
+}
+
 }

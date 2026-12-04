@@ -1,5 +1,6 @@
 import "core/Error.tzd";
 
+module core.DatabaseConnectionError {
 class DatabaseConnectionError extends Error {
     var string host;
     var int port;
@@ -26,4 +27,6 @@ class DatabaseConnectionError extends Error {
         }
         ret base + "\n  Database: " + this.host + ":" + this.port;
     }
+}
+
 }

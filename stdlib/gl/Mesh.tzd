@@ -2,6 +2,7 @@
  * TzdLang OpenGL 标准库 - 3D 几何体与网格绘制
  */
 
+module gl.Mesh {
 class Mesh {
     static fun cube(size) {
         var s = 1.0;
@@ -50,4 +51,6 @@ class Mesh {
         if (length != null) l = length;
         gl_draw_axes(l);
     }
+}
+
 }

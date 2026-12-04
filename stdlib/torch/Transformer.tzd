@@ -5,6 +5,7 @@
 import "torch/Module.tzd";
 import "torch/Init.tzd";
 
+module torch.Transformer {
 fun scaledDotProductAttention(query, key, value, mask, dropout_p, is_causal, scale) {
     var p = 0.0;
     if (dropout_p != null) { p = dropout_p; }
@@ -83,4 +84,6 @@ class FlashAttention extends Module {
         if (is_causal != null) { causal = is_causal; }
         return torch_scaled_dot_product_attention(q, k, v, mask, 0.0, causal, null);
     }
+}
+
 }

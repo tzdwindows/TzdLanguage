@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <string>
 #include <vector>
+#include <deque>
 #include <iostream>
 #include <cmath>
 #include <functional>
@@ -22,6 +23,7 @@
 #include <asmjit/asmjit.h>
 
 #include "antlr4-runtime.h"
+#include "TzdJitCache.h"
 #include "TzdLangLexer.h"
 #include "TzdLangParser.h"
 #include "TzdLangBaseVisitor.h"
@@ -392,7 +394,11 @@ struct TzdValue {
     TzdInstance* instanceVal = nullptr;
 
     std::vector<double, default_init_allocator<double>> nativeArr;  // Backing storage for unboxed double array (performance fast-path)
+    std::vector<TzdInstance*> fastInstArr; // Unboxed TzdInstance* shadow storage for homogeneous object arrays
     bool isNativeDoubleArr = false; // Flag indicating if current array is a specialized native double array
+    std::vector<std::vector<double>> soaCols; // AoS -> SoA shadow channels for compact numeric object arrays
+    std::vector<double*> soaPtrs;             // Channel base pointers soaPtrs[fieldIdx]
+    uint64_t soaDirtyMask = ~0ULL;            // Per-field dirty bitmask (1 = needs repack from fastInstArr)
 
     using NativeFuncType = std::function<TzdValue(const std::vector<TzdValue>&)>;
 
@@ -458,6 +464,9 @@ struct TzdValue {
         if (isNativeDoubleArr && !nativeArr.empty()) {
             fastBuf = nativeArr.data();
             fastLen = (int64_t)nativeArr.size();
+        } else if (type == ARRAY && !fastInstArr.empty()) {
+            fastBuf = reinterpret_cast<double*>(fastInstArr.data());
+            fastLen = (int64_t)fastInstArr.size();
         } else {
             fastBuf = nullptr;
             fastLen = 0;
@@ -597,6 +606,12 @@ struct JitValuePool {
 
     inline TzdValue* next() {
         if (storage.empty()) storage.resize(POOL_SIZE);
+        // Release older TENSOR slots (128 slots back) so large GPU/CPU tensors don't stay pinned for 4096 allocations and thrash VRAM.
+        TzdValue* staleTensor = &storage[(cursor + POOL_SIZE - 128) & (POOL_SIZE - 1)];
+        if (staleTensor->type == TzdValue::TENSOR && staleTensor->ptrVal) {
+            tzdPoolSlotReleaseInstance(staleTensor);
+            staleTensor->type = TzdValue::NONE;
+        }
         size_t next_cursor = (cursor + 1) & (POOL_SIZE - 1);
         TzdValue* v = &storage[cursor];
         cursor = next_cursor;
@@ -609,6 +624,9 @@ struct JitValuePool {
         v->sVal.clear();
         v->fastBuf = nullptr;
         v->fastLen = 0;
+        v->soaDirtyMask = ~0ULL;
+        v->soaPtrs.clear();
+        v->soaCols.clear();
         v->ptrVal = nullptr;
         v->type = TzdValue::NONE;
         return v;
@@ -630,6 +648,9 @@ struct JitValuePool {
             item.sVal.clear();
             item.fastBuf = nullptr;
             item.fastLen = 0;
+            item.soaDirtyMask = ~0ULL;
+            item.soaPtrs.clear();
+            item.soaCols.clear();
             item.ptrVal = nullptr;
             item.type = TzdValue::NONE;
         }
@@ -647,6 +668,7 @@ class TzdRuntimeException : public std::runtime_error {
 public:
     size_t line;
     size_t column;
+    std::string sourceFile;
     std::vector<std::string> stackTrace;
     TzdRuntimeException(const std::string& msg, antlr4::Token* token, std::vector<std::string> trace = {});
     TzdRuntimeException(const std::string& msg, size_t line = 0, size_t column = 0, std::vector<std::string> trace = {});
@@ -682,6 +704,7 @@ public:
 };
 
 class TzdJitEngine;
+#include "TzdJitCache.h"
 class TzdCompiler;
 
 // Forward declarations for bytecode VM (defined in TzdBytecode.h)
@@ -702,7 +725,11 @@ struct TzdCallFrame {
     TzdValue* thisPtr = nullptr;
     TzdValue* args = nullptr;
     int argCount = 0;
+    std::shared_ptr<std::unordered_map<std::string, TzdValue>> sharedClosure;
 };
+
+class TzdInterpreter;
+void tzd_invoke_native_onload(void* hLib, TzdInterpreter* interp);
 
 class TzdInterpreter : public TzdLangBaseVisitor {
 public:
@@ -712,12 +739,19 @@ public:
     std::unique_ptr<TzdCompiler> m_compiler;
     std::set<std::string> m_pendingJitFunctions;
     using FunctionRedefinedCallback = std::function<void(const std::string&, const TzdValue&, antlr4::ParserRuleContext*)>;
-    std::vector<std::unordered_map<std::string, TzdValue>> scopes;
+    std::deque<std::unordered_map<std::string, TzdValue>> scopes;
     bool m_isCompiling = false;
     bool m_inPhase1 = false;
     std::vector<ScriptModule*> loadedModules;
     std::string m_currentSource;
     std::set<std::string> m_importedFiles;
+    std::set<std::string> m_importedModuleKeys;
+    std::unordered_map<std::string, std::unordered_map<std::string, TzdValue>> m_moduleScopes;
+    std::string m_activeImportFilterModule;
+    bool m_suppressJitEmit = false;
+    bool m_forceCacheNextLoad = false;
+    bool m_isWorkerThread = false;
+    std::vector<const TzdClassDef *> m_activeClassStack;
 
     void emitFunctionRedefined(const std::string& name, const TzdValue& newVal, antlr4::ParserRuleContext* ctx) {
         for (auto& callback : redefinitionListeners) {
@@ -775,7 +809,10 @@ public:
 
     void prepareForScript();
     void jitAllFunctions();
-    void jitPendingModule();
+    void jitPendingModule(const std::string& cacheKey = "", const std::string& cacheSource = "", bool saveToCache = false, const TzdCachedModuleMeta* moduleMeta = nullptr);
+    TzdCachedModuleMeta buildCachedModuleMeta(TzdLangParser::ProgramContext* tree);
+    void applyCachedModuleMeta(const TzdCachedModuleMeta& meta);
+    void bindJitSymbol(const std::string& symbol, const std::string& userName, void* addr);
 
     virtual std::any visitFunctionDeclaration(TzdLangParser::FunctionDeclarationContext* ctx) override;
     virtual std::any visitReturnStmt(TzdLangParser::ReturnStmtContext* ctx) override;
@@ -854,12 +891,13 @@ public:
     virtual std::any visitBoolTrueExpr(TzdLangParser::BoolTrueExprContext* ctx) override;
     virtual std::any visitBoolFalseExpr(TzdLangParser::BoolFalseExprContext* ctx) override;
     virtual std::any visitImportStmt(TzdLangParser::ImportStmtContext* ctx) override;
+    virtual std::any visitModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext* ctx) override;
     virtual std::any visitPrintFunExpr(TzdLangParser::PrintFunExprContext* ctx) override;
 
     virtual std::any visitClassDeclaration(TzdLangParser::ClassDeclarationContext* ctx) override;
     void validateAnnotationUsage(TzdLangParser::AnnotationUsageContext* ctx);
     bool isTypeValid(const std::string& typeName);
-    bool checkParamValueType(const std::string& typeName, const TzdValue& val);
+    bool checkParamValueType(const std::string& typeName, const TzdValue& val, TzdValue* outConverted = nullptr);
     virtual std::any visitNewExpr(TzdLangParser::NewExprContext* ctx) override;
     virtual std::any visitMemberAccessExpr(TzdLangParser::MemberAccessExprContext* ctx) override;
     virtual std::any visitTypeCheckExpr(TzdLangParser::TypeCheckExprContext* ctx) override;
@@ -901,6 +939,7 @@ public:
     void clearJitError() {
         m_hasJitError = false;
         m_lastJitError.clear();
+        m_jitErrorFile.clear();
         m_callDepth = 0;
     }
 
@@ -912,15 +951,63 @@ public:
                 m_jitLine = line;
                 m_jitColumn = col;
             }
+            if (!m_jitFrameMetaStack.empty() && m_jitFrameMetaStack.back().file && m_jitFrameMetaStack.back().file[0] != '\0') {
+                m_jitErrorFile = m_jitFrameMetaStack.back().file;
+            } else {
+                m_jitErrorFile = !m_debugFileStack.empty() ? m_debugFileStack.back() : "";
+            }
             if (!trace.empty()) {
                 m_jitErrorTrace = trace;
+            } else if (!m_jitFrameMetaStack.empty()) {
+                std::vector<std::string> built;
+                for (int i = (int)m_jitFrameMetaStack.size() - 1; i >= 0; --i) {
+                    const auto& fm = m_jitFrameMetaStack[i];
+                    std::string fn = (fm.className && fm.className[0])
+                        ? (std::string(fm.className) + "." + (fm.funcName ? fm.funcName : ""))
+                        : (fm.funcName ? fm.funcName : "<jit>");
+                    size_t ln = (i == (int)m_jitFrameMetaStack.size() - 1)
+                        ? (m_jitLine > 0 ? m_jitLine : (size_t)fm.defLine)
+                        : (m_jitFrameMetaStack[i + 1].callSiteLine > 0 ? m_jitFrameMetaStack[i + 1].callSiteLine : (size_t)fm.defLine);
+                    std::string fpath = (fm.file && fm.file[0]) ? fm.file : "memory";
+                    built.push_back(fn + " (" + fpath + (ln > 0 ? ":" + std::to_string(ln) : "") + ") (JIT Compiled)");
+                }
+                for (int i = (int)m_callStackFrames.size() - 1; i >= 0; --i) {
+                    std::string frame = m_callStackFrames[i];
+                    if (i == (int)m_callStackFrames.size() - 1 && m_jitFrameMetaStack[0].callSiteLine > 0) {
+                        size_t lp = frame.find(") (");
+                        size_t cp = (lp != std::string::npos) ? frame.rfind(':', lp) : std::string::npos;
+                        if (cp != std::string::npos && lp != std::string::npos && cp < lp) {
+                            frame.replace(cp + 1, lp - cp - 1, std::to_string(m_jitFrameMetaStack[0].callSiteLine));
+                        }
+                    }
+                    built.push_back(std::move(frame));
+                }
+                m_jitErrorTrace = std::move(built);
             } else {
                 m_jitErrorTrace = m_callStackFrames;
+                if (!m_jitErrorTrace.empty() && m_jitLine > 0) {
+                    std::string& top = m_jitErrorTrace.back();
+                    size_t lp = top.find(") (");
+                    size_t cp = (lp != std::string::npos) ? top.rfind(':', lp) : std::string::npos;
+                    if (cp != std::string::npos && lp != std::string::npos && cp < lp) {
+                        top.replace(cp + 1, lp - cp - 1, std::to_string(m_jitLine));
+                    }
+                }
             }
         }
     }
 
+    struct JitFrameMeta {
+        const char* funcName = nullptr;
+        const char* className = nullptr;
+        const char* file = nullptr;
+        int defLine = 0;
+        size_t callSiteLine = 0;
+    };
+    std::vector<JitFrameMeta> m_jitFrameMetaStack;
+
     std::string m_lastJitError;
+    std::string m_jitErrorFile;
     bool m_hasJitError = false;
     size_t m_jitLine = 0;
     size_t m_jitColumn = 0;
@@ -1003,7 +1090,8 @@ private:
         const std::string& sourceFile,
         int line,
         std::shared_ptr<std::unordered_map<std::string, TzdValue>> closureScope = nullptr,
-        bool isVararg = false);
+        bool isVararg = false,
+        const std::string& declaringClass = "");
 
     // Resolve (and cache) the TzdSelector + member name for a member-access
     // AST site. The cache is keyed by the AST node pointer and is stable for

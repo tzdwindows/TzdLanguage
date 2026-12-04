@@ -49,3 +49,5 @@ import "math.Polynomial";
 import "math.Calculus";
 import "math.SpecialFunctions";
 import "math.Optimization";
+
+module All {}

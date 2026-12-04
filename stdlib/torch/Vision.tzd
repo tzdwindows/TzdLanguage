@@ -4,6 +4,7 @@
 
 import "torch/Module.tzd";
 
+module torch.Vision {
 fun nms(boxes, scores, iou_threshold) {
     var thresh = 0.5;
     if (iou_threshold != null) { thresh = iou_threshold; }
@@ -68,4 +69,6 @@ class RoIAlign extends Module {
     fun forward(features, rois) {
         return roiAlign(features, rois, this.out_h, this.out_w, this.spatial_scale);
     }
+}
+
 }

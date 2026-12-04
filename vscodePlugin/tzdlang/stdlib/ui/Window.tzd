@@ -3,6 +3,7 @@ import "ui/Control.tzd";
 /**
  * TzdLang UI 标准库 - 原生桌面窗口与控件布局
  */
+module ui.Window {
 class Window {
     var ptr handle;
     var string title;
@@ -174,6 +175,16 @@ class Window {
         return this;
     }
 
+    fun maximize() {
+        ui_maximize_window(this.handle);
+        return this;
+    }
+
+    fun restore() {
+        ui_restore_window(this.handle);
+        return this;
+    }
+
     fun hide() {
         ui_show_window(this.handle, false);
         return this;
@@ -202,4 +213,6 @@ class Window {
     fun run() {
         ui_run_loop(this.handle);
     }
+}
+
 }

@@ -52,6 +52,26 @@
           "match": "\\b(var|const|let|static|abstract|enum|class|extends|fun|native|import|new)\\b"
         },
         {
+          "match": "\\b(module)\\s+([A-Za-z_][A-Za-z0-9_.]*)(?=\\s*\\{)",
+          "captures": {
+            "1": { "name": "keyword.other.declaration.tzdlang" },
+            "2": { "name": "entity.name.type.module.tzdlang" }
+          }
+        },
+        {
+          "match": "(?<=import\\s+[\"'][^\"']+[\"']\\s+)(from)\\b",
+          "captures": {
+            "1": { "name": "keyword.control.import.from.tzdlang" }
+          }
+        },
+        {
+          "match": "(?<=import\\s+[\"'][^\"']+[\"'](?:\\s+from\\s+[A-Za-z_][A-Za-z0-9_.]*)?\\s+)(to)\\s+(cache)\\b",
+          "captures": {
+            "1": { "name": "keyword.control.import.to.tzdlang" },
+            "2": { "name": "keyword.other.special.tzdlang" }
+          }
+        },
+        {
           "name": "keyword.other.special.tzdlang",
           "match": "\\b(print|printf|out)\\b"
         },

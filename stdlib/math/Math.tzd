@@ -3,6 +3,7 @@
  * 提供标准数学常数、代数、三角/反三角、双曲、指数对数、组合排列与取整插值工具
  */
 
+module math.Math {
 class Math {
     const PI = 3.14159265358979323846;
     const E = 2.71828182845904523536;
@@ -206,4 +207,6 @@ class Math {
     static fun randomInt(lo, hi) {
         return randomInt(lo, hi);
     }
+}
+
 }

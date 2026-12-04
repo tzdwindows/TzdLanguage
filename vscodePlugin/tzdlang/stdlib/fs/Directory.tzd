@@ -2,6 +2,7 @@
  * TzdLang 文件系统标准库 - Directory 目录操作
  */
 
+module fs.Directory {
 class Directory {
     static fun create(path) {
         return makeDir(path);
@@ -26,4 +27,6 @@ class Directory {
     static fun setCurrent(path) {
         return changeDir(path);
     }
+}
+
 }

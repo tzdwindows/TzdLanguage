@@ -2,6 +2,7 @@
  * TzdLang 网络标准库 - TCP / UDP Socket 通信
  */
 
+module net.Socket {
 class TcpClient {
     var int handle;
     var string host;
@@ -156,4 +157,6 @@ class UdpSocket {
             this.handle = -1;
         }
     }
+}
+
 }

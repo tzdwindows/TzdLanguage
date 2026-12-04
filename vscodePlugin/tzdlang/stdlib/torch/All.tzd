@@ -31,3 +31,5 @@ import "torch/Data.tzd";         // 15. Dataset & DataLoader
 import "torch/Profiler.tzd";     // 15. Performance Profiler
 import "torch/SummaryWriter.tzd";// 15. TensorBoard Integration
 import "torch/RNG.tzd";          // 15. RNG State Management
+
+module torch.All {}

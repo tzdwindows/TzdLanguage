@@ -2,6 +2,7 @@
  * TzdLang 集合标准库 - Stack 后进先出栈
  */
 
+module collections.Stack {
 class Stack {
     var ptr items;
 
@@ -41,4 +42,6 @@ class Stack {
     fun toArray() {
         return this.items;
     }
+}
+
 }

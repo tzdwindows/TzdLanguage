@@ -2,6 +2,7 @@
  * TzdLang 文件系统标准库 - Path 路径操作
  */
 
+module fs.Path {
 class Path {
     static fun join2(p1, p2) {
         if (p1 == null || p1 == "") return p2;
@@ -73,4 +74,6 @@ class Path {
         if (c0 == "/" || c0 == "\\") return true;
         return false;
     }
+}
+
 }

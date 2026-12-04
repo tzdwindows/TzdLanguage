@@ -2,6 +2,7 @@
 // Data.tzd - Dataset and DataLoader Pipeline (Category 15)
 // ============================================================================
 
+module torch.Data {
 class Dataset {
     Dataset() {}
 
@@ -88,4 +89,6 @@ class DataLoader {
         }
         return batch_tensors;
     }
+}
+
 }

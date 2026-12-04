@@ -40,6 +40,7 @@
   - **Official Java Language Bindings**: High-level `com.tzd.TzdLanguage` JNI bridge and `com.tzd.TzdContext` (`AutoCloseable`) for seamless JVM embedding.
   - **Thread Management & Deadlock Detection**: Comprehensive thread monitoring, stack trace dumping, and automated deadlock cycle analysis.
 - 📦 **Structured Distribution Packaging (`dist/`)**: Automatic post-build packager organizing outputs into clean `bin/`, `include/`, `lib/`, `licenses/`, and `libs/` directories.
+- 📦 **`tzdpkg` Package Manager & Cross-Platform Native FFI**: Dedicated `.tzdpkg` package manager (`init`, `add-native` multi-DLL, `pack`, `install`, `cache`), modular `native fun` (`dll_win`/`dll_linux`/`dll_macos`), `Load_TzdNative` initialization hook, class method arity overloading, `cache-stdlib`, and HMAC-SHA256 + DPAPI signed `.tzdjit` caches with ANTLR4-bypass loading (see [Wiki](wiki/Package-Manager-and-Native-FFI.md)).
 - 📦 **Dual Build Systems**: Native Visual Studio project (`.sln` / `.vcxproj`) and standalone cross-platform `CMakeLists.txt`.
 
 ---

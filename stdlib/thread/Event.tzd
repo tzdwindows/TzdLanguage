@@ -3,6 +3,7 @@
  * 支持手动复位 (manualReset) 与自动复位事件
  */
 
+module thread.Event {
 class Event {
     var any id;
 
@@ -40,4 +41,6 @@ class Event {
             this.id = 0;
         }
     }
+}
+
 }

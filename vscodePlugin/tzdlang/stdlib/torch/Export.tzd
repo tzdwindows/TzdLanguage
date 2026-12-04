@@ -4,6 +4,7 @@
 
 import "torch/Module.tzd";
 
+module torch.Export {
 fun exportONNX(model, example_inputs, filepath) {
     // Run forward pass once to verify topology
     var res = model.forward(example_inputs);
@@ -50,4 +51,6 @@ class QuantizationAwareTraining extends Module {
     fun forward(x) {
         return this.module.forward(x);
     }
+}
+
 }

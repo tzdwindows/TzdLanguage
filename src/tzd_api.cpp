@@ -17,8 +17,10 @@
 #include "Generated/TzdPyTorch.h"
 #include "TzdCommandSystem.h"
 #include "TzdExeCompiler.h"
+#include "TzdJitCache.h"
 #include "TzdDynamicCompressor.h"
 #include "src/TzdGpuJit.h"
+#include "src/TzdPolicy.h"
 #include <colunwind/colunwind.h>
 
 #include <iostream>
@@ -50,10 +52,12 @@ static thread_local tzd_context_t* tl_current_context = nullptr;
 
 struct tzd_context {
     std::unique_ptr<TzdInterpreter> interp;
+    bool ownsInterp = true;
     std::string lastError;
     std::string lastResult;
     tzd_compression_listener_t compressionListener = nullptr;
     void* compressionUserData = nullptr;
+    tzd_policy::ExecutionPolicy policy;
 
     tzd_context() {
         interp = std::make_unique<TzdInterpreter>();
@@ -62,6 +66,26 @@ struct tzd_context {
         for (const auto& p : g_globalIncludePaths) {
             interp->addIncludePath(p);
         }
+    }
+
+    explicit tzd_context(TzdInterpreter* external) : ownsInterp(false) {
+        interp.reset(external);
+    }
+
+    ~tzd_context() {
+        if (!ownsInterp) {
+            interp.release();
+        }
+    }
+};
+
+struct TzdCurrentContextGuard {
+    tzd_context_t* prev;
+    explicit TzdCurrentContextGuard(tzd_context_t* ctx) : prev(tl_current_context) {
+        if (ctx) tl_current_context = ctx;
+    }
+    ~TzdCurrentContextGuard() {
+        tl_current_context = prev;
     }
 };
 
@@ -254,6 +278,8 @@ TZD_API int tzd_run_file(const char* filepath) {
         return TZD_ERR_INVALID_ARG;
     }
     try {
+        tzd_policy::PolicyContextGuard polGuard(&tzd_policy::globalPolicy());
+        tzd_policy::ScriptExecGuard execGuard;
         TzdInterpreter interp;
         interp.m_noJit = !g_globalJitEnabled;
         for (const auto& p : g_globalIncludePaths) {
@@ -287,6 +313,8 @@ TZD_API int tzd_run_string(const char* code) {
         return TZD_ERR_INVALID_ARG;
     }
     try {
+        tzd_policy::PolicyContextGuard polGuard(&tzd_policy::globalPolicy());
+        tzd_policy::ScriptExecGuard execGuard;
         TzdInterpreter interp;
         interp.m_noJit = !g_globalJitEnabled;
         for (const auto& p : g_globalIncludePaths) {
@@ -374,6 +402,8 @@ TZD_API int tzd_compile_bytecode_file(const char* src_path, const char* out_bc_p
 TZD_API int tzd_execute_bytecode_file(const char* bc_path) {
     if (!bc_path) return TZD_ERR_INVALID_ARG;
     try {
+        tzd_policy::PolicyContextGuard polGuard(&tzd_policy::globalPolicy());
+        tzd_policy::ScriptExecGuard execGuard;
         TzdInterpreter interp;
         if (interp.executeBytecodeFile(bc_path)) {
             return TZD_OK;
@@ -432,6 +462,9 @@ TZD_API int tzd_eval_string(tzd_context_t* ctx, const char* code,
     try {
         ctx->lastError.clear();
         ctx->lastResult.clear();
+        TzdCurrentContextGuard ctxGuard(ctx);
+        tzd_policy::PolicyContextGuard polGuard(&ctx->policy);
+        tzd_policy::ScriptExecGuard execGuard;
 
         std::string scriptCode(code);
         // Automatically append semicolon if single statement without semicolon
@@ -478,6 +511,9 @@ TZD_API int tzd_eval_file(tzd_context_t* ctx, const char* filepath) {
     }
     try {
         ctx->lastError.clear();
+        TzdCurrentContextGuard ctxGuard(ctx);
+        tzd_policy::PolicyContextGuard polGuard(&ctx->policy);
+        tzd_policy::ScriptExecGuard execGuard;
         ctx->interp->loadScriptFromFile(filepath);
         return TZD_OK;
     }
@@ -509,6 +545,9 @@ TZD_API int tzd_call_function(tzd_context_t* ctx, const char* func_name,
 
     try {
         ctx->lastError.clear();
+        TzdCurrentContextGuard ctxGuard(ctx);
+        tzd_policy::PolicyContextGuard polGuard(&ctx->policy);
+        tzd_policy::ScriptExecGuard execGuard;
         TzdValue funcVal = ctx->interp->scopes[0][func_name];
         std::vector<TzdValue> args;
         for (int i = 0; i < argc; ++i) {
@@ -1796,6 +1835,45 @@ TZD_API tzd_env_t tzd_get_env(tzd_context_t* ctx) {
     return &g_tni_interface;
 }
 
+void tzd_invoke_native_onload(void* hLib, TzdInterpreter* interp) {
+    if (!hLib) return;
+    static std::mutex s_initMutex;
+    static std::unordered_set<void*> s_initializedLibs;
+    {
+        std::lock_guard<std::mutex> lock(s_initMutex);
+        if (s_initializedLibs.count(hLib)) {
+            return;
+        }
+        s_initializedLibs.insert(hLib);
+    }
+
+#ifdef _WIN32
+    auto fn = reinterpret_cast<tzd_native_onload_fn>(
+        GetProcAddress(static_cast<HMODULE>(hLib), "Load_TzdNative"));
+#else
+    auto fn = reinterpret_cast<tzd_native_onload_fn>(
+        dlsym(hLib, "Load_TzdNative"));
+#endif
+    if (!fn) return;
+
+    tzd_context_t* ctx = tl_current_context;
+    if (!ctx || (interp && ctx->interp.get() != interp)) {
+        static thread_local std::unordered_map<TzdInterpreter*, std::unique_ptr<tzd_context>> tl_wrappers;
+        auto& holder = tl_wrappers[interp];
+        if (!holder) {
+            holder = std::make_unique<tzd_context>(interp);
+        }
+        ctx = holder.get();
+    }
+
+    TzdCurrentContextGuard ctxGuard(ctx);
+    tzd_env_t env = tzd_get_env(ctx);
+    int rc = fn(ctx, env, nullptr);
+    if (rc < 0) {
+        throw std::runtime_error("Load_TzdNative 初始化失败 (错误码 " + std::to_string(rc) + ")");
+    }
+}
+
 // =========================================================================
 // 9. Java Native Interface (JNI) Exports for com.tzd.TzdLanguage
 // =========================================================================
@@ -2428,4 +2506,130 @@ TZD_API int tzd_gpu_clear_pool(void) {
 TZD_API int tzd_gpu_reset(void) {
     tzd_gpu::TzdGpuJitManager::getInstance().reset();
     return TZD_OK;
+}
+
+// =========================================================================
+// 11. Script Execution Policy API Implementation
+// =========================================================================
+static tzd_policy::ExecutionPolicy* resolvePolicyTarget(tzd_context_t* ctx) {
+    return ctx ? &ctx->policy : &tzd_policy::globalPolicy();
+}
+
+TZD_API void tzd_policy_reset(tzd_context_t* ctx) {
+    resolvePolicyTarget(ctx)->reset();
+}
+
+TZD_API void tzd_policy_set_enabled(tzd_context_t* ctx, int enabled) {
+    resolvePolicyTarget(ctx)->active = (enabled != 0);
+}
+
+TZD_API int tzd_policy_is_enabled(tzd_context_t* ctx) {
+    return resolvePolicyTarget(ctx)->active ? 1 : 0;
+}
+
+TZD_API void tzd_policy_set_flags(tzd_context_t* ctx, uint64_t allowed_flags) {
+    auto* p = resolvePolicyTarget(ctx);
+    p->allowedFlags = allowed_flags;
+    p->active = true;
+}
+
+TZD_API uint64_t tzd_policy_get_flags(tzd_context_t* ctx) {
+    return resolvePolicyTarget(ctx)->allowedFlags;
+}
+
+TZD_API void tzd_policy_set_feature(tzd_context_t* ctx, uint64_t flag, int allowed) {
+    auto* p = resolvePolicyTarget(ctx);
+    if (allowed) p->allowedFlags |= flag;
+    else p->allowedFlags &= ~flag;
+    p->active = true;
+}
+
+TZD_API void tzd_policy_set_allowlist_mode(tzd_context_t* ctx, int allowlist_only) {
+    auto* p = resolvePolicyTarget(ctx);
+    p->allowlistMode = (allowlist_only != 0);
+    p->active = true;
+}
+
+TZD_API void tzd_policy_allow_api(tzd_context_t* ctx, const char* api_name) {
+    if (!api_name || !*api_name) return;
+    auto* p = resolvePolicyTarget(ctx);
+    p->allowedApis.insert(api_name);
+    p->blockedApis.erase(api_name);
+    p->active = true;
+}
+
+TZD_API void tzd_policy_block_api(tzd_context_t* ctx, const char* api_name) {
+    if (!api_name || !*api_name) return;
+    auto* p = resolvePolicyTarget(ctx);
+    p->blockedApis.insert(api_name);
+    p->allowedApis.erase(api_name);
+    p->active = true;
+}
+
+TZD_API void tzd_policy_clear_api_rules(tzd_context_t* ctx) {
+    auto* p = resolvePolicyTarget(ctx);
+    p->allowedApis.clear();
+    p->blockedApis.clear();
+    p->allowlistMode = false;
+}
+
+TZD_API void tzd_jit_cache_set_enabled(int enabled) {
+    TzdJitCache::getInstance().setEnabled(enabled != 0);
+}
+
+TZD_API int tzd_jit_cache_is_enabled(void) {
+    return TzdJitCache::getInstance().isEnabled() ? 1 : 0;
+}
+
+TZD_API void tzd_jit_cache_set_default_stdlib(int enabled) {
+    TzdJitCache::getInstance().setDefaultStdlibCache(enabled != 0);
+}
+
+TZD_API int tzd_jit_cache_is_default_stdlib(void) {
+    return TzdJitCache::getInstance().isDefaultStdlibCache() ? 1 : 0;
+}
+
+TZD_API void tzd_jit_cache_set_dir(const char* dir) {
+    if (dir) TzdJitCache::getInstance().setCacheDir(dir);
+}
+
+TZD_API const char* tzd_jit_cache_get_dir(void) {
+    static thread_local std::string cachedDir;
+    cachedDir = TzdJitCache::getInstance().getCacheDir();
+    return cachedDir.c_str();
+}
+
+TZD_API int tzd_jit_cache_clear(void) {
+    return TzdJitCache::getInstance().clearCache() ? 1 : 0;
+}
+
+TZD_API int tzd_import_module(tzd_context_t* ctx, const char* file_path, const char* module_name, int use_cache) {
+    if (!ctx || !file_path) return -1;
+    TzdInterpreter* interp = reinterpret_cast<TzdInterpreter*>(ctx);
+    try {
+        std::string resolved = interp->resolveImportPath(file_path);
+        if (resolved.empty()) resolved = file_path;
+        std::string savedFilter = interp->m_activeImportFilterModule;
+        bool savedForceCache = interp->m_forceCacheNextLoad;
+        interp->m_activeImportFilterModule = module_name ? module_name : "";
+        interp->m_forceCacheNextLoad = (use_cache != 0);
+        try {
+            interp->loadScriptFromFile(resolved);
+        } catch (...) {
+            interp->m_activeImportFilterModule = savedFilter;
+            interp->m_forceCacheNextLoad = savedForceCache;
+            return -1;
+        }
+        interp->m_activeImportFilterModule = savedFilter;
+        interp->m_forceCacheNextLoad = savedForceCache;
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+TZD_API int tzd_module_is_loaded(tzd_context_t* ctx, const char* module_name) {
+    if (!ctx || !module_name) return 0;
+    TzdInterpreter* interp = reinterpret_cast<TzdInterpreter*>(ctx);
+    return interp->m_moduleScopes.count(module_name) > 0 ? 1 : 0;
 }

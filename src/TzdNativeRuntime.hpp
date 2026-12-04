@@ -51,6 +51,10 @@
 #include <torch/torch.h>
 #include <ATen/ATen.h>
 #endif
+#ifdef WITH_CUDA
+#include <cuda_runtime.h>
+#include <cuda.h>
+#endif
 
 namespace tzd_rt {
 
@@ -267,6 +271,20 @@ struct TzdVal {
     TzdVal& operator-=(const TzdVal& o) { *this = *this - o; return *this; }
     TzdVal& operator*=(const TzdVal& o) { *this = *this * o; return *this; }
     TzdVal& operator/=(const TzdVal& o) { *this = *this / o; return *this; }
+    TzdVal& operator%=(const TzdVal& o) { *this = *this % o; return *this; }
+    TzdVal& operator&=(const TzdVal& o) { *this = *this & o; return *this; }
+    TzdVal& operator|=(const TzdVal& o) { *this = *this | o; return *this; }
+    TzdVal& operator^=(const TzdVal& o) { *this = *this ^ o; return *this; }
+    TzdVal& operator<<=(const TzdVal& o) { *this = *this << o; return *this; }
+    TzdVal& operator>>=(const TzdVal& o) { *this = *this >> o; return *this; }
+
+    // Bitwise & shift operators
+    TzdVal operator&(const TzdVal& o) const { return TzdVal(as_int() & o.as_int()); }
+    TzdVal operator|(const TzdVal& o) const { return TzdVal(as_int() | o.as_int()); }
+    TzdVal operator^(const TzdVal& o) const { return TzdVal(as_int() ^ o.as_int()); }
+    TzdVal operator~() const { return TzdVal(~as_int()); }
+    TzdVal operator<<(const TzdVal& o) const { return TzdVal(as_int() << (o.as_int() & 63)); }
+    TzdVal operator>>(const TzdVal& o) const { return TzdVal(as_int() >> (o.as_int() & 63)); }
 
     // Pre/Post inc/dec
     TzdVal& operator++() { *this = *this + TzdVal(1); return *this; }
@@ -409,10 +427,300 @@ inline TzdVal tzd_builtin_GOLDEN_RATIO(const std::vector<TzdVal>& = {}) { return
 inline TzdVal tzd_builtin_EPSILON(const std::vector<TzdVal>& = {}) { return EPSILON; }
 inline TzdVal tzd_builtin_SQRT2(const std::vector<TzdVal>& = {}) { return SQRT2; }
 
+inline TzdVal tzd_ushr(const TzdVal& a, const TzdVal& b) {
+    uint64_t ua = static_cast<uint64_t>(a.as_int());
+    return TzdVal(static_cast<int64_t>(ua >> (b.as_int() & 63)));
+}
+
+// ── Native System Modules for AOT (Hardware, Benchmark, Encoding, ByteBuffer) ──
+inline TzdVal tzd_mod_Benchmark_call(const std::string& method, const std::vector<TzdVal>& args) {
+    using namespace std::chrono;
+    if (method == "nanoTime") {
+        auto ns = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+        return TzdVal((int64_t)ns);
+    }
+    if (method == "microTime") {
+        auto us = duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+        return TzdVal((int64_t)us);
+    }
+    if (method == "millis" || method == "milliTime") {
+        auto ms = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        return TzdVal((int64_t)ms);
+    }
+    if (method == "measure" && !args.empty()) {
+        int64_t iters = args.size() > 1 ? std::max<int64_t>(1, args[1].as_int()) : 1;
+        auto fn = args[0];
+        auto t0 = steady_clock::now();
+        std::vector<TzdVal> emptyArgs;
+        for (int64_t i = 0; i < iters; ++i) fn(emptyArgs);
+        auto t1 = steady_clock::now();
+        double ms = duration<double, std::milli>(t1 - t0).count();
+        return TzdVal(ms);
+    }
+    return TzdVal();
+}
+
+inline TzdVal tzd_mod_Hardware_call(const std::string& method, const std::vector<TzdVal>&) {
+    if (method == "logicalCores" || method == "cpuCores") {
+        return TzdVal((int64_t)std::thread::hardware_concurrency());
+    }
+    if (method == "physicalCores") {
+        unsigned int c = std::thread::hardware_concurrency();
+        return TzdVal((int64_t)(c > 1 ? c / 2 : 1));
+    }
+    if (method == "cpuBrand") {
+        int cpuInfo[4] = {0};
+        char brand[49] = {0};
+        __cpuid(cpuInfo, 0x80000002); memcpy(brand, cpuInfo, 16);
+        __cpuid(cpuInfo, 0x80000003); memcpy(brand + 16, cpuInfo, 16);
+        __cpuid(cpuInfo, 0x80000004); memcpy(brand + 32, cpuInfo, 16);
+        std::string s(brand);
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+        return TzdVal(s);
+    }
+    if (method == "hasAVX2") {
+        int info[4] = {0};
+        __cpuidex(info, 7, 0);
+        return TzdVal((info[1] & (1 << 5)) != 0);
+    }
+    if (method == "totalMemoryMB" || method == "totalPhysicalMemoryMB") {
+#ifdef _WIN32
+        MEMORYSTATUSEX st{};
+        st.dwLength = sizeof(st);
+        if (GlobalMemoryStatusEx(&st)) return TzdVal((int64_t)(st.ullTotalPhys / (1024 * 1024)));
+#endif
+        return TzdVal(0LL);
+    }
+    return TzdVal();
+}
+
+inline TzdVal tzd_mod_Encoding_call(const std::string& method, const std::vector<TzdVal>& args) {
+    if (args.empty()) return TzdVal("");
+    std::string input = args[0].to_string();
+    if (method == "hexEncode" || method == "toHex") {
+        static const char* hex = "0123456789abcdef";
+        std::string out; out.reserve(input.size() * 2);
+        for (unsigned char c : input) { out.push_back(hex[c >> 4]); out.push_back(hex[c & 0xF]); }
+        return TzdVal(out);
+    }
+    if (method == "hexDecode" || method == "fromHex") {
+        std::string out;
+        for (size_t i = 0; i + 1 < input.size(); i += 2) {
+            auto hv = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return 0;
+            };
+            out.push_back((char)((hv(input[i]) << 4) | hv(input[i + 1])));
+        }
+        return TzdVal(out);
+    }
+    if (method == "base64Encode") {
+        static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        int val = 0, valb = -6;
+        for (unsigned char c : input) {
+            val = (val << 8) + c;
+            valb += 8;
+            while (valb >= 0) { out.push_back(tbl[(val >> valb) & 0x3F]); valb -= 6; }
+        }
+        if (valb > -6) out.push_back(tbl[((val << 8) >> (valb + 8)) & 0x3F]);
+        while (out.size() % 4) out.push_back('=');
+        return TzdVal(out);
+    }
+    if (method == "base64Decode") {
+        std::vector<int> T(256, -1);
+        const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; i++) T[(unsigned char)tbl[i]] = i;
+        std::string out;
+        int val = 0, valb = -8;
+        for (unsigned char c : input) {
+            if (T[c] == -1) break;
+            val = (val << 6) + T[c];
+            valb += 6;
+            if (valb >= 0) { out.push_back((char)((val >> valb) & 0xFF)); valb -= 8; }
+        }
+        return TzdVal(out);
+    }
+    if (method == "crc32") {
+        uint32_t crc = 0xFFFFFFFFu;
+        for (unsigned char c : input) {
+            crc ^= c;
+            for (int k = 0; k < 8; ++k) crc = (crc & 1) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
+        }
+        return TzdVal((int64_t)(crc ^ 0xFFFFFFFFu));
+    }
+    if (method == "adler32") {
+        uint32_t a = 1, b = 0;
+        for (unsigned char c : input) { a = (a + c) % 65521u; b = (b + a) % 65521u; }
+        return TzdVal((int64_t)((b << 16) | a));
+    }
+    return TzdVal();
+}
+
+struct TzdByteBufferInst : public TzdInstance {
+    std::vector<uint8_t> buf;
+    size_t pos = 0;
+    TzdByteBufferInst(size_t cap) : buf(cap, 0) { className = "ByteBuffer"; }
+
+    template<typename T>
+    void writeT(T v) {
+        if (pos + sizeof(T) > buf.size()) buf.resize(pos + sizeof(T), 0);
+        memcpy(buf.data() + pos, &v, sizeof(T));
+        pos += sizeof(T);
+    }
+    template<typename T>
+    T readT() {
+        T v{};
+        if (pos + sizeof(T) <= buf.size()) {
+            memcpy(&v, buf.data() + pos, sizeof(T));
+            pos += sizeof(T);
+        }
+        return v;
+    }
+
+    TzdVal call_method(const std::string& name, std::vector<TzdVal> args) override {
+        if (name == "position") { if (!args.empty()) pos = (size_t)std::max<int64_t>(0, args[0].as_int()); return TzdVal((int64_t)pos); }
+        if (name == "rewind" || name == "flip") { pos = 0; return TzdVal(shared_from_this()); }
+        if (name == "capacity") return TzdVal((int64_t)buf.size());
+        if (name == "putI8" && !args.empty()) { writeT<int8_t>((int8_t)args[0].as_int()); return TzdVal(shared_from_this()); }
+        if (name == "getI8") return TzdVal((int64_t)readT<int8_t>());
+        if (name == "putI16" && !args.empty()) { writeT<int16_t>((int16_t)args[0].as_int()); return TzdVal(shared_from_this()); }
+        if (name == "getI16") return TzdVal((int64_t)readT<int16_t>());
+        if (name == "putI32" && !args.empty()) { writeT<int32_t>((int32_t)args[0].as_int()); return TzdVal(shared_from_this()); }
+        if (name == "getI32") return TzdVal((int64_t)readT<int32_t>());
+        if (name == "putI64" && !args.empty()) { writeT<int64_t>(args[0].as_int()); return TzdVal(shared_from_this()); }
+        if (name == "getI64") return TzdVal(readT<int64_t>());
+        if (name == "putFloat" && !args.empty()) { writeT<float>((float)args[0].as_double()); return TzdVal(shared_from_this()); }
+        if (name == "getFloat") return TzdVal((double)readT<float>());
+        if (name == "putDouble" && !args.empty()) { writeT<double>(args[0].as_double()); return TzdVal(shared_from_this()); }
+        if (name == "getDouble") return TzdVal(readT<double>());
+        if (name == "putString" && !args.empty()) {
+            std::string s = args[0].to_string();
+            writeT<int32_t>((int32_t)s.size());
+            if (pos + s.size() > buf.size()) buf.resize(pos + s.size(), 0);
+            memcpy(buf.data() + pos, s.data(), s.size());
+            pos += s.size();
+            return TzdVal(shared_from_this());
+        }
+        if (name == "getString") {
+            int32_t len = readT<int32_t>();
+            if (len <= 0 || pos + (size_t)len > buf.size()) return TzdVal("");
+            std::string s((const char*)buf.data() + pos, (size_t)len);
+            pos += (size_t)len;
+            return TzdVal(s);
+        }
+        return TzdVal();
+    }
+};
+
+inline TzdVal tzd_mod_ByteBuffer_call(const std::string& method, const std::vector<TzdVal>& args) {
+    if (method == "allocate" || method == "allocateDirect") {
+        size_t cap = !args.empty() ? (size_t)std::max<int64_t>(0, args[0].as_int()) : 256;
+        return TzdVal(std::make_shared<TzdByteBufferInst>(cap));
+    }
+    return TzdVal();
+}
+
 // Helper: make array
 inline TzdVal tzd_make_array(std::initializer_list<TzdVal> elements) {
     auto vec = std::make_shared<std::vector<TzdVal>>(elements);
     return TzdVal(vec);
+}
+
+// Helper: make map
+inline TzdVal tzd_make_map(std::initializer_list<std::pair<std::string, TzdVal>> entries) {
+    auto mp = std::make_shared<std::unordered_map<std::string, TzdVal>>();
+    for (const auto& kv : entries) {
+        (*mp)[kv.first] = kv.second;
+    }
+    return TzdVal(mp);
+}
+
+// Helper: multi-return tuple & destructuring
+inline TzdVal tzd_make_tuple(std::initializer_list<TzdVal> elements) {
+    auto vec = std::make_shared<std::vector<TzdVal>>(elements);
+    return TzdVal(vec);
+}
+
+inline TzdVal tzd_tuple_get(const TzdVal& tup, size_t idx) {
+    if (tup.type == ValType::ARRAY && tup.arrVal && idx < tup.arrVal->size()) {
+        return (*tup.arrVal)[idx];
+    }
+    if (idx == 0) return tup;
+    return TzdVal();
+}
+
+// Helper: @JitToGpu AOT runtime support (gpu.inject, launch count inference, batch Map aggregation)
+inline std::unordered_map<std::string, TzdVal>& tzd_gpu_registry() {
+    static std::unordered_map<std::string, TzdVal> reg;
+    return reg;
+}
+
+inline TzdVal tzd_gpu_inject(const std::string& key, const TzdVal& val) {
+    tzd_gpu_registry()[key] = val;
+    return val;
+}
+
+inline TzdVal tzd_gpu_get_injected(const std::string& key) {
+    auto& reg = tzd_gpu_registry();
+    auto it = reg.find(key);
+    if (it != reg.end()) return it->second;
+    return TzdVal();
+}
+
+inline int64_t tzd_gpu_infer_count(const std::vector<TzdVal>& args, int64_t explicitCount = -1) {
+    for (const auto& a : args) {
+        if (a.type == ValType::ARRAY && a.arrVal) {
+            return (int64_t)a.arrVal->size();
+        }
+    }
+    if (explicitCount > 0) return explicitCount;
+    return 1;
+}
+
+inline TzdVal tzd_gpu_aggregate(const std::vector<TzdVal>& perThread) {
+    if (perThread.empty()) return tzd_make_array({});
+    if (perThread[0].type == ValType::MAP && perThread[0].mapVal) {
+        auto outMap = std::make_shared<std::unordered_map<std::string, TzdVal>>();
+        for (const auto& kv : *perThread[0].mapVal) {
+            auto vec = std::make_shared<std::vector<TzdVal>>();
+            vec->reserve(perThread.size());
+            for (const auto& elem : perThread) {
+                if (elem.type == ValType::MAP && elem.mapVal) {
+                    auto it = elem.mapVal->find(kv.first);
+                    vec->push_back(it != elem.mapVal->end() ? it->second : TzdVal());
+                } else {
+                    vec->push_back(TzdVal());
+                }
+            }
+            (*outMap)[kv.first] = TzdVal(vec);
+        }
+        return TzdVal(outMap);
+    }
+    return TzdVal(std::make_shared<std::vector<TzdVal>>(perThread));
+}
+
+inline TzdVal tzd_builtin_gpuAvailable(const std::vector<TzdVal>& = {}) {
+#ifdef WITH_CUDA
+    int count = 0;
+    return TzdVal(cudaGetDeviceCount(&count) == cudaSuccess && count > 0);
+#else
+    return TzdVal(false);
+#endif
+}
+
+inline TzdVal tzd_builtin_isCudaAvailable(const std::vector<TzdVal>& args = {}) {
+    return tzd_builtin_gpuAvailable(args);
+}
+
+inline TzdVal tzd_builtin_cudaDeviceCount(const std::vector<TzdVal>& = {}) {
+#ifdef WITH_CUDA
+    int count = 0;
+    if (cudaGetDeviceCount(&count) == cudaSuccess) return TzdVal((int64_t)count);
+#endif
+    return TzdVal(0LL);
 }
 
 inline void tzd_print_vec(const std::vector<TzdVal>& args) {

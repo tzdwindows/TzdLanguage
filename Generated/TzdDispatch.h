@@ -8,6 +8,7 @@
 
 struct TzdValue;
 struct ClassMethod;
+class TzdClassDef;
 
 using TzdSelector = uint32_t;
 
@@ -19,6 +20,9 @@ struct TzdMemberSlot {
     int fieldIndex = -1;
     TzdValue* staticValue = nullptr;
     ClassMethod* method = nullptr;
+    bool isPrivate = false;
+    bool isProtected = false;
+    const TzdClassDef* declaringCls = nullptr;
 
     inline bool isValid() const {
         return fieldIndex >= 0 || staticValue != nullptr || method != nullptr;

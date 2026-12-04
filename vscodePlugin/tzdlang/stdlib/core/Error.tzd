@@ -1,3 +1,4 @@
+module core.Error {
 class Error {
     var string message;
     var string code;
@@ -43,4 +44,6 @@ class Error {
     fun display() {
         print(this.toString());
     }
+}
+
 }

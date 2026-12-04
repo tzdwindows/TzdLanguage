@@ -190,6 +190,12 @@ std::any TzdNativeCodegen::visitProgram(TzdLangParser::ProgramContext* ctx) {
             m_declaredFuncs.insert(fName);
             m_forwardDecls << "TzdVal " << fName << "(std::vector<TzdVal> func_args = {});\n";
         }
+        else if (auto enumStmt = dynamic_cast<TzdLangParser::EnumDeclStmtContext*>(stmt)) {
+            if (enumStmt->enumDeclaration() && enumStmt->enumDeclaration()->IDENTIFIER()) {
+                std::string eName = sanitizeId(enumStmt->enumDeclaration()->IDENTIFIER()->getText());
+                m_forwardDecls << "extern TzdVal " << eName << ";\n";
+            }
+        }
     }
 
     // 2. Second pass: Process statements
@@ -199,6 +205,13 @@ std::any TzdNativeCodegen::visitProgram(TzdLangParser::ProgramContext* ctx) {
         }
         else if (auto funStmt = dynamic_cast<TzdLangParser::FunDeclStmtContext*>(stmt)) {
             visitFunctionDeclaration(funStmt->functionDeclaration());
+        }
+        else if (auto enumStmt = dynamic_cast<TzdLangParser::EnumDeclStmtContext*>(stmt)) {
+            visitEnumDeclaration(enumStmt->enumDeclaration());
+        }
+        else if (dynamic_cast<TzdLangParser::AnnotationDeclStmtContext*>(stmt) ||
+                 dynamic_cast<TzdLangParser::NativeFunDeclStmtContext*>(stmt)) {
+            // Handled cleanly as compile-time metadata
         }
         else {
             std::string code = exprToStr(stmt);
@@ -389,6 +402,14 @@ std::any TzdNativeCodegen::visitFunctionDeclaration(TzdLangParser::FunctionDecla
     std::string funcName = sanitizeId(ctx->IDENTIFIER()->getText());
     if (funcName == "main") funcName = "main_func";
 
+    bool isGpuJit = false;
+    if (ctx->annotationUsage() && ctx->annotationUsage()->IDENTIFIER()) {
+        if (ctx->annotationUsage()->IDENTIFIER()->getText() == "JitToGpu") {
+            isGpuJit = true;
+            m_gpuFuncs.insert(funcName);
+        }
+    }
+
     std::vector<std::string> params;
     if (ctx->paramList()) {
         for (auto p : ctx->paramList()->param()) {
@@ -397,16 +418,45 @@ std::any TzdNativeCodegen::visitFunctionDeclaration(TzdLangParser::FunctionDecla
         }
     }
 
-    std::string body = exprToStr(ctx->block());
+    m_localVars.clear();
+    for (const auto& p : params) m_localVars.insert(p);
 
-    m_funcDecls << "TzdVal " << funcName << "(std::vector<TzdVal> func_args) {\n";
-    for (size_t i = 0; i < params.size(); ++i) {
-        m_funcDecls << "    TzdVal " << params[i] << " = func_args.size() > " << i << " ? func_args[" << i << "] : TzdVal();\n";
+    bool isGpuKernel = isGpuJit && !params.empty() && params[0] == "gpu";
+    if (isGpuKernel) {
+        m_inGpuKernel = true;
+        std::string body = exprToStr(ctx->block());
+        m_inGpuKernel = false;
+
+        m_funcDecls << "TzdVal __gpu_kernel_" << funcName << "(int64_t __gpu_gid, const std::vector<TzdVal>& func_args) {\n";
+        for (size_t i = 1; i < params.size(); ++i) {
+            size_t argIdx = i - 1;
+            m_funcDecls << "    TzdVal " << params[i] << " = func_args.size() > " << argIdx << " ? func_args[" << argIdx << "] : TzdVal();\n";
+        }
+        m_funcDecls << "    " << body << "\n";
+        m_funcDecls << "    return TzdVal();\n";
+        m_funcDecls << "}\n\n";
+
+        m_funcDecls << "TzdVal " << funcName << "(std::vector<TzdVal> func_args) {\n";
+        m_funcDecls << "    int64_t __n = tzd_gpu_infer_count(func_args, -1);\n";
+        m_funcDecls << "    std::vector<TzdVal> __results((size_t)__n);\n";
+        m_funcDecls << "    for (int64_t __i = 0; __i < __n; ++__i) {\n";
+        m_funcDecls << "        __results[(size_t)__i] = __gpu_kernel_" << funcName << "(__i, func_args);\n";
+        m_funcDecls << "    }\n";
+        m_funcDecls << "    return tzd_gpu_aggregate(__results);\n";
+        m_funcDecls << "}\n\n";
+    } else {
+        std::string body = exprToStr(ctx->block());
+
+        m_funcDecls << "TzdVal " << funcName << "(std::vector<TzdVal> func_args) {\n";
+        for (size_t i = 0; i < params.size(); ++i) {
+            m_funcDecls << "    TzdVal " << params[i] << " = func_args.size() > " << i << " ? func_args[" << i << "] : TzdVal();\n";
+        }
+        m_funcDecls << "    " << body << "\n";
+        m_funcDecls << "    return TzdVal();\n";
+        m_funcDecls << "}\n\n";
     }
-    m_funcDecls << "    " << body << "\n";
-    m_funcDecls << "    return TzdVal();\n";
-    m_funcDecls << "}\n\n";
 
+    m_localVars.clear();
     return std::string();
 }
 
@@ -435,11 +485,31 @@ std::any TzdNativeCodegen::visitVarDeclStmt(TzdLangParser::VarDeclStmtContext* c
 
 std::any TzdNativeCodegen::visitVariableDeclaration(TzdLangParser::VariableDeclarationContext* ctx) {
     std::string varName = ctx->IDENTIFIER()->getText();
+    m_localVars.insert(varName);
     std::string init = "TzdVal()";
     if (ctx->expression()) {
         init = exprToStr(ctx->expression());
     }
     return "TzdVal " + varName + " = " + init + ";";
+}
+
+std::any TzdNativeCodegen::visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext* ctx) {
+    std::string rhs = exprToStr(ctx->expression());
+    std::string tmpVar = "_tzd_tup_" + std::to_string(m_tempCounter++);
+    std::ostringstream ss;
+    ss << "TzdVal " << tmpVar << " = " << rhs << "; ";
+    auto ids = ctx->IDENTIFIER();
+    bool forceDecl = (ctx->KW_VAR() != nullptr);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        std::string varName = sanitizeId(ids[i]->getText());
+        if (forceDecl || !m_localVars.count(varName)) {
+            m_localVars.insert(varName);
+            ss << "TzdVal " << varName << " = tzd_tuple_get(" << tmpVar << ", " << i << "); ";
+        } else {
+            ss << varName << " = tzd_tuple_get(" << tmpVar << ", " << i << "); ";
+        }
+    }
+    return ss.str();
 }
 
 std::any TzdNativeCodegen::visitIfStmt(TzdLangParser::IfStmtContext* ctx) {
@@ -468,6 +538,17 @@ std::any TzdNativeCodegen::visitForStmt(TzdLangParser::ForStmtContext* ctx) {
     if (!init.empty() && init.back() == ';') init.pop_back();
 
     return "for (" + init + "; " + cond + "; " + step + ") " + body;
+}
+
+std::any TzdNativeCodegen::visitForEachStmt(TzdLangParser::ForEachStmtContext* ctx) {
+    std::string varName = "item";
+    if (ctx->forEachInit() && ctx->forEachInit()->IDENTIFIER()) {
+        varName = sanitizeId(ctx->forEachInit()->IDENTIFIER()->getText());
+    }
+    std::string col = exprToStr(ctx->expression());
+    std::string body = exprToStr(ctx->statement());
+    std::string colTmp = "_tzd_fe_" + std::to_string(m_tempCounter++);
+    return "{ TzdVal " + colTmp + " = " + col + "; if (" + colTmp + ".type == ValType::ARRAY && " + colTmp + ".arrVal) for (const TzdVal& " + varName + " : *" + colTmp + ".arrVal) " + body + " }";
 }
 
 std::any TzdNativeCodegen::visitForInit(TzdLangParser::ForInitContext* ctx) {
@@ -559,6 +640,44 @@ std::any TzdNativeCodegen::visitImportStmt(TzdLangParser::ImportStmtContext* ctx
     return std::string("// import: " + path);
 }
 
+std::any TzdNativeCodegen::visitEnumDeclStmt(TzdLangParser::EnumDeclStmtContext* ctx) {
+    return visitEnumDeclaration(ctx->enumDeclaration());
+}
+
+std::any TzdNativeCodegen::visitEnumDeclaration(TzdLangParser::EnumDeclarationContext* ctx) {
+    if (!ctx || !ctx->IDENTIFIER()) return std::string();
+    std::string eName = sanitizeId(ctx->IDENTIFIER()->getText());
+    std::ostringstream ss;
+    ss << "TzdVal " << eName << " = tzd_make_map({";
+    if (ctx->enumList()) {
+        auto ids = ctx->enumList()->IDENTIFIER();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (i > 0) ss << ", ";
+            std::string item = ids[i]->getText();
+            ss << "{\"" << escapeString(item) << "\", TzdVal(" << i << "LL)}";
+        }
+    }
+    ss << "});\n";
+    m_funcDecls << ss.str();
+    return std::string();
+}
+
+std::any TzdNativeCodegen::visitAnnotationDeclStmt(TzdLangParser::AnnotationDeclStmtContext*) {
+    return std::string();
+}
+
+std::any TzdNativeCodegen::visitAnnotationDeclaration(TzdLangParser::AnnotationDeclarationContext*) {
+    return std::string();
+}
+
+std::any TzdNativeCodegen::visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmtContext*) {
+    return std::string();
+}
+
+std::any TzdNativeCodegen::visitNativeFunctionDeclaration(TzdLangParser::NativeFunctionDeclarationContext*) {
+    return std::string();
+}
+
 // ---- Expression Visitors ----
 
 std::any TzdNativeCodegen::visitIntExpr(TzdLangParser::IntExprContext* ctx) {
@@ -601,6 +720,18 @@ std::any TzdNativeCodegen::visitParenExpr(TzdLangParser::ParenExprContext* ctx) 
     return "(" + exprToStr(ctx->expression()) + ")";
 }
 
+std::any TzdNativeCodegen::visitTupleLiteralExpr(TzdLangParser::TupleLiteralExprContext* ctx) {
+    std::ostringstream ss;
+    ss << "tzd_make_tuple({";
+    auto exprs = ctx->expression();
+    for (size_t i = 0; i < exprs.size(); ++i) {
+        if (i > 0) ss << ", ";
+        ss << exprToStr(exprs[i]);
+    }
+    ss << "})";
+    return ss.str();
+}
+
 std::any TzdNativeCodegen::visitArrayLiteralExpr(TzdLangParser::ArrayLiteralExprContext* ctx) {
     std::ostringstream ss;
     ss << "tzd_make_array({";
@@ -609,6 +740,37 @@ std::any TzdNativeCodegen::visitArrayLiteralExpr(TzdLangParser::ArrayLiteralExpr
         for (size_t i = 0; i < exprs.size(); ++i) {
             if (i > 0) ss << ", ";
             ss << exprToStr(exprs[i]);
+        }
+    }
+    ss << "})";
+    return ss.str();
+}
+
+std::any TzdNativeCodegen::visitMapLiteralExpr(TzdLangParser::MapLiteralExprContext* ctx) {
+    std::ostringstream ss;
+    ss << "tzd_make_map({";
+    if (ctx->mapEntryList()) {
+        auto entries = ctx->mapEntryList()->mapEntry();
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (i > 0) ss << ", ";
+            auto* mk = entries[i]->mapKey();
+            std::string keyExpr;
+            if (mk->STRING()) {
+                std::string t = mk->STRING()->getText();
+                if (t.size() >= 2 && (t.front() == '"' || t.front() == '\'') && t.front() == t.back()) {
+                    t = t.substr(1, t.size() - 2);
+                }
+                keyExpr = "\"" + escapeString(t) + "\"";
+            } else if (mk->IDENTIFIER()) {
+                keyExpr = "\"" + escapeString(mk->IDENTIFIER()->getText()) + "\"";
+            } else if (mk->INTEGER()) {
+                keyExpr = "\"" + mk->INTEGER()->getText() + "\"";
+            } else if (mk->expression()) {
+                keyExpr = exprToStr(mk->expression()) + ".to_string()";
+            } else {
+                keyExpr = "\"\"";
+            }
+            ss << "{" << keyExpr << ", " << exprToStr(entries[i]->expression()) << "}";
         }
     }
     ss << "})";
@@ -638,8 +800,12 @@ std::any TzdNativeCodegen::visitPrintFunction(TzdLangParser::PrintFunctionContex
 }
 
 std::any TzdNativeCodegen::visitMemberAccessExpr(TzdLangParser::MemberAccessExprContext* ctx) {
-    std::string obj = exprToStr(ctx->atom());
+    std::string rawObj = ctx->atom()->getText();
     std::string member = ctx->IDENTIFIER()->getText();
+    if (rawObj == "gpu") {
+        return "tzd_gpu_get_injected(\"" + escapeString(member) + "\")";
+    }
+    std::string obj = exprToStr(ctx->atom());
     if (obj == "this") {
         return "this->get_field(\"" + member + "\")";
     }
@@ -670,8 +836,31 @@ std::any TzdNativeCodegen::visitCallExpr(TzdLangParser::CallExprContext* ctx) {
 
     // Check if callee is member access: obj.method(args)
     if (auto memCtx = dynamic_cast<TzdLangParser::MemberAccessExprContext*>(ctx->atom())) {
-        std::string obj = exprToStr(memCtx->atom());
+        std::string rawObj = memCtx->atom()->getText();
         std::string method = memCtx->IDENTIFIER()->getText();
+        if (rawObj == "gpu") {
+            if (method == "global_id") {
+                return std::string(m_inGpuKernel ? "TzdVal(__gpu_gid)" : "TzdVal(0LL)");
+            }
+            if (method == "inject" && args.size() >= 2) {
+                return "tzd_gpu_inject(" + args[0] + ".to_string(), " + args[1] + ")";
+            }
+            if (method == "call_cpu" && !args.empty()) {
+                std::ostringstream cbArgs;
+                for (size_t i = 1; i < args.size(); ++i) {
+                    if (i > 1) cbArgs << ", ";
+                    cbArgs << args[i];
+                }
+                return args[0] + "({" + cbArgs.str() + "})";
+            }
+        }
+        if (rawObj == "gpu.math") {
+            return "tzd_builtin_" + method + "({" + argsStr.str() + "})";
+        }
+        if (rawObj == "Hardware" || rawObj == "Benchmark" || rawObj == "Encoding" || rawObj == "ByteBuffer") {
+            return "tzd_mod_" + rawObj + "_call(\"" + escapeString(method) + "\", {" + argsStr.str() + "})";
+        }
+        std::string obj = exprToStr(memCtx->atom());
         if (obj == "this") {
             return "this->call_method(\"" + method + "\", {" + argsStr.str() + "})";
         }
@@ -775,6 +964,19 @@ std::any TzdNativeCodegen::visitCallExpr(TzdLangParser::CallExprContext* ctx) {
     return callee + "({" + argsStr.str() + "})";
 }
 
+std::any TzdNativeCodegen::visitGpuLaunchExpr(TzdLangParser::GpuLaunchExprContext* ctx) {
+    std::string callee = exprToStr(ctx->atom());
+    std::ostringstream argsStr;
+    if (ctx->exprList()) {
+        auto exprs = ctx->exprList()->expression();
+        for (size_t i = 0; i < exprs.size(); ++i) {
+            if (i > 0) argsStr << ", ";
+            argsStr << exprToStr(exprs[i]);
+        }
+    }
+    return callee + "({" + argsStr.str() + "})";
+}
+
 std::any TzdNativeCodegen::visitNewExpr(TzdLangParser::NewExprContext* ctx) {
     std::string className = ctx->qualifiedName()->getText();
     std::ostringstream argsStr;
@@ -831,6 +1033,26 @@ std::any TzdNativeCodegen::visitPowerExpr(TzdLangParser::PowerExprContext* ctx) 
     return left + ".pow(" + right + ")";
 }
 
+std::any TzdNativeCodegen::visitBitAndExpr(TzdLangParser::BitAndExprContext* ctx) {
+    return "(" + exprToStr(ctx->expression(0)) + " & " + exprToStr(ctx->expression(1)) + ")";
+}
+
+std::any TzdNativeCodegen::visitBitOrExpr(TzdLangParser::BitOrExprContext* ctx) {
+    return "(" + exprToStr(ctx->expression(0)) + " | " + exprToStr(ctx->expression(1)) + ")";
+}
+
+std::any TzdNativeCodegen::visitBitXorExpr(TzdLangParser::BitXorExprContext* ctx) {
+    return "(" + exprToStr(ctx->expression(0)) + " ^ " + exprToStr(ctx->expression(1)) + ")";
+}
+
+std::any TzdNativeCodegen::visitShiftExpr(TzdLangParser::ShiftExprContext* ctx) {
+    std::string left = exprToStr(ctx->expression(0));
+    std::string right = exprToStr(ctx->expression(1));
+    if (ctx->USHR()) return "tzd_ushr(" + left + ", " + right + ")";
+    std::string op = ctx->SHL() ? "<<" : ">>";
+    return "(" + left + " " + op + " " + right + ")";
+}
+
 std::any TzdNativeCodegen::visitRelationalExpr(TzdLangParser::RelationalExprContext* ctx) {
     std::string left = exprToStr(ctx->expression(0));
     std::string right = exprToStr(ctx->expression(1));
@@ -864,6 +1086,7 @@ std::any TzdNativeCodegen::visitUnaryExpr(TzdLangParser::UnaryExprContext* ctx) 
     std::string expr = exprToStr(ctx->expression());
     if (ctx->MINUS()) return "(-" + expr + ")";
     if (ctx->NOT()) return "(!" + expr + ")";
+    if (ctx->BIT_NOT()) return "(~" + expr + ")";
     return expr;
 }
 
@@ -904,11 +1127,20 @@ std::any TzdNativeCodegen::visitAssignmentExpr(TzdLangParser::AssignmentExprCont
     }
 
     std::string lhs = exprToStr(lhsCtx);
+    if (ctx->USHR_ASSIGN()) {
+        return "(" + lhs + " = tzd_ushr(" + lhs + ", " + rhs + "))";
+    }
     std::string op = "=";
     if (ctx->PLUS_ASSIGN()) op = "+=";
     else if (ctx->MIN_ASSIGN()) op = "-=";
     else if (ctx->MUL_ASSIGN()) op = "*=";
     else if (ctx->DIV_ASSIGN()) op = "/=";
+    else if (ctx->MOD_ASSIGN()) op = "%=";
+    else if (ctx->AND_ASSIGN()) op = "&=";
+    else if (ctx->OR_ASSIGN()) op = "|=";
+    else if (ctx->XOR_ASSIGN()) op = "^=";
+    else if (ctx->SHL_ASSIGN()) op = "<<=";
+    else if (ctx->SHR_ASSIGN()) op = ">>=";
 
     return "(" + lhs + " " + op + " " + rhs + ")";
 }

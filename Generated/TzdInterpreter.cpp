@@ -7,6 +7,8 @@
 #include "TzdJit.h"
 #include "TzdThreadManager.h"
 #include "../src/TzdGpuJit.h"
+#include "../src/TzdPolicy.h"
+#include "../src/TzdJitCache.h"
 #include <charconv>
 
 bool tzdStackNearOverflow()
@@ -34,7 +36,7 @@ TzdValue::TzdValue(const TzdValue &o)
       sVal(o.sVal), bVal(o.bVal), arrVal(o.arrVal), mapVal(o.mapVal),
       extra(o.extra), classDefVal(o.classDefVal),
       instanceVal(o.instanceVal), nativeArr(o.nativeArr),
-      isNativeDoubleArr(o.isNativeDoubleArr)
+      fastInstArr(o.fastInstArr), isNativeDoubleArr(o.isNativeDoubleArr)
 {
     if (instanceVal)
         instanceVal->retain();
@@ -54,7 +56,7 @@ TzdValue::TzdValue(TzdValue &&o) noexcept
       sVal(std::move(o.sVal)), bVal(o.bVal), arrVal(std::move(o.arrVal)), mapVal(std::move(o.mapVal)),
       extra(std::move(o.extra)), classDefVal(o.classDefVal),
       instanceVal(o.instanceVal), nativeArr(std::move(o.nativeArr)),
-      isNativeDoubleArr(o.isNativeDoubleArr)
+      fastInstArr(std::move(o.fastInstArr)), isNativeDoubleArr(o.isNativeDoubleArr)
 {
     o.instanceVal = nullptr;
     o.ptrVal = nullptr;
@@ -92,7 +94,11 @@ TzdValue &TzdValue::operator=(const TzdValue &o)
     classDefVal = o.classDefVal;
     instanceVal = o.instanceVal;
     nativeArr = o.nativeArr;
+    fastInstArr = o.fastInstArr;
     isNativeDoubleArr = o.isNativeDoubleArr;
+    soaDirtyMask = ~0ULL;
+    soaPtrs.clear();
+    soaCols.clear();
 
     if (instanceVal)
         instanceVal->retain();
@@ -135,7 +141,12 @@ TzdValue &TzdValue::operator=(TzdValue &&o) noexcept
     classDefVal = o.classDefVal;
     instanceVal = o.instanceVal;
     nativeArr = std::move(o.nativeArr);
+    fastInstArr = std::move(o.fastInstArr);
     isNativeDoubleArr = o.isNativeDoubleArr;
+    soaCols = std::move(o.soaCols);
+    soaPtrs = std::move(o.soaPtrs);
+    soaDirtyMask = o.soaDirtyMask;
+    o.soaDirtyMask = ~0ULL;
 
     o.instanceVal = nullptr;
     o.ptrVal = nullptr;
@@ -3819,6 +3830,18 @@ bool TzdInterpreter::valuesEqual(const TzdValue &l, const TzdValue &r)
 
 void TzdInterpreter::appendValueToString(std::string &out, const TzdValue &v)
 {
+    static thread_local std::vector<const void *> t_visitingPtrs;
+    struct CycleGuard {
+        std::vector<const void *> &stk;
+        bool pushed;
+        CycleGuard(std::vector<const void *> &s, const void *p) : stk(s), pushed(p != nullptr) {
+            if (pushed) stk.push_back(p);
+        }
+        ~CycleGuard() {
+            if (pushed) stk.pop_back();
+        }
+    };
+
     if (v.type == TzdValue::NONE)
     {
         out.append("null");
@@ -3968,6 +3991,19 @@ void TzdInterpreter::appendValueToString(std::string &out, const TzdValue &v)
             return;
         }
 
+        const void *arrKey = v.arrVal.empty() ? nullptr : (const void *)v.arrVal.data();
+        if (arrKey && std::find(t_visitingPtrs.begin(), t_visitingPtrs.end(), arrKey) != t_visitingPtrs.end())
+        {
+            out.append("[<circular>]");
+            return;
+        }
+        if (t_visitingPtrs.size() >= 128)
+        {
+            out.append("[<max depth>]");
+            return;
+        }
+        CycleGuard arrGuard(t_visitingPtrs, arrKey);
+
         out.push_back('[');
         for (size_t i = 0; i < v.arrVal.size(); ++i)
         {
@@ -3980,6 +4016,19 @@ void TzdInterpreter::appendValueToString(std::string &out, const TzdValue &v)
     }
     case TzdValue::MAP:
     {
+        const void *mapKey = v.ptrVal ? v.ptrVal : (v.mapVal.empty() ? nullptr : (const void *)&(*v.mapVal.begin()));
+        if (mapKey && std::find(t_visitingPtrs.begin(), t_visitingPtrs.end(), mapKey) != t_visitingPtrs.end())
+        {
+            out.append("{<circular>}");
+            return;
+        }
+        if (t_visitingPtrs.size() >= 128)
+        {
+            out.append("{<max depth>}");
+            return;
+        }
+        CycleGuard mapGuard(t_visitingPtrs, mapKey);
+
         out.push_back('{');
         bool first = true;
         if (v.ptrVal)
@@ -4017,6 +4066,19 @@ void TzdInterpreter::appendValueToString(std::string &out, const TzdValue &v)
             out.append("null instance");
             return;
         }
+        if (std::find(t_visitingPtrs.begin(), t_visitingPtrs.end(), v.instanceVal) != t_visitingPtrs.end())
+        {
+            out.append("<circular ");
+            out.append(v.instanceVal->definition ? v.instanceVal->definition->fullName : "Instance");
+            out.push_back('>');
+            return;
+        }
+        if (t_visitingPtrs.size() >= 128)
+        {
+            out.append("<max depth>");
+            return;
+        }
+        CycleGuard instGuard(t_visitingPtrs, v.instanceVal);
         if (v.instanceVal->definition)
         {
             const std::string &cls = v.instanceVal->definition->name;
@@ -4434,17 +4496,122 @@ void TzdInterpreter::loadScript(std::string code)
     auto savedCompiler = std::move(m_compiler);
     auto savedPending = std::move(m_pendingJitFunctions);
     auto savedJitMap = std::move(m_jitNameToUserMap);
+    bool savedSuppressJit = m_suppressJitEmit;
 
-    // --- 2. 初始化当前脚本的新编译器上下文 ---
-    // 注意：不再在这里调用 prepareForScript()，因为它会彻底清空状态
-    m_compiler = std::make_unique<TzdCompiler>(*m_jitEngine, "Module_" + std::to_string(rand()));
-    m_compiler->setupExternalFunctions();
-    m_pendingJitFunctions.clear();
-    m_jitNameToUserMap.clear();
-
-    // --- 3. 编码处理与 ANTLR 初始化 ---
+    // --- 2. 编码处理与 JIT 缓存预检 (命中缓存时跳过 TzdCompiler/LLVM 初始化与字节码编译) ---
     std::string utf8Code = IsUTF8(code) ? code : AnsiToUtf8(code);
     m_currentSource = utf8Code;
+
+    TzdJitCacheEntry cachedJit;
+    bool hitJitCache = false;
+    bool shouldCacheJit = false;
+    std::string jitCacheKey;
+    if (!m_noJit && m_jitEngine && !m_forceInterpreter && !m_currentExecutingFile.empty())
+    {
+        shouldCacheJit = m_forceCacheNextLoad ||
+                         (TzdJitCache::getInstance().isEnabled() &&
+                          TzdJitCache::getInstance().isDefaultStdlibCache() &&
+                          TzdJitCache::isStdlibPath(m_currentExecutingFile));
+        if (shouldCacheJit)
+        {
+            std::string normExecFile = m_currentExecutingFile;
+            {
+                std::error_code ec;
+                fs::path cp = fs::weakly_canonical(fs::path(m_currentExecutingFile), ec);
+                if (!ec && !cp.empty()) normExecFile = cp.generic_string();
+#ifdef _WIN32
+                for (char &ch : normExecFile)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+#endif
+            }
+            jitCacheKey = normExecFile + (m_activeImportFilterModule.empty() ? "" : "::" + m_activeImportFilterModule);
+            if (TzdJitCache::getInstance().tryLoad(jitCacheKey, utf8Code,
+                                                   TzdJitEngine::getOptLevel(),
+                                                   TzdJitEngine::isJitDebugEnabled(),
+                                                   cachedJit))
+            {
+                if (cachedJit.objBytes.empty() ||
+                    m_jitEngine->addCachedObjectFile(cachedJit.objBytes.data(), cachedJit.objBytes.size()))
+                {
+                    hitJitCache = true;
+                    m_suppressJitEmit = true;
+                }
+            }
+        }
+    }
+
+    m_pendingJitFunctions.clear();
+    m_jitNameToUserMap.clear();
+    if (!hitJitCache)
+    {
+        m_compiler = std::make_unique<TzdCompiler>(*m_jitEngine, "Module_" + std::to_string(rand()));
+        m_compiler->setupExternalFunctions();
+    }
+    else
+    {
+        m_compiler.reset();
+    }
+
+    if (hitJitCache && cachedJit.moduleMeta.canBypassAntlr && !m_forceInterpreter && !TzdDebugger::g_DebugActive)
+    {
+        auto _t0 = std::chrono::steady_clock::now();
+        initNativeFunctions();
+        try
+        {
+            g_CurrentInterpreter = this;
+            applyCachedModuleMeta(cachedJit.moduleMeta);
+
+            if (!cachedJit.initSymbol.empty())
+            {
+                auto initSymOrErr = m_jitEngine->lookupSymbol(cachedJit.initSymbol);
+                if (initSymOrErr)
+                {
+                    auto initFn = reinterpret_cast<void (*)()>(initSymOrErr->getValue());
+                    initFn();
+                }
+                else
+                {
+                    llvm::consumeError(initSymOrErr.takeError());
+                }
+            }
+            for (const auto &kv : cachedJit.symbols)
+            {
+                auto symOrErr = m_jitEngine->lookupSymbol(kv.first);
+                if (!symOrErr)
+                {
+                    llvm::consumeError(symOrErr.takeError());
+                    continue;
+                }
+                void *addr = reinterpret_cast<void *>(symOrErr->getValue());
+                bindJitSymbol(kv.first, kv.second, addr);
+                m_jitEngine->registerWorkerForSymbol(kv.first);
+            }
+            m_lastEvalValue = TzdValue(true);
+            if (m_antlrTiming)
+            {
+                auto _t1 = std::chrono::steady_clock::now();
+                double _ms = std::chrono::duration<double, std::milli>(_t1 - _t0).count();
+                fprintf(stderr, "[ANTLR Timing] %-20s %10.2f ms  (ANTLR4 bypassed via cache: %s)\n",
+                        "CacheBypass", _ms, m_currentExecutingFile.c_str());
+            }
+        }
+        catch (const TzdRuntimeException &e)
+        {
+            this->m_callDepth = 0;
+            this->m_callStackFrames.clear();
+            TzdErrorHandler::report("Tzd 运行时错误", e.line, e.column, e.what(), utf8Code, e.stackTrace);
+        }
+        catch (const std::exception &e)
+        {
+            TzdErrorHandler::report("系统异常", 0, 0, e.what(), "");
+        }
+
+        m_suppressJitEmit = savedSuppressJit;
+        m_compiler = std::move(savedCompiler);
+        m_pendingJitFunctions = std::move(savedPending);
+        m_jitNameToUserMap = std::move(savedJitMap);
+        return;
+    }
 
 // Timing helper for --antlrTime
 #define TZD_ANTLR_TIMER(phase_name)                                                                                      \
@@ -4470,8 +4637,22 @@ void TzdInterpreter::loadScript(std::string code)
 
     TzdErrorListener err;
     mod->parser->removeErrorListeners();
-    mod->parser->addErrorListener(&err);
-    mod->tree = mod->parser->program();
+    auto *atnSim = mod->parser->getInterpreter<antlr4::atn::ParserATNSimulator>();
+    atnSim->setPredictionMode(antlr4::atn::PredictionMode::SLL);
+    mod->parser->setErrorHandler(std::make_shared<antlr4::BailErrorStrategy>());
+    try
+    {
+        mod->tree = mod->parser->program();
+    }
+    catch (const antlr4::ParseCancellationException &)
+    {
+        mod->tokens->seek(0);
+        mod->parser->reset();
+        mod->parser->addErrorListener(&err);
+        mod->parser->setErrorHandler(std::make_shared<antlr4::DefaultErrorStrategy>());
+        atnSim->setPredictionMode(antlr4::atn::PredictionMode::LL);
+        mod->tree = mod->parser->program();
+    }
     size_t _tokenCount = mod->tokens->getNumberOfOnChannelTokens();
     TZD_ANTLR_TIMER("Parser (program)")
 
@@ -4479,6 +4660,7 @@ void TzdInterpreter::loadScript(std::string code)
     {
         delete mod;
         // 恢复父级编译器状态并退出
+        m_suppressJitEmit = savedSuppressJit;
         m_compiler = std::move(savedCompiler);
         m_pendingJitFunctions = std::move(savedPending);
         m_jitNameToUserMap = std::move(savedJitMap);
@@ -4489,27 +4671,36 @@ void TzdInterpreter::loadScript(std::string code)
     initNativeFunctions(); // 确保内建函数可用
     tzd_gpu::TzdGpuJitManager::getInstance().preRegisterFromProgram(mod->tree);
 
-    if (m_forceInterpreter || TzdDebugger::g_DebugActive)
+    if (m_forceInterpreter || TzdDebugger::g_DebugActive || hitJitCache)
     {
-        m_useBytecodeVM = false;
+        if (m_forceInterpreter || TzdDebugger::g_DebugActive)
+            m_useBytecodeVM = false;
     }
     else
     {
         try
         {
             TzdBytecodeCompiler bc;
-            m_bytecodeModule = std::make_unique<BytecodeModule>(bc.compile(mod->tree, utf8Code));
-            m_bytecodeVM = std::make_unique<TzdBytecodeVM>(this);
+            if (!m_bytecodeModule)
+            {
+                m_bytecodeModule = std::make_unique<BytecodeModule>(bc.compile(mod->tree, utf8Code));
+            }
+            else
+            {
+                bc.compileInto(*m_bytecodeModule, mod->tree, utf8Code);
+            }
+            if (!m_bytecodeVM)
+                m_bytecodeVM = std::make_unique<TzdBytecodeVM>(this);
             m_useBytecodeVM = true;
         }
         catch (...)
         {
-            m_useBytecodeVM = false;
+            if (!m_bytecodeModule)
+                m_useBytecodeVM = false;
         }
     }
     TZD_ANTLR_TIMER("Bytecode compile")
 
-    // --- 4. 执行访问（编译）与 JIT ---
     try
     {
         // Set g_CurrentInterpreter so JIT compilation can register nested functions
@@ -4518,9 +4709,46 @@ void TzdInterpreter::loadScript(std::string code)
         // 由于我们上面做了"状态保存"，所以递归是安全的。
         std::any result = this->visit(mod->tree);
 
-        // 【关键点】：脚本访问完毕后，立即编译并提取当前模块的机器码
-        // 这能解决主脚本找不到 import 脚本函数的问题
-        jitPendingModule();
+        if (hitJitCache)
+        {
+            if (!cachedJit.initSymbol.empty())
+            {
+                auto initSymOrErr = m_jitEngine->lookupSymbol(cachedJit.initSymbol);
+                if (initSymOrErr)
+                {
+                    auto initFn = reinterpret_cast<void (*)()>(initSymOrErr->getValue());
+                    initFn();
+                }
+                else
+                {
+                    llvm::consumeError(initSymOrErr.takeError());
+                }
+            }
+            for (const auto &kv : cachedJit.symbols)
+            {
+                auto symOrErr = m_jitEngine->lookupSymbol(kv.first);
+                if (!symOrErr)
+                {
+                    llvm::consumeError(symOrErr.takeError());
+                    continue;
+                }
+                void *addr = reinterpret_cast<void *>(symOrErr->getValue());
+                bindJitSymbol(kv.first, kv.second, addr);
+            }
+        }
+        else
+        {
+            // 【关键点】：脚本访问完毕后，立即编译并提取当前模块的机器码
+            // 这能解决主脚本找不到 import 脚本函数的问题
+            TzdCachedModuleMeta cacheMeta;
+            const TzdCachedModuleMeta *metaPtr = nullptr;
+            if (shouldCacheJit && !jitCacheKey.empty())
+            {
+                cacheMeta = buildCachedModuleMeta(mod->tree);
+                metaPtr = &cacheMeta;
+            }
+            jitPendingModule(jitCacheKey, utf8Code, shouldCacheJit, metaPtr);
+        }
         if (m_antlrTiming)
         {
             auto _end = std::chrono::steady_clock::now();
@@ -4571,6 +4799,18 @@ void TzdInterpreter::loadScript(std::string code)
         // 传入 e.stackTrace
         TzdErrorHandler::report("Tzd 运行时错误", e.line, e.column, e.what(), utf8Code, e.stackTrace);
     }
+    catch (const TzdBreakException &)
+    {
+        throw;
+    }
+    catch (const TzdContinueException &)
+    {
+        throw;
+    }
+    catch (const TzdReturnException &)
+    {
+        throw;
+    }
     catch (const TzdThrowException &e)
     {
         this->m_callDepth = 0;
@@ -4600,6 +4840,7 @@ void TzdInterpreter::loadScript(std::string code)
         TzdErrorHandler::report("系统异常", 0, 0, e.what(), "");
     }
 
+    m_suppressJitEmit = savedSuppressJit;
     m_compiler = std::move(savedCompiler);
     m_pendingJitFunctions = std::move(savedPending);
     m_jitNameToUserMap = std::move(savedJitMap);
@@ -4702,6 +4943,14 @@ std::string TzdInterpreter::resolveImportPath(const std::string &inputPath)
     if (normalizedPath.size() < 4 || normalizedPath.substr(normalizedPath.size() - 4) != ".tzd")
     {
         pathCandidates.push_back(normalizedPath + ".tzd");
+        if (normalizedPath.find('/') == std::string::npos)
+        {
+            pathCandidates.push_back(normalizedPath + "/src/" + normalizedPath + ".tzd");
+            pathCandidates.push_back(normalizedPath + "/src/main.tzd");
+            pathCandidates.push_back(normalizedPath + "/" + normalizedPath + ".tzd");
+            pathCandidates.push_back(normalizedPath + "/main.tzd");
+            pathCandidates.push_back(normalizedPath + "/index.tzd");
+        }
     }
 
     // 收集所有候选查找根目录
@@ -4728,16 +4977,17 @@ std::string TzdInterpreter::resolveImportPath(const std::string &inputPath)
         }
     }
 
-    // C. 当前工作目录
+    // C. 当前工作目录及本地包目录 (tzd_packages)
     try
     {
         candidateRoots.push_back(fs::current_path());
+        candidateRoots.push_back(fs::current_path() / "tzd_packages");
     }
     catch (...)
     {
     }
 
-    // D. 可执行文件所在目录及其 stdlib 子目录（确保在他人机器上随处可运行）
+    // D. 可执行文件所在目录及其 stdlib / tzd_packages 子目录（确保在他人机器上随处可运行）
 #ifdef _WIN32
     wchar_t exePathBuf[MAX_PATH];
     if (GetModuleFileNameW(NULL, exePathBuf, MAX_PATH))
@@ -4747,6 +4997,9 @@ std::string TzdInterpreter::resolveImportPath(const std::string &inputPath)
         candidateRoots.push_back(exeDir / "stdlib" / "stdlib");
         candidateRoots.push_back(exeDir.parent_path() / "stdlib");
         candidateRoots.push_back(exeDir.parent_path().parent_path() / "stdlib");
+        candidateRoots.push_back(exeDir / "tzd_packages");
+        candidateRoots.push_back(exeDir.parent_path() / "tzd_packages");
+        candidateRoots.push_back(exeDir.parent_path().parent_path() / "tzd_packages");
         candidateRoots.push_back(exeDir);
     }
 #endif
@@ -5171,14 +5424,34 @@ TzdValue TzdInterpreter::callFunction(const TzdValue &func, const std::vector<Tz
         }
     }
     stackFrame += " (" + fileLoc + ")";
-    if (func.type == TzdValue::NATIVE_FUNCTION)
+    if (func.type == TzdValue::NATIVE_FUNCTION) {
+        tzd_policy::enforceApiCall(func.name);
         stackFrame += " (Native Method)";
+    }
     else if (func.type == TzdValue::FUNCTION && fJittedPtr)
         stackFrame += " (JIT Compiled)";
     else
         stackFrame += " (Interpreted)";
 
     TzdCallStackGuard stackGuard(this, stackFrame, fSourceFile);
+
+    // If a BytecodeVM function value (e.g. __lambda_*) was returned to AST execution
+    // and lacks AST funcBody, dispatch it back to the BytecodeVM.
+    if (func.type == TzdValue::FUNCTION && m_useBytecodeVM && m_bytecodeModule && m_bytecodeVM &&
+        (!func.extra || func.extra->funcBody == nullptr) && !func.name.empty() &&
+        m_bytecodeModule->funcIndex.count(func.name))
+    {
+        return m_bytecodeVM->callValue(*m_bytecodeModule, func, args);
+    }
+
+    std::vector<TzdValue> coercedArgs;
+    const std::vector<TzdValue> *effArgs = &args;
+    bool hasTypedParams = false;
+    for (const auto &pt : fParamTypes) { if (!pt.empty()) { hasTypedParams = true; break; } }
+    if (hasTypedParams && func.type == TzdValue::FUNCTION) {
+        coercedArgs = args;
+        effArgs = &coercedArgs;
+    }
 
     // 参数个数与类型校验 (针对脚本函数；原生函数跳过)。必须在字节码/JIT/解释
     // 分支之前执行，以保持与原有行为一致。
@@ -5195,25 +5468,31 @@ TzdValue TzdInterpreter::callFunction(const TzdValue &func, const std::vector<Tz
             }
             for (size_t i = 0; i < minArgs; ++i)
             {
-                if (i < fParamTypes.size() && !fParamTypes[i].empty() &&
-                    !checkParamValueType(fParamTypes[i], args[i]))
+                if (i < fParamTypes.size() && !fParamTypes[i].empty())
                 {
-                    throw std::runtime_error(
-                        "函数 '" + func.name + "' 第 " + std::to_string(i + 1) +
-                        " 个参数类型不匹配: 期望 " + fParamTypes[i]);
+                    TzdValue converted;
+                    if (!checkParamValueType(fParamTypes[i], coercedArgs[i], &converted))
+                    {
+                        throw std::runtime_error(
+                            "函数 '" + func.name + "' 第 " + std::to_string(i + 1) +
+                            " 个参数类型不匹配: 期望 " + fParamTypes[i]);
+                    }
+                    coercedArgs[i] = std::move(converted);
                 }
             }
             if (!fParamTypes.empty() && !fParamTypes.back().empty())
             {
                 const std::string &varType = fParamTypes.back();
-                for (size_t i = minArgs; i < args.size(); ++i)
+                for (size_t i = minArgs; i < coercedArgs.size(); ++i)
                 {
-                    if (!checkParamValueType(varType, args[i]))
+                    TzdValue converted;
+                    if (!checkParamValueType(varType, coercedArgs[i], &converted))
                     {
                         throw std::runtime_error(
                             "函数 '" + func.name + "' 可变参数类型不匹配: 期望 " + varType +
-                            "，实际为 " + getTzdValueTypeName(args[i]));
+                            "，实际为 " + getTzdValueTypeName(coercedArgs[i]));
                     }
+                    coercedArgs[i] = std::move(converted);
                 }
             }
         }
@@ -5230,12 +5509,16 @@ TzdValue TzdInterpreter::callFunction(const TzdValue &func, const std::vector<Tz
             }
             for (size_t i = 0; i < args.size(); ++i)
             {
-                if (i < fParamTypes.size() && !fParamTypes[i].empty() &&
-                    !checkParamValueType(fParamTypes[i], args[i]))
+                if (i < fParamTypes.size() && !fParamTypes[i].empty())
                 {
-                    throw std::runtime_error(
-                        "函数 '" + func.name + "' 第 " + std::to_string(i + 1) +
-                        " 个参数类型不匹配: 期望 " + fParamTypes[i]);
+                    TzdValue converted;
+                    if (!checkParamValueType(fParamTypes[i], coercedArgs[i], &converted))
+                    {
+                        throw std::runtime_error(
+                            "函数 '" + func.name + "' 第 " + std::to_string(i + 1) +
+                            " 个参数类型不匹配: 期望 " + fParamTypes[i]);
+                    }
+                    coercedArgs[i] = std::move(converted);
                 }
             }
         }
@@ -5244,7 +5527,7 @@ TzdValue TzdInterpreter::callFunction(const TzdValue &func, const std::vector<Tz
     // --- 分支 B: 原生 C++ 函数 ---
     if (func.type == TzdValue::NATIVE_FUNCTION && func.extra)
     {
-        return func.extra->nativeFunc(args);
+        return func.extra->nativeFunc(*effArgs);
     }
 
     // --- 分支 C: JIT 机器码执行 (如果已生成机器码且未被禁用，最高优先级直接执行) ---
@@ -5285,13 +5568,25 @@ TzdValue TzdInterpreter::callFunction(const TzdValue &func, const std::vector<Tz
         }
     }
 
+    auto enforceReturnType = [&](TzdValue retVal) -> TzdValue {
+        if (!func.extra || func.extra->returnType.empty()) return retVal;
+        const std::string &rt = func.extra->returnType;
+        if (rt == "void" || rt == "var" || rt == "auto" || rt == "any" || rt == "object") return retVal;
+        TzdValue converted;
+        if (!isTzdValueCompatibleWithType(rt, retVal, &converted)) {
+            throw std::runtime_error("函数 '" + func.name + "' 返回值类型不匹配: 期望 " + rt +
+                                     "，实际为 " + getTzdValueTypeName(retVal));
+        }
+        return converted;
+    };
+
     int funcEndLine = (fFuncBody && fFuncBody->getStop()) ? (int)fFuncBody->getStop()->getLine() : -1;
     bool hasDebugActivity = TzdDebugger::g_DebugActive && (TzdDebugger::isStepping() || TzdDebugger::hasBreakpointsInFunction(fSourceFile, fLine, funcEndLine));
     if (effJittedPtr && (!TzdDebugger::g_DebugActive || (TzdJitEngine::isJitDebugEnabled() && !hasDebugActivity)))
     {
-        return callScriptFunction(func.name, fParams, fParamTypes,
-                                  fFuncBody, effJittedPtr, func.instanceVal, args,
-                                  fSourceFile, fLine, fClosureScope, fIsVararg);
+        return enforceReturnType(callScriptFunction(func.name, fParams, fParamTypes,
+                                  fFuncBody, effJittedPtr, func.instanceVal, *effArgs,
+                                  fSourceFile, fLine, fClosureScope, fIsVararg, fDeclaringClass));
     }
 
     // --- 分支 D: 字节码 VM 快速路径 ---
@@ -5304,14 +5599,14 @@ TzdValue TzdInterpreter::callFunction(const TzdValue &func, const std::vector<Tz
         auto it = m_bytecodeModule->funcIndex.find(func.name);
         if (it != m_bytecodeModule->funcIndex.end())
         {
-            return m_bytecodeVM->callFunction(*m_bytecodeModule, func.name, args);
+            return enforceReturnType(m_bytecodeVM->callFunction(*m_bytecodeModule, func.name, *effArgs));
         }
     }
 
     // --- 分支 E: 脚本函数 (解释执行)，走公共核心 ---
-    return callScriptFunction(func.name, fParams, fParamTypes,
-                              fFuncBody, effJittedPtr, func.instanceVal, args,
-                              fSourceFile, fLine, fClosureScope, fIsVararg);
+    return enforceReturnType(callScriptFunction(func.name, fParams, fParamTypes,
+                              fFuncBody, effJittedPtr, func.instanceVal, *effArgs,
+                              fSourceFile, fLine, fClosureScope, fIsVararg, fDeclaringClass));
 }
 
 TzdValue TzdInterpreter::callMethod(ClassMethod &method, TzdInstance *receiver,
@@ -5337,6 +5632,23 @@ TzdValue TzdInterpreter::callMethod(ClassMethod &method, TzdInstance *receiver,
         stackFrame += " (Interpreted)";
 
     TzdCallStackGuard stackGuard(this, stackFrame, method.sourceFile);
+    const TzdClassDef *activeCls = !method.declaringClass.empty()
+                                       ? TzdOopManager::getClass(method.declaringClass)
+                                       : (receiver ? receiver->definition : nullptr);
+    struct ActiveClassGuard {
+        std::vector<const TzdClassDef *> &stk;
+        ActiveClassGuard(std::vector<const TzdClassDef *> &s, const TzdClassDef *c) : stk(s) { stk.push_back(c); }
+        ~ActiveClassGuard() { stk.pop_back(); }
+    } activeClsGuard(m_activeClassStack, activeCls);
+
+    std::vector<TzdValue> coercedMethodArgs;
+    const std::vector<TzdValue> *effMethodArgs = &args;
+    bool hasTypedMethodParams = false;
+    for (const auto &pt : method.paramTypes) { if (!pt.empty()) { hasTypedMethodParams = true; break; } }
+    if (hasTypedMethodParams && !method.isNative) {
+        coercedMethodArgs = args;
+        effMethodArgs = &coercedMethodArgs;
+    }
 
     // 参数个数与类型校验 (脚本方法；原生方法跳过)。
     if (!method.isNative)
@@ -5352,25 +5664,31 @@ TzdValue TzdInterpreter::callMethod(ClassMethod &method, TzdInstance *receiver,
             }
             for (size_t i = 0; i < minArgs; ++i)
             {
-                if (i < method.paramTypes.size() && !method.paramTypes[i].empty() &&
-                    !checkParamValueType(method.paramTypes[i], args[i]))
+                if (i < method.paramTypes.size() && !method.paramTypes[i].empty())
                 {
-                    throw std::runtime_error(
-                        "方法 '" + method.name + "' 第 " + std::to_string(i + 1) +
-                        " 个参数类型不匹配: 期望 " + method.paramTypes[i]);
+                    TzdValue converted;
+                    if (!checkParamValueType(method.paramTypes[i], coercedMethodArgs[i], &converted))
+                    {
+                        throw std::runtime_error(
+                            "方法 '" + method.name + "' 第 " + std::to_string(i + 1) +
+                            " 个参数类型不匹配: 期望 " + method.paramTypes[i]);
+                    }
+                    coercedMethodArgs[i] = std::move(converted);
                 }
             }
             if (!method.paramTypes.empty() && !method.paramTypes.back().empty())
             {
                 const std::string &varType = method.paramTypes.back();
-                for (size_t i = minArgs; i < args.size(); ++i)
+                for (size_t i = minArgs; i < coercedMethodArgs.size(); ++i)
                 {
-                    if (!checkParamValueType(varType, args[i]))
+                    TzdValue converted;
+                    if (!checkParamValueType(varType, coercedMethodArgs[i], &converted))
                     {
                         throw std::runtime_error(
                             "方法 '" + method.name + "' 可变参数类型不匹配: 期望 " + varType +
-                            "，实际为 " + getTzdValueTypeName(args[i]));
+                            "，实际为 " + getTzdValueTypeName(coercedMethodArgs[i]));
                     }
+                    coercedMethodArgs[i] = std::move(converted);
                 }
             }
         }
@@ -5384,12 +5702,16 @@ TzdValue TzdInterpreter::callMethod(ClassMethod &method, TzdInstance *receiver,
             }
             for (size_t i = 0; i < args.size(); ++i)
             {
-                if (i < method.paramTypes.size() && !method.paramTypes[i].empty() &&
-                    !checkParamValueType(method.paramTypes[i], args[i]))
+                if (i < method.paramTypes.size() && !method.paramTypes[i].empty())
                 {
-                    throw std::runtime_error(
-                        "函数 '" + method.name + "' 第 " + std::to_string(i + 1) +
-                        " 个参数类型不匹配: 期望 " + method.paramTypes[i]);
+                    TzdValue converted;
+                    if (!checkParamValueType(method.paramTypes[i], coercedMethodArgs[i], &converted))
+                    {
+                        throw std::runtime_error(
+                            "函数 '" + method.name + "' 第 " + std::to_string(i + 1) +
+                            " 个参数类型不匹配: 期望 " + method.paramTypes[i]);
+                    }
+                    coercedMethodArgs[i] = std::move(converted);
                 }
             }
         }
@@ -5398,6 +5720,10 @@ TzdValue TzdInterpreter::callMethod(ClassMethod &method, TzdInstance *receiver,
     // --- 原生方法 ---
     if (method.isNative)
     {
+        if (tzd_policy::g_tlsScriptDepth > 0 && tzd_policy::currentPolicy()->active) {
+            std::string fullApi = (receiver && receiver->definition) ? (receiver->definition->name + "." + method.name) : method.name;
+            tzd_policy::enforceApiCall(fullApi);
+        }
         if (receiver != nullptr)
         {
             std::vector<TzdValue> nativeArgs;
@@ -5419,18 +5745,33 @@ TzdValue TzdInterpreter::callMethod(ClassMethod &method, TzdInstance *receiver,
         }
         if (receiver && receiver->definition)
         {
-            auto mIt = receiver->definition->methods.find(method.name);
-            if (mIt != receiver->definition->methods.end() && mIt->second.jittedPtr)
+            if (ClassMethod *resolvedM = receiver->definition->findMethod(method.name, method.params.size()))
             {
-                effMethodJittedPtr = mIt->second.jittedPtr;
-                method.jittedPtr = effMethodJittedPtr;
+                if (resolvedM->jittedPtr)
+                {
+                    effMethodJittedPtr = resolvedM->jittedPtr;
+                    method.jittedPtr = effMethodJittedPtr;
+                }
             }
         }
     }
 
-    return callScriptFunction(method.name, method.params, method.paramTypes,
-                              method.body, effMethodJittedPtr, receiver, args,
+    TzdValue methodRet = callScriptFunction(method.name, method.params, method.paramTypes,
+                              method.body, effMethodJittedPtr, receiver, *effMethodArgs,
                               method.sourceFile, method.line, nullptr, method.isVararg);
+    if (!method.returnType.empty() && method.returnType != "void" &&
+        method.returnType != "var" && method.returnType != "auto" &&
+        method.returnType != "any" && method.returnType != "object")
+    {
+        TzdValue converted;
+        if (!isTzdValueCompatibleWithType(method.returnType, methodRet, &converted))
+        {
+            throw std::runtime_error("方法 '" + method.name + "' 返回值类型不匹配: 期望 " +
+                                     method.returnType + "，实际为 " + getTzdValueTypeName(methodRet));
+        }
+        return converted;
+    }
+    return methodRet;
 }
 
 // Common script-function execution core shared by callFunction() and
@@ -5449,19 +5790,33 @@ TzdValue TzdInterpreter::callScriptFunction(const std::string &name,
                                             const std::string &sourceFile,
                                             int line,
                                             std::shared_ptr<std::unordered_map<std::string, TzdValue>> closureScope,
-                                            bool isVararg)
+                                            bool isVararg,
+                                            const std::string &declaringClass)
 {
 
     // Arg/type checks are performed by the callers (callFunction / callMethod)
     // before dispatching to this core, so that the bytecode VM and native
     // paths also honour them consistently.
+    const TzdClassDef *activeCls = !declaringClass.empty()
+                                       ? TzdOopManager::getClass(declaringClass)
+                                       : (receiver ? receiver->definition : nullptr);
+    struct ActiveClassGuard {
+        std::vector<const TzdClassDef *> &stk;
+        bool pushed;
+        ActiveClassGuard(std::vector<const TzdClassDef *> &s, const TzdClassDef *c) : stk(s), pushed(c != nullptr) {
+            if (pushed) stk.push_back(c);
+        }
+        ~ActiveClassGuard() {
+            if (pushed) stk.pop_back();
+        }
+    } activeClsGuard(m_activeClassStack, activeCls);
 
     struct ClosureScopeGuard
     {
-        std::vector<std::unordered_map<std::string, TzdValue>> &scopes;
+        std::deque<std::unordered_map<std::string, TzdValue>> &scopes;
         std::shared_ptr<std::unordered_map<std::string, TzdValue>> closure;
         bool pushed = false;
-        ClosureScopeGuard(std::vector<std::unordered_map<std::string, TzdValue>> &sc,
+        ClosureScopeGuard(std::deque<std::unordered_map<std::string, TzdValue>> &sc,
                           const std::shared_ptr<std::unordered_map<std::string, TzdValue>> &cl)
             : scopes(sc), closure(cl)
         {
@@ -5482,10 +5837,11 @@ TzdValue TzdInterpreter::callScriptFunction(const std::string &name,
                     for (const auto &[k, v] : modified)
                     {
                         (*closure)[k] = v;
-                        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it)
+                        // Write back to enclosing non-global scopes only (never clobber scopes[0] globals).
+                        for (size_t si = scopes.size(); si > 1; --si)
                         {
-                            auto varIt = it->find(k);
-                            if (varIt != it->end())
+                            auto varIt = scopes[si - 1].find(k);
+                            if (varIt != scopes[si - 1].end())
                             {
                                 varIt->second = v;
                                 break;
@@ -5562,11 +5918,13 @@ TzdValue TzdInterpreter::callScriptFunction(const std::string &name,
             if (this->m_hasJitError)
             {
                 std::string errMsg = this->m_lastJitError;
+                std::string errFile = this->m_jitErrorFile;
                 auto errTrace = this->m_jitErrorTrace;
                 size_t errLine = this->m_jitLine;
                 size_t errCol = this->m_jitColumn;
                 this->m_hasJitError = false;
                 this->m_lastJitError.clear();
+                this->m_jitErrorFile.clear();
                 if (errLine == 0 && line > 0)
                 {
                     errLine = (size_t)line;
@@ -5576,6 +5934,7 @@ TzdValue TzdInterpreter::callScriptFunction(const std::string &name,
                     errTrace = this->m_callStackFrames;
                 }
                 TzdRuntimeException ex(errMsg, errLine, errCol, errTrace);
+                ex.sourceFile = !errFile.empty() ? errFile : sourceFile;
                 throw ex;
             }
         }
@@ -5599,6 +5958,11 @@ TzdValue TzdInterpreter::callScriptFunction(const std::string &name,
     }
 
     // --- 分支 B: 解释执行 (JIT 未就绪、重定义后尚未链接或调试器激活) ---
+    struct InterpCallFrameGuard {
+        std::vector<TzdCallFrame> &stk;
+        InterpCallFrameGuard(std::vector<TzdCallFrame> &s) : stk(s) { stk.push_back(TzdCallFrame{}); }
+        ~InterpCallFrameGuard() { if (!stk.empty()) stk.pop_back(); }
+    } interpFrameGuard(this->m_callFrameStack);
     std::unordered_map<std::string, TzdValue> callScope;
     if (receiver != nullptr)
         callScope["this"] = TzdValue(receiver);
@@ -5804,6 +6168,18 @@ std::any TzdInterpreter::visitTryCatchStmt(TzdLangParser::TryCatchStmtContext *c
     {
         visit(ctx->block(0));
     }
+    catch (const TzdBreakException &)
+    {
+        throw;
+    }
+    catch (const TzdContinueException &)
+    {
+        throw;
+    }
+    catch (const TzdReturnException &)
+    {
+        throw;
+    }
     catch (const TzdThrowException &e)
     {
         std::unordered_map<std::string, TzdValue> catchScope;
@@ -5977,30 +6353,37 @@ std::any TzdInterpreter::visitIndexExpr(TzdLangParser::IndexExprContext *ctx)
     TzdValue container = std::any_cast<TzdValue>(visit(ctx->expression(0)));
     TzdValue indexVal = std::any_cast<TzdValue>(visit(ctx->expression(1)));
 
-    // 兼容可能被解析为 DOUBLE 或 INT 的下标
-    int idx = (indexVal.type == TzdValue::DOUBLE) ? (int)indexVal.dVal : (int)indexVal.lVal;
+    // 兼容可能被解析为 DOUBLE 或 INT 的下标 (使用 64 位整数防止 32 位截断绕过越界检查)
+    auto doubleToI64 = [](double d) -> long long {
+        if (d >= 9223372036854775808.0) return LLONG_MAX;
+        if (d <= -9223372036854775808.0) return LLONG_MIN;
+        return (long long)d;
+    };
+    long long idx = (indexVal.type == TzdValue::DOUBLE || indexVal.type == TzdValue::FLOAT)
+                        ? doubleToI64(indexVal.dVal)
+                        : indexVal.lVal;
 
     // --- 处理数组访问 ---
     if (container.type == TzdValue::ARRAY)
     {
         if (container.isNativeDoubleArr)
         {
-            if (idx < 0 || idx >= (int)container.nativeArr.size())
+            if (idx < 0 || (size_t)idx >= container.nativeArr.size())
             {
                 throw TzdRuntimeException("数组索引越界: 尝试访问索引 " + std::to_string(idx) +
                                               ", 但数组长度为 " + std::to_string(container.nativeArr.size()),
                                           ctx->getStart());
             }
-            return TzdValue(container.nativeArr[idx]);
+            return TzdValue(container.nativeArr[(size_t)idx]);
         }
 
-        if (idx < 0 || idx >= (int)container.arrVal.size())
+        if (idx < 0 || (size_t)idx >= container.arrVal.size())
         {
             throw TzdRuntimeException("数组索引越界: 尝试访问索引 " + std::to_string(idx) +
                                           ", 但数组长度为 " + std::to_string(container.arrVal.size()),
                                       ctx->getStart());
         }
-        return container.arrVal[idx];
+        return container.arrVal[(size_t)idx];
     }
 
     // --- 处理字符串访问 ---
@@ -6049,16 +6432,27 @@ std::any TzdInterpreter::visitLambdaExpr(TzdLangParser::LambdaExprContext *ctx)
     funcVal.ensureExtra().line = ctx->getStart() ? (int)ctx->getStart()->getLine() : 0;
     funcVal.ensureExtra().column = ctx->getStart() ? (int)ctx->getStart()->getCharPositionInLine() : 0;
 
-    funcVal.ensureExtra().closureScope = std::make_shared<std::unordered_map<std::string, TzdValue>>();
-    for (const auto &sc : scopes)
+    std::shared_ptr<std::unordered_map<std::string, TzdValue>> sharedSc;
+    if (!m_callFrameStack.empty())
     {
-        for (const auto &[k, val] : sc)
+        if (!m_callFrameStack.back().sharedClosure)
+            m_callFrameStack.back().sharedClosure = std::make_shared<std::unordered_map<std::string, TzdValue>>();
+        sharedSc = m_callFrameStack.back().sharedClosure;
+    }
+    else
+    {
+        sharedSc = std::make_shared<std::unordered_map<std::string, TzdValue>>();
+    }
+    funcVal.ensureExtra().closureScope = sharedSc;
+    for (size_t si = 1; si < scopes.size(); ++si)
+    {
+        for (const auto &[k, val] : scopes[si])
         {
-            (*funcVal.ensureExtra().closureScope)[k] = val;
+            (*sharedSc)[k] = val;
         }
     }
 
-    if (!m_noJit && m_jitEngine && m_compiler)
+    if (!m_noJit && m_jitEngine && m_compiler && !m_suppressJitEmit)
     {
         try
         {
@@ -6108,9 +6502,129 @@ void TzdInterpreter::jitAllFunctions()
     m_compiler = std::make_unique<TzdCompiler>(*m_jitEngine, "new_main_module");
 }
 
+static bool isJitCacheAnnotation(TzdLangParser::AnnotationUsageContext *anno)
+{
+    if (!anno || !anno->IDENTIFIER())
+        return false;
+    std::string name = anno->IDENTIFIER()->getText();
+    return name == "JitCache" || name == "CompileCache";
+}
+
+static std::string makeDeterministicCacheSym(const std::string &cacheKey, const std::string &suffixName)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : cacheKey)
+    {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char hexBuf[32];
+    std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", static_cast<unsigned long long>(h));
+    std::string safe;
+    safe.reserve(suffixName.size());
+    for (unsigned char c : suffixName)
+    {
+        safe.push_back((std::isalnum(c) || c == '_') ? (char)c : '_');
+    }
+    return "jitcache_" + std::string(hexBuf) + "_" + safe;
+}
+
+template <typename CompileFn>
+static void (*compileOrLoadCachedMethod(
+    TzdJitEngine *jitEngine,
+    const std::string &cacheKey,
+    const std::string &funcSource,
+    const std::string &symName,
+    const std::string &userName,
+    CompileFn &&compileFn))(void *, void *)
+{
+    if (!jitEngine)
+        return nullptr;
+
+    int optLevel = TzdJitEngine::getOptLevel();
+    bool jitDebug = TzdJitEngine::isJitDebugEnabled();
+
+    TzdJitCacheEntry cachedEntry;
+    if (TzdJitCache::getInstance().tryLoad(cacheKey, funcSource, optLevel, jitDebug, cachedEntry))
+    {
+        if (jitEngine->addCachedObjectFile(cachedEntry.objBytes.data(), cachedEntry.objBytes.size()))
+        {
+            if (!cachedEntry.initSymbol.empty())
+            {
+                auto initSymOrErr = jitEngine->lookupSymbol(cachedEntry.initSymbol);
+                if (initSymOrErr)
+                {
+                    auto initFn = reinterpret_cast<void (*)()>(initSymOrErr->getValue());
+                    initFn();
+                }
+                else
+                {
+                    llvm::consumeError(initSymOrErr.takeError());
+                }
+            }
+            auto symOrErr = jitEngine->lookupSymbol(symName);
+            if (symOrErr)
+            {
+                return reinterpret_cast<void (*)(void *, void *)>(symOrErr->getValue());
+            }
+            llvm::consumeError(symOrErr.takeError());
+        }
+    }
+
+    auto methodCompiler = std::make_unique<TzdCompiler>(*jitEngine, "JitCache_" + symName);
+    methodCompiler->setupExternalFunctions();
+    compileFn(*methodCompiler);
+
+    auto TSM = methodCompiler->extractThreadSafeModule();
+    if (!TSM)
+        return nullptr;
+    std::string initSym = methodCompiler->getInitSymbolName();
+    std::vector<std::string> relocStrs = methodCompiler->getRelocStrings();
+    std::vector<std::string> relocSels = methodCompiler->getRelocSelectors();
+
+    std::vector<uint8_t> objBytes;
+    jitEngine->addModule(std::move(TSM), &objBytes);
+
+    if (!initSym.empty())
+    {
+        auto initSymOrErr = jitEngine->lookupSymbol(initSym);
+        if (initSymOrErr)
+        {
+            auto initFn = reinterpret_cast<void (*)()>(initSymOrErr->getValue());
+            initFn();
+        }
+        else
+        {
+            llvm::consumeError(initSymOrErr.takeError());
+        }
+    }
+
+    auto symOrErr = jitEngine->lookupSymbol(symName);
+    if (!symOrErr)
+    {
+        llvm::consumeError(symOrErr.takeError());
+        return nullptr;
+    }
+    void *addr = reinterpret_cast<void *>(symOrErr->getValue());
+
+    if (!objBytes.empty())
+    {
+        std::vector<std::pair<std::string, std::string>> syms = {{symName, userName}};
+        TzdJitCache::getInstance().save(
+            cacheKey, funcSource, optLevel, jitDebug,
+            initSym, syms, relocStrs, relocSels,
+            objBytes.data(), objBytes.size());
+    }
+    return reinterpret_cast<void (*)(void *, void *)>(addr);
+}
+
 std::any TzdInterpreter::visitFunctionDeclaration(TzdLangParser::FunctionDeclarationContext *ctx)
 {
     std::string funcName = ctx->IDENTIFIER()->getText();
+    if (ctx->annotationUsage() && !tzd_gpu::TzdGpuJitManager::isJitToGpuFunction(ctx))
+    {
+        validateAnnotationUsage(ctx->annotationUsage());
+    }
 
     if (tzd_gpu::TzdGpuJitManager::isJitToGpuFunction(ctx))
     {
@@ -6143,13 +6657,32 @@ std::any TzdInterpreter::visitFunctionDeclaration(TzdLangParser::FunctionDeclara
     funcVal.ensureExtra().line = (int)ctx->getStart()->getLine();
     funcVal.ensureExtra().column = (int)ctx->getStart()->getCharPositionInLine();
 
-    if (!m_noJit && m_jitEngine && m_compiler && !isVararg)
+    if (!m_noJit && m_jitEngine && m_compiler && !isVararg && !m_suppressJitEmit)
     {
         try
         {
-            m_compiler->compileNamedFunction(ctx->block(), ctx->paramList(), internalJitName, retType);
-            m_pendingJitFunctions.insert(internalJitName);
-            m_jitNameToUserMap[internalJitName] = funcName;
+            if (isJitCacheAnnotation(ctx->annotationUsage()))
+            {
+                std::string fileKey = m_currentExecutingFile.empty() ? "memory" : m_currentExecutingFile;
+                std::string cacheKey = fileKey + "::fn::" + funcName;
+                std::string symName = makeDeterministicCacheSym(cacheKey, funcName);
+                funcVal.ensureExtra().jitInternalName = symName;
+                void (*fnPtr)(void *, void *) = compileOrLoadCachedMethod(
+                    m_jitEngine.get(), cacheKey, ctx->getText(), symName, funcName,
+                    [&](TzdCompiler &comp) {
+                        comp.compileNamedFunction(ctx->block(), ctx->paramList(), symName, retType);
+                    });
+                if (fnPtr)
+                {
+                    funcVal.ensureExtra().jittedPtr = fnPtr;
+                }
+            }
+            else
+            {
+                m_compiler->compileNamedFunction(ctx->block(), ctx->paramList(), internalJitName, retType);
+                m_pendingJitFunctions.insert(internalJitName);
+                m_jitNameToUserMap[internalJitName] = funcName;
+            }
         }
         catch (const std::exception &e)
         {
@@ -6169,17 +6702,149 @@ std::any TzdInterpreter::visitFunctionDeclaration(TzdLangParser::FunctionDeclara
     return funcVal;
 }
 
-void TzdInterpreter::jitPendingModule()
+void TzdInterpreter::bindJitSymbol(const std::string &symbol, const std::string &userName, void *addr)
 {
-    if (m_noJit || !m_jitEngine || !m_compiler || m_pendingJitFunctions.empty())
+    std::string clsName, methName;
+    bool isClassMember = false;
+    size_t sep = userName.find("::");
+    if (sep != std::string::npos)
+    {
+        clsName = userName.substr(0, sep);
+        methName = userName.substr(sep + 2);
+        if (TzdOopManager::getClass(clsName))
+            isClassMember = true;
+    }
+    else
+    {
+        sep = userName.find('_');
+        if (sep != std::string::npos)
+        {
+            clsName = userName.substr(0, sep);
+            methName = userName.substr(sep + 1);
+            if (TzdOopManager::getClass(clsName))
+                isClassMember = true;
+        }
+    }
+
+    if (isClassMember)
+    {
+        TzdClassDef *cls = TzdOopManager::getClass(clsName);
+        if (methName.find("_ctor_") != std::string::npos)
+        {
+            size_t suffixPos = methName.rfind("_ctor_");
+            std::string ctorBase = methName.substr(0, suffixPos);
+            int paramCount = std::stoi(methName.substr(suffixPos + 6));
+            if (cls)
+            {
+                for (auto &ctor : cls->constructors)
+                {
+                    if (ctor.paramCount == paramCount)
+                    {
+                        ctor.jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
+                    }
+                }
+                if (cls->methods.count(ctorBase))
+                {
+                    cls->methods[ctorBase].jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
+                }
+            }
+            return;
+        }
+        if (methName.size() > 5 && methName.substr(methName.size() - 5) == "_ctor")
+            methName = methName.substr(0, methName.size() - 5);
+
+        size_t hashPos = methName.rfind('#');
+        if (hashPos != std::string::npos)
+        {
+            std::string baseMeth = methName.substr(0, hashPos);
+            size_t arity = (size_t)std::stoul(methName.substr(hashPos + 1));
+            if (cls)
+            {
+                if (ClassMethod *ov = cls->findMethod(baseMeth, arity))
+                    ov->jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
+                auto mIt = cls->methods.find(baseMeth);
+                if (mIt != cls->methods.end() && mIt->second.params.size() == arity)
+                    mIt->second.jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
+            }
+        }
+        else if (cls && cls->methods.count(methName))
+        {
+            cls->methods[methName].jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
+        }
+    }
+    else
+    {
+        bool linked = false;
+        for (auto it = scopes.rbegin(); it != scopes.rend(); ++it)
+        {
+            auto findResult = it->find(userName);
+            if (findResult != it->end() && findResult->second.type == TzdValue::FUNCTION)
+            {
+                findResult->second.ensureExtra().jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
+                linked = true;
+                break;
+            }
+            for (auto &pair : *it)
+            {
+                if (pair.second.type == TzdValue::FUNCTION && pair.second.extra && pair.second.extra->jitInternalName == symbol)
+                {
+                    pair.second.ensureExtra().jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
+                    linked = true;
+                    break;
+                }
+            }
+            if (linked) break;
+        }
+    }
+}
+
+void TzdInterpreter::jitPendingModule(const std::string &cacheKey, const std::string &cacheSource, bool saveToCache, const TzdCachedModuleMeta *moduleMeta)
+{
+    if (m_noJit || !m_jitEngine || !m_compiler)
         return;
+    if (m_pendingJitFunctions.empty())
+    {
+        if (saveToCache && !cacheKey.empty() && moduleMeta && moduleMeta->canBypassAntlr)
+        {
+            TzdJitCache::getInstance().save(
+                cacheKey, cacheSource,
+                TzdJitEngine::getOptLevel(),
+                TzdJitEngine::isJitDebugEnabled(),
+                "", {}, {}, {},
+                nullptr, 0, moduleMeta);
+        }
+        return;
+    }
 
     // 1. 提取模块并加入 JIT 引擎 (注意：此过程会触发编译)
+    std::vector<uint8_t> objBytes;
+    std::string initSym = m_compiler->getInitSymbolName();
+    std::vector<std::string> relocStrs = m_compiler->getRelocStrings();
+    std::vector<std::string> relocSels = m_compiler->getRelocSelectors();
     auto TSM = m_compiler->extractThreadSafeModule();
+    initSym = m_compiler->getInitSymbolName();
+    relocStrs = m_compiler->getRelocStrings();
+    relocSels = m_compiler->getRelocSelectors();
     if (TSM)
     {
-        m_jitEngine->addModule(std::move(TSM));
+        m_jitEngine->addModule(std::move(TSM), saveToCache ? &objBytes : nullptr);
     }
+
+    if (!initSym.empty())
+    {
+        auto initSymOrErr = m_jitEngine->lookupSymbol(initSym);
+        if (initSymOrErr)
+        {
+            auto initFn = reinterpret_cast<void (*)()>(initSymOrErr->getValue());
+            initFn();
+        }
+        else
+        {
+            llvm::consumeError(initSymOrErr.takeError());
+        }
+    }
+
+    std::vector<std::pair<std::string, std::string>> cacheSymbols;
 
     // 2. 遍历本次编译的所有符号 (内部名，如 add_v1)
     for (const std::string &symbol : m_pendingJitFunctions)
@@ -6191,102 +6856,27 @@ void TzdInterpreter::jitPendingModule()
             continue;
         }
 
-        // 获取生成的机器码地址
         void *addr = reinterpret_cast<void *>(symOrErr->getValue());
-
-        // 3. 映射回用户原始名称 (如 add_v1 -> add)
         std::string userName = symbol;
         if (m_jitNameToUserMap.count(symbol))
         {
             userName = m_jitNameToUserMap[symbol];
         }
-
-        // 4. 处理类成员方法 (逻辑：ClassName::MethodName 或 ClassName_MethodName)
-        std::string clsName, methName;
-        bool isClassMember = false;
-        size_t sep = userName.find("::");
-        if (sep != std::string::npos)
+        if (saveToCache)
         {
-            clsName = userName.substr(0, sep);
-            methName = userName.substr(sep + 2);
-            if (TzdOopManager::getClass(clsName))
-                isClassMember = true;
+            cacheSymbols.emplace_back(symbol, userName);
         }
-        else
-        {
-            sep = userName.find('_');
-            if (sep != std::string::npos)
-            {
-                clsName = userName.substr(0, sep);
-                methName = userName.substr(sep + 1);
-                if (TzdOopManager::getClass(clsName))
-                    isClassMember = true;
-            }
-        }
+        bindJitSymbol(symbol, userName, addr);
+    }
 
-        if (isClassMember)
-        {
-            TzdClassDef *cls = TzdOopManager::getClass(clsName);
-
-            // 修正构造函数特殊处理：ClassName_CtorName_ctor_N
-            if (methName.find("_ctor_") != std::string::npos)
-            {
-                size_t suffixPos = methName.rfind("_ctor_");
-                std::string ctorBase = methName.substr(0, suffixPos);
-                int paramCount = std::stoi(methName.substr(suffixPos + 6));
-                if (cls)
-                {
-                    for (auto &ctor : cls->constructors)
-                    {
-                        if (ctor.paramCount == paramCount)
-                        {
-                            ctor.jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
-                        }
-                    }
-                    if (cls->methods.count(ctorBase))
-                    {
-                        cls->methods[ctorBase].jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
-                    }
-                }
-                continue;
-            }
-            if (methName.size() > 5 && methName.substr(methName.size() - 5) == "_ctor")
-                methName = methName.substr(0, methName.size() - 5);
-
-            if (cls && cls->methods.count(methName))
-            {
-                // 更新类定义中的指针，所有实例都会同步生效
-                cls->methods[methName].jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
-                // std::cout << "[JIT] Method " << clsName << "::" << methName << " redefined." << std::endl;
-            }
-        }
-        else
-        {
-            // 5. 处理全局函数 (支持重定义的核心逻辑)
-            // 必须从 scopes 的末尾（最顶层作用域）向前查找。
-            // 这样能确保我们找到的是用户最后一次定义的那个 "add" 对象。
-            bool linked = false;
-            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it)
-            {
-                auto findResult = it->find(userName);
-                if (findResult != it->end() && findResult->second.type == TzdValue::FUNCTION)
-                {
-                    findResult->second.ensureExtra().jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
-                    linked = true;
-                    break;
-                }
-                for (auto &pair : *it)
-                {
-                    if (pair.second.type == TzdValue::FUNCTION && pair.second.extra && pair.second.extra->jitInternalName == symbol)
-                    {
-                        pair.second.ensureExtra().jittedPtr = reinterpret_cast<void (*)(void *, void *)>(addr);
-                        linked = true;
-                        break;
-                    }
-                }
-                if (linked) break;
-            }
-        }
+    if (saveToCache && !cacheKey.empty() && !objBytes.empty())
+    {
+        TzdJitCache::getInstance().save(
+            cacheKey, cacheSource,
+            TzdJitEngine::getOptLevel(),
+            TzdJitEngine::isJitDebugEnabled(),
+            initSym, cacheSymbols, relocStrs, relocSels,
+            objBytes.data(), objBytes.size(), moduleMeta);
     }
 
     // 6. Register worker pointers for TCO cross-function calls
@@ -6304,13 +6894,545 @@ void TzdInterpreter::jitPendingModule()
     m_compiler->setupExternalFunctions();
 }
 
+TzdCachedModuleMeta TzdInterpreter::buildCachedModuleMeta(TzdLangParser::ProgramContext *tree)
+{
+    TzdCachedModuleMeta meta;
+    if (!tree) return meta;
+    meta.canBypassAntlr = true;
+
+    std::function<bool(TzdLangParser::StatementContext *)> processStmt = [&](TzdLangParser::StatementContext *stmt) -> bool
+    {
+        if (auto modStmt = dynamic_cast<TzdLangParser::ModuleDeclStmtContext *>(stmt))
+        {
+            auto *mdecl = modStmt->moduleDeclaration();
+            if (!mdecl || !mdecl->qualifiedName() || !mdecl->block())
+                return false;
+            std::string modName = mdecl->qualifiedName()->getText();
+            if (!m_activeImportFilterModule.empty() && m_activeImportFilterModule != modName)
+                return true;
+            if (meta.moduleName.empty())
+                meta.moduleName = modName;
+            else if (meta.moduleName != modName)
+                return false;
+            for (auto *subStmt : mdecl->block()->statement())
+            {
+                if (!processStmt(subStmt))
+                    return false;
+            }
+            return true;
+        }
+        if (auto imp = dynamic_cast<TzdLangParser::ImportStmtContext *>(stmt))
+        {
+            if (!imp->importStatement() || !imp->importStatement()->STRING())
+                return false;
+            TzdCachedImport ci;
+            ci.rawPath = imp->importStatement()->STRING()->getText();
+            if (ci.rawPath.size() >= 2)
+                ci.rawPath = ci.rawPath.substr(1, ci.rawPath.size() - 2);
+            auto ids = imp->importStatement()->IDENTIFIER();
+            auto qn = imp->importStatement()->qualifiedName();
+            for (size_t i = 0; i < ids.size(); ++i)
+            {
+                std::string kw = ids[i]->getText();
+                if (kw == "from" && qn)
+                    ci.targetModule = qn->getText();
+                else if (kw == "to" && i + 1 < ids.size() && ids[i + 1]->getText() == "cache")
+                {
+                    ci.useCache = true;
+                    ++i;
+                }
+            }
+            meta.imports.push_back(std::move(ci));
+            return true;
+        }
+        if (auto fnStmt = dynamic_cast<TzdLangParser::FunDeclStmtContext *>(stmt))
+        {
+            auto fctx = fnStmt->functionDeclaration();
+            if (!fctx || !fctx->IDENTIFIER() || tzd_gpu::TzdGpuJitManager::isJitToGpuFunction(fctx))
+                return false;
+            std::string funcName = fctx->IDENTIFIER()->getText();
+            if (scopes.empty() || !scopes.back().count(funcName))
+                return false;
+            const TzdValue &fv = scopes.back()[funcName];
+            if (fv.type != TzdValue::FUNCTION || !fv.extra || fv.extra->isVararg)
+                return false;
+            const std::string &sym = fv.extra->jitInternalName;
+            if (!fv.extra->jittedPtr && !m_pendingJitFunctions.count(sym))
+                return false;
+            TzdCachedFunc cf;
+            cf.name = funcName;
+            cf.jitInternalName = sym;
+            cf.params = fv.extra->params;
+            cf.paramTypes = fv.extra->paramTypes;
+            cf.returnType = fv.extra->returnType;
+            cf.isVararg = fv.extra->isVararg;
+            cf.line = (int32_t)fv.extra->line;
+            cf.column = (int32_t)fv.extra->column;
+            meta.functions.push_back(std::move(cf));
+            return true;
+        }
+        if (auto clsStmt = dynamic_cast<TzdLangParser::ClassDeclStmtContext *>(stmt))
+        {
+            auto cctx = clsStmt->classDeclaration();
+            if (!cctx || cctx->qualifiedName().empty())
+                return false;
+            std::string fullName = cctx->qualifiedName(0)->getText();
+            TzdClassDef *cls = TzdOopManager::getClass(fullName);
+            if (!cls || !cls->annotations.empty())
+                return false;
+            TzdCachedClass cc;
+            cc.fullName = cls->fullName;
+            cc.simpleName = cls->simpleName;
+            cc.parentName = cls->parentName;
+
+            for (const auto &[fname, f] : cls->fields)
+            {
+                TzdCachedField cf;
+                cf.name = f.name;
+                cf.type = f.type;
+                cf.fieldIndex = cls->getFieldIndex(f.name);
+                cf.isStatic = f.isStatic;
+                cf.isConst = f.isConst;
+                cf.isPrivate = f.isPrivate;
+                cf.isProtected = f.isProtected;
+
+                if (f.constValue)
+                {
+                    switch (f.constValue->type)
+                    {
+                    case TzdValue::LONG:
+                        cf.defaultKind = 1;
+                        cf.defaultInt = f.constValue->lVal;
+                        break;
+                    case TzdValue::DOUBLE:
+                        cf.defaultKind = 2;
+                        cf.defaultDouble = f.constValue->dVal;
+                        break;
+                    case TzdValue::BOOL:
+                        cf.defaultKind = 3;
+                        cf.defaultBool = f.constValue->bVal;
+                        break;
+                    case TzdValue::STRING:
+                        cf.defaultKind = 4;
+                        cf.defaultStr = f.constValue->sVal;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                else if (f.initExpr != nullptr)
+                {
+                    auto unwrapAtom = [](TzdLangParser::ExpressionContext *e) -> antlr4::tree::ParseTree * {
+                        if (auto *ae = dynamic_cast<TzdLangParser::AtomExprContext *>(e))
+                            return ae->atom();
+                        return e;
+                    };
+                    antlr4::tree::ParseTree *node = unwrapAtom(f.initExpr);
+                    if (auto *ie = dynamic_cast<TzdLangParser::IntExprContext *>(node))
+                    {
+                        try {
+                            cf.defaultKind = 1;
+                            cf.defaultInt = std::stoll(ie->getText(), nullptr, 0);
+                        } catch (...) { return false; }
+                    }
+                    else if (auto *fe = dynamic_cast<TzdLangParser::FloatExprContext *>(node))
+                    {
+                        try {
+                            cf.defaultKind = 2;
+                            cf.defaultDouble = std::stod(fe->getText());
+                        } catch (...) { return false; }
+                    }
+                    else if (dynamic_cast<TzdLangParser::BoolTrueExprContext *>(node))
+                    {
+                        cf.defaultKind = 3;
+                        cf.defaultBool = true;
+                    }
+                    else if (dynamic_cast<TzdLangParser::BoolFalseExprContext *>(node))
+                    {
+                        cf.defaultKind = 3;
+                        cf.defaultBool = false;
+                    }
+                    else if (auto *se = dynamic_cast<TzdLangParser::StringExprContext *>(node))
+                    {
+                        std::string s = se->getText();
+                        if (s.size() >= 2 && (s.front() == '"' || s.front() == '\''))
+                            s = s.substr(1, s.size() - 2);
+                        cf.defaultKind = 4;
+                        cf.defaultStr = unescapeString(s);
+                    }
+                    else if (dynamic_cast<TzdLangParser::NullExprContext *>(node))
+                    {
+                        cf.defaultKind = 0;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+                cc.fields.push_back(std::move(cf));
+            }
+            auto hasPendingMethodSym = [&](const std::string &userMethodName) -> bool {
+                for (const auto &kv : m_jitNameToUserMap)
+                {
+                    if (kv.second == userMethodName && m_pendingJitFunctions.count(kv.first))
+                        return true;
+                }
+                return false;
+            };
+            for (const auto &ct : cls->constructors)
+            {
+                std::string userCtor = cls->fullName + "::" + cls->simpleName + "_ctor_" + std::to_string(ct.paramCount);
+                if (ct.isNative || ct.isVararg ||
+                    (!ct.jittedPtr && !m_pendingJitFunctions.count(ct.jitSymbolName) && !hasPendingMethodSym(userCtor)))
+                {
+                    return false;
+                }
+                TzdCachedCtor cct;
+                cct.jitSymbolName = ct.jitSymbolName;
+                cct.params = ct.params;
+                cct.paramTypes = ct.paramTypes;
+                cct.isVararg = ct.isVararg;
+                cct.line = (int32_t)ct.line;
+                cct.column = (int32_t)ct.column;
+                cc.constructors.push_back(std::move(cct));
+            }
+            for (const auto &[mname, m] : cls->methods)
+            {
+                if (m.isNative || m.isAnnotation) continue;
+                if (mname == cls->simpleName) continue;
+                if (m.isVararg)
+                    return false;
+                std::string expectedSym = cls->fullName + "_" + mname;
+                std::string userMeth = cls->fullName + "::" + mname;
+                if (!m.isAbstract && !m.jittedPtr && !m_pendingJitFunctions.count(expectedSym) && !hasPendingMethodSym(userMeth))
+                    return false;
+                TzdCachedMethod cm;
+                cm.name = m.name;
+                cm.jitInternalName = expectedSym;
+                cm.params = m.params;
+                cm.paramTypes = m.paramTypes;
+                cm.returnType = m.returnType;
+                cm.isStatic = m.isStatic;
+                cm.isPrivate = m.isPrivate;
+                cm.isProtected = m.isProtected;
+                cm.isAbstract = m.isAbstract;
+                cm.isVararg = m.isVararg;
+                cm.line = (int32_t)m.line;
+                cm.column = (int32_t)m.column;
+                cc.methods.push_back(std::move(cm));
+            }
+            meta.classes.push_back(std::move(cc));
+            return true;
+        }
+        return false;
+    };
+
+    for (auto stmt : tree->statement())
+    {
+        if (!processStmt(stmt))
+        {
+            meta.canBypassAntlr = false;
+            return meta;
+        }
+    }
+    return meta;
+}
+
+void TzdInterpreter::applyCachedModuleMeta(const TzdCachedModuleMeta &meta)
+{
+    std::string sourceFile = m_scriptPathStack.empty() ? m_currentExecutingFile : m_scriptPathStack.back().string();
+
+    for (const auto &imp : meta.imports)
+    {
+        tzd_policy::enforceFeature(tzd_policy::POLICY_IMPORT, "import 模块导入");
+        std::string absolutePath = resolveImportPath(imp.rawPath);
+        if (absolutePath.empty())
+            throw std::runtime_error("[Import Error] 找不到模块或文件: " + imp.rawPath);
+
+        std::string importKey = absolutePath + (imp.targetModule.empty() ? "" : ("::" + imp.targetModule));
+        if (m_importedModuleKeys.count(importKey) || (imp.targetModule.empty() && m_importedFiles.count(absolutePath)))
+        {
+            if (!imp.targetModule.empty() && m_moduleScopes.count(imp.targetModule) && !scopes.empty())
+            {
+                for (const auto &kv : m_moduleScopes[imp.targetModule])
+                {
+                    if (kv.second.type == TzdValue::FUNCTION ||
+                        kv.second.type == TzdValue::NATIVE_FUNCTION ||
+                        kv.second.type == TzdValue::CLASS_DEF)
+                    {
+                        scopes.back()[kv.first] = kv.second;
+                    }
+                }
+            }
+            continue;
+        }
+        if (!imp.targetModule.empty() && m_moduleScopes.count(imp.targetModule) && !scopes.empty())
+        {
+            m_importedModuleKeys.insert(importKey);
+            for (const auto &kv : m_moduleScopes[imp.targetModule])
+            {
+                if (kv.second.type == TzdValue::FUNCTION ||
+                    kv.second.type == TzdValue::NATIVE_FUNCTION ||
+                    kv.second.type == TzdValue::CLASS_DEF)
+                {
+                    scopes.back()[kv.first] = kv.second;
+                }
+            }
+            continue;
+        }
+
+        if (imp.targetModule.empty())
+            m_importedFiles.insert(absolutePath);
+        m_importedModuleKeys.insert(importKey);
+
+        std::string savedFilter = m_activeImportFilterModule;
+        bool savedForceCache = m_forceCacheNextLoad;
+        m_activeImportFilterModule = imp.targetModule;
+        m_forceCacheNextLoad = imp.useCache;
+        try
+        {
+            this->loadScriptFromFile(absolutePath);
+        }
+        catch (...)
+        {
+            m_activeImportFilterModule = savedFilter;
+            m_forceCacheNextLoad = savedForceCache;
+            throw;
+        }
+        m_activeImportFilterModule = savedFilter;
+        m_forceCacheNextLoad = savedForceCache;
+    }
+
+    for (const auto &cc : meta.classes)
+    {
+        if (TzdClassDef *existing = TzdOopManager::getClass(cc.fullName))
+        {
+            TzdValue classVal(existing);
+            setVariable(cc.fullName, classVal);
+            if (cc.simpleName != cc.fullName)
+                setVariable(cc.simpleName, classVal);
+            continue;
+        }
+        TzdClassDef *newClass = new TzdClassDef(cc.fullName);
+        newClass->simpleName = cc.simpleName;
+        newClass->parentName = cc.parentName;
+        if (!cc.parentName.empty())
+        {
+            if (TzdClassDef *parentCls = TzdOopManager::getClass(cc.parentName))
+            {
+                parentCls->derivedClasses.push_back(newClass);
+            }
+        }
+
+        for (const auto &cf : cc.fields)
+        {
+            ClassField f;
+            f.name = cf.name;
+            f.type = cf.type;
+            f.declaringClass = cc.fullName;
+            f.isStatic = cf.isStatic;
+            f.isConst = cf.isConst;
+            f.isPrivate = cf.isPrivate;
+            f.isProtected = cf.isProtected;
+            TzdValue defVal;
+            if (cf.defaultKind == 1) defVal = TzdValue((long long)cf.defaultInt);
+            else if (cf.defaultKind == 2) defVal = TzdValue(cf.defaultDouble);
+            else if (cf.defaultKind == 3) defVal = TzdValue(cf.defaultBool);
+            else if (cf.defaultKind == 4) defVal = TzdValue(cf.defaultStr);
+            if (cf.defaultKind != 0)
+            {
+                f.constValue = new TzdValue(defVal);
+            }
+            if (cf.isStatic)
+            {
+                newClass->staticValues[cf.name] = defVal;
+            }
+            newClass->fields[cf.name] = f;
+            if (!cf.isStatic && cf.fieldIndex >= 0)
+            {
+                newClass->fieldIndices.push_back({cf.name, cf.fieldIndex});
+            }
+        }
+
+        for (const auto &cct : cc.constructors)
+        {
+            ClassConstructor ct;
+            ct.params = cct.params;
+            ct.paramTypes = cct.paramTypes;
+            ct.paramCount = (int)cct.params.size();
+            ct.isVararg = cct.isVararg;
+            ct.jitSymbolName = cct.jitSymbolName;
+            ct.sourceFile = sourceFile;
+            ct.line = cct.line;
+            ct.column = cct.column;
+
+            ClassMethod cm;
+            cm.name = cc.simpleName;
+            cm.params = cct.params;
+            cm.paramTypes = cct.paramTypes;
+            cm.isVararg = cct.isVararg;
+            cm.sourceFile = sourceFile;
+            cm.line = cct.line;
+            cm.column = cct.column;
+            cm.declaringClass = cc.fullName;
+            newClass->methods[cc.simpleName] = cm;
+            newClass->constructors.push_back(std::move(ct));
+        }
+
+        for (const auto &cm : cc.methods)
+        {
+            ClassMethod m;
+            m.name = cm.name;
+            m.declaringClass = cc.fullName;
+            m.isStatic = cm.isStatic;
+            m.isPrivate = cm.isPrivate;
+            m.isProtected = cm.isProtected;
+            m.isAbstract = cm.isAbstract;
+            m.isVararg = cm.isVararg;
+            m.params = cm.params;
+            m.paramTypes = cm.paramTypes;
+            m.returnType = cm.returnType;
+            m.sourceFile = sourceFile;
+            m.line = cm.line;
+            m.column = cm.column;
+            newClass->methods[cm.name] = m;
+        }
+
+        TzdOopManager::registerClass(newClass);
+        TzdValue classVal(newClass);
+        setVariable(cc.fullName, classVal);
+        if (cc.simpleName != cc.fullName)
+            setVariable(cc.simpleName, classVal);
+    }
+
+    for (const auto &cf : meta.functions)
+    {
+        TzdValue funcVal(cf.name, cf.params, nullptr, cf.returnType);
+        funcVal.type = TzdValue::FUNCTION;
+        auto &ex = funcVal.ensureExtra();
+        ex.paramTypes = cf.paramTypes;
+        ex.returnType = cf.returnType;
+        ex.isVararg = cf.isVararg;
+        ex.jitInternalName = cf.jitInternalName;
+        ex.sourceFile = sourceFile;
+        ex.line = cf.line;
+        ex.column = cf.column;
+        scopes.back()[cf.name] = funcVal;
+    }
+
+    if (!meta.moduleName.empty() && !scopes.empty())
+    {
+        auto &modScope = m_moduleScopes[meta.moduleName];
+        for (const auto &cc : meta.classes)
+        {
+            if (TzdClassDef *cls = TzdOopManager::getClass(cc.fullName))
+            {
+                TzdValue cv(cls);
+                modScope[cc.fullName] = cv;
+                if (cc.simpleName != cc.fullName)
+                    modScope[cc.simpleName] = cv;
+            }
+        }
+        for (const auto &cf : meta.functions)
+        {
+            auto it = scopes.back().find(cf.name);
+            if (it != scopes.back().end())
+                modScope[cf.name] = it->second;
+        }
+    }
+}
+
 std::any TzdInterpreter::visitFunDeclStmt(TzdLangParser::FunDeclStmtContext *ctx)
 {
     return visit(ctx->functionDeclaration());
 }
 
+static std::string resolvePlatformDllAttr(const std::unordered_map<std::string, std::string> &attrs)
+{
+#ifdef _WIN32
+    static const char *keys[] = {"dll_win", "win", "windows", "dll"};
+#elif defined(__APPLE__)
+    static const char *keys[] = {"dll_macos", "macos", "dylib", "dll"};
+#else
+    static const char *keys[] = {"dll_linux", "linux", "so", "dll"};
+#endif
+    for (const char *k : keys)
+    {
+        auto it = attrs.find(k);
+        if (it != attrs.end() && !it->second.empty())
+            return it->second;
+    }
+    return "";
+}
+
+#ifdef _WIN32
+static HMODULE loadNativeDllSmart(const std::string &dllPath, const std::vector<fs::path> &scriptPathStack)
+{
+    if (dllPath.empty())
+        return nullptr;
+    HMODULE hLib = LoadLibraryA(dllPath.c_str());
+    if (hLib)
+        return hLib;
+
+    std::error_code ec;
+    std::vector<fs::path> searchDirs;
+    if (!scriptPathStack.empty())
+    {
+        fs::path base = scriptPathStack.back().parent_path();
+        searchDirs.push_back(base);
+        searchDirs.push_back(base / "native");
+        searchDirs.push_back(base.parent_path() / "native");
+    }
+    std::vector<fs::path> pkgRoots = { fs::current_path(ec) / "tzd_packages" };
+    wchar_t exeBuf[MAX_PATH] = {0};
+    if (GetModuleFileNameW(nullptr, exeBuf, MAX_PATH))
+    {
+        fs::path ed = fs::path(exeBuf).parent_path();
+        pkgRoots.push_back(ed / "tzd_packages");
+        pkgRoots.push_back(ed.parent_path() / "tzd_packages");
+        pkgRoots.push_back(ed.parent_path().parent_path() / "tzd_packages");
+    }
+    for (const auto &pr : pkgRoots)
+    {
+        if (!fs::exists(pr, ec) || !fs::is_directory(pr, ec))
+            continue;
+        for (const auto &pkgEntry : fs::directory_iterator(pr, ec))
+        {
+            if (pkgEntry.is_directory(ec))
+            {
+                searchDirs.push_back(pkgEntry.path() / "native");
+                searchDirs.push_back(pkgEntry.path());
+            }
+        }
+    }
+    fs::path rel(dllPath);
+    for (const auto &d : searchDirs)
+    {
+        fs::path cand = d / rel;
+        if (fs::exists(cand, ec))
+        {
+            hLib = LoadLibraryExW(cand.wstring().c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (hLib)
+                return hLib;
+        }
+        if (rel.has_filename())
+        {
+            fs::path candFn = d / rel.filename();
+            if (fs::exists(candFn, ec))
+            {
+                hLib = LoadLibraryExW(candFn.wstring().c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                if (hLib)
+                    return hLib;
+            }
+        }
+    }
+    return nullptr;
+}
+#endif
+
 std::any TzdInterpreter::visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmtContext *ctx)
 {
+    tzd_policy::enforceFeature(tzd_policy::POLICY_NATIVE_DECL, "native fun 声明");
     auto decl = ctx->nativeFunctionDeclaration();
     std::string funcName = decl->IDENTIFIER()->getText();
 
@@ -6342,7 +7464,7 @@ std::any TzdInterpreter::visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmt
     }
 
     // --- 2. 提取关键属性 ---
-    std::string dllPath = attrs.count("dll") ? attrs["dll"] : "";
+    std::string dllPath = resolvePlatformDllAttr(attrs);
     std::string libFuncName = attrs.count("fun") ? attrs["fun"] : funcName;
     int prototype = attrs.count("prototype") ? std::stoi(attrs["prototype"]) : 0;
     std::string typeStr = attrs.count("type") ? attrs["type"] : "";
@@ -6350,14 +7472,16 @@ std::any TzdInterpreter::visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmt
 
     // --- 3. 加载 DLL/函数地址 ---
 #ifdef _WIN32
-    HMODULE hLib = LoadLibraryA(dllPath.c_str());
+    HMODULE hLib = loadNativeDllSmart(dllPath, m_scriptPathStack);
     if (!hLib)
         throw TzdRuntimeException("Cannot load DLL: " + dllPath, ctx->start);
+    tzd_invoke_native_onload((void *)hLib, this);
     void *procAddr = (void *)GetProcAddress(hLib, libFuncName.c_str());
 #else
     void *hLib = dlopen(dllPath.c_str(), RTLD_LAZY);
     if (!hLib)
         throw TzdRuntimeException("Cannot load lib: " + dllPath, ctx->start);
+    tzd_invoke_native_onload(hLib, this);
     void *procAddr = dlsym(hLib, libFuncName.c_str());
 #endif
 
@@ -6885,6 +8009,18 @@ std::any TzdInterpreter::visitAssignmentExpr(TzdLangParser::AssignmentExprContex
 
         if (leftBase.type == TzdValue::INSTANCE)
         {
+            if (leftBase.instanceVal && leftBase.instanceVal->definition)
+            {
+                if (const TzdMemberSlot *slot = leftBase.instanceVal->definition->tzdDispatch.find(tzdInternSelector(fieldName)))
+                {
+                    if ((slot->isPrivate || slot->isProtected) &&
+                        !TzdClassDef::canAccessMember(slot->isPrivate, slot->isProtected, slot->declaringCls,
+                                                      m_activeClassStack.empty() ? nullptr : m_activeClassStack.back()))
+                    {
+                        throw TzdRuntimeException("访问权限错误: 无法在外部访问私有/受保护成员 '" + fieldName + "'", ctx->getStart());
+                    }
+                }
+            }
             TzdValue oldVal = leftBase.instanceVal->getMember(fieldName);
             TzdValue finalVal = calculateCompound(oldVal, rightVal);
             try
@@ -6900,6 +8036,18 @@ std::any TzdInterpreter::visitAssignmentExpr(TzdLangParser::AssignmentExprContex
         else if (leftBase.type == TzdValue::CLASS_DEF)
         {
             TzdClassDef *cls = leftBase.classDefVal;
+            if (cls)
+            {
+                if (const TzdMemberSlot *slot = cls->tzdDispatch.find(tzdInternSelector(fieldName)))
+                {
+                    if ((slot->isPrivate || slot->isProtected) &&
+                        !TzdClassDef::canAccessMember(slot->isPrivate, slot->isProtected, slot->declaringCls,
+                                                      m_activeClassStack.empty() ? nullptr : m_activeClassStack.back()))
+                    {
+                        throw TzdRuntimeException("访问权限错误: 无法在外部访问私有/受保护静态成员 '" + fieldName + "'", ctx->getStart());
+                    }
+                }
+            }
             TzdValue oldVal = cls->staticValues.count(fieldName) ? cls->staticValues[fieldName] : TzdValue(0.0);
             TzdValue finalVal = calculateCompound(oldVal, rightVal);
             ClassField *f = cls->findField(fieldName);
@@ -7071,6 +8219,22 @@ std::any TzdInterpreter::visitAdditiveExpr(TzdLangParser::AdditiveExprContext *c
     {
         long long offset = (right.type == TzdValue::ULONG) ? (long long)right.ulVal : (long long)getAsDouble(right);
         result = TzdValue((void *)((char *)left.ptrVal + (isPlus ? offset : -offset)));
+    }
+    else if (left.type >= TzdValue::SBYTE && left.type <= TzdValue::LONG &&
+             right.type >= TzdValue::SBYTE && right.type <= TzdValue::LONG)
+    {
+        long long lv = left.lVal, rv = right.lVal;
+        bool ovf = isPlus ? ((rv > 0 && lv > LLONG_MAX - rv) || (rv < 0 && lv < LLONG_MIN - rv))
+                          : ((rv < 0 && lv > LLONG_MAX + rv) || (rv > 0 && lv < LLONG_MIN + rv));
+        if (ovf)
+        {
+            std::string a = to_bigint_str(left), b = to_bigint_str(right);
+            result = wrap_if_oop_instance(left, right, make_bigint(isPlus ? bigint_add(a, b) : bigint_sub(a, b)));
+        }
+        else
+        {
+            result = TzdValue((long long)(isPlus ? (lv + rv) : (lv - rv)));
+        }
     }
     else
     {
@@ -7639,8 +8803,8 @@ std::any TzdInterpreter::visitForEachStmt(TzdLangParser::ForEachStmtContext *ctx
     }
 
     struct ForEachScopeGuard {
-        std::vector<std::unordered_map<std::string, TzdValue>>& s;
-        ForEachScopeGuard(std::vector<std::unordered_map<std::string, TzdValue>>& sc) : s(sc) {
+        std::deque<std::unordered_map<std::string, TzdValue>>& s;
+        ForEachScopeGuard(std::deque<std::unordered_map<std::string, TzdValue>>& sc) : s(sc) {
             s.push_back(std::unordered_map<std::string, TzdValue>());
         }
         ~ForEachScopeGuard() {
@@ -8000,6 +9164,17 @@ std::any TzdInterpreter::visitRelationalExpr(TzdLangParser::RelationalExprContex
         return TzdValue(c <= 0);
     }
 
+    if (left.type == TzdValue::STRING && right.type == TzdValue::STRING)
+    {
+        if (ctx->GT())
+            return TzdValue(left.sVal > right.sVal);
+        if (ctx->LT())
+            return TzdValue(left.sVal < right.sVal);
+        if (ctx->GE())
+            return TzdValue(left.sVal >= right.sVal);
+        return TzdValue(left.sVal <= right.sVal);
+    }
+
     double l = getAsDouble(left), r = getAsDouble(right);
     if (ctx->GT())
         return TzdValue(l > r);
@@ -8185,9 +9360,28 @@ std::any TzdInterpreter::visitStringExpr(TzdLangParser::StringExprContext *ctx)
 
 std::any TzdInterpreter::visitImportStmt(TzdLangParser::ImportStmtContext *ctx)
 {
+    tzd_policy::enforceFeature(tzd_policy::POLICY_IMPORT, "import 模块导入");
     std::string rawPath = ctx->importStatement()->STRING()->getText();
     if (rawPath.size() >= 2)
         rawPath = rawPath.substr(1, rawPath.size() - 2);
+
+    std::string targetModule;
+    bool useCache = false;
+    auto ids = ctx->importStatement()->IDENTIFIER();
+    auto qn = ctx->importStatement()->qualifiedName();
+    for (size_t i = 0; i < ids.size(); ++i)
+    {
+        std::string kw = ids[i]->getText();
+        if (kw == "from" && qn)
+        {
+            targetModule = qn->getText();
+        }
+        else if (kw == "to" && i + 1 < ids.size() && ids[i + 1]->getText() == "cache")
+        {
+            useCache = true;
+            ++i;
+        }
+    }
 
     std::string absolutePath = resolveImportPath(rawPath);
 
@@ -8196,14 +9390,113 @@ std::any TzdInterpreter::visitImportStmt(TzdLangParser::ImportStmtContext *ctx)
         throw TzdRuntimeException("[Import Error] 找不到模块或文件: " + rawPath, ctx->getStart());
     }
 
-    if (m_importedFiles.count(absolutePath))
+    std::string importKey = absolutePath + (targetModule.empty() ? "" : ("::" + targetModule));
+    if (m_importedModuleKeys.count(importKey) || (targetModule.empty() && m_importedFiles.count(absolutePath)))
     {
+        if (!targetModule.empty() && m_moduleScopes.count(targetModule) && !scopes.empty())
+        {
+            for (const auto &kv : m_moduleScopes[targetModule])
+            {
+                if (kv.second.type == TzdValue::FUNCTION ||
+                    kv.second.type == TzdValue::NATIVE_FUNCTION ||
+                    kv.second.type == TzdValue::CLASS_DEF)
+                {
+                    scopes.back()[kv.first] = kv.second;
+                }
+            }
+        }
+        return TzdValue(true);
+    }
+    if (!targetModule.empty() && m_moduleScopes.count(targetModule) && !scopes.empty())
+    {
+        m_importedModuleKeys.insert(importKey);
+        for (const auto &kv : m_moduleScopes[targetModule])
+        {
+            if (kv.second.type == TzdValue::FUNCTION ||
+                kv.second.type == TzdValue::NATIVE_FUNCTION ||
+                kv.second.type == TzdValue::CLASS_DEF)
+            {
+                scopes.back()[kv.first] = kv.second;
+            }
+        }
         return TzdValue(true);
     }
 
-    m_importedFiles.insert(absolutePath);
-    this->loadScriptFromFile(absolutePath);
+    if (targetModule.empty())
+        m_importedFiles.insert(absolutePath);
+    m_importedModuleKeys.insert(importKey);
 
+    std::string savedFilter = m_activeImportFilterModule;
+    bool savedForceCache = m_forceCacheNextLoad;
+    m_activeImportFilterModule = targetModule;
+    m_forceCacheNextLoad = useCache;
+    try
+    {
+        this->loadScriptFromFile(absolutePath);
+    }
+    catch (...)
+    {
+        m_activeImportFilterModule = savedFilter;
+        m_forceCacheNextLoad = savedForceCache;
+        throw;
+    }
+    m_activeImportFilterModule = savedFilter;
+    m_forceCacheNextLoad = savedForceCache;
+
+    return TzdValue(true);
+}
+
+std::any TzdInterpreter::visitModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext *ctx)
+{
+    auto *mdecl = ctx->moduleDeclaration();
+    if (!mdecl || !mdecl->qualifiedName() || !mdecl->block())
+        return TzdValue();
+
+    std::string modName = mdecl->qualifiedName()->getText();
+    if (!m_activeImportFilterModule.empty() && m_activeImportFilterModule != modName)
+    {
+        return TzdValue();
+    }
+
+    // Isolated module scope: each module maintains its own global symbol table
+    auto &modScope = m_moduleScopes[modName];
+    std::string savedFilter = m_activeImportFilterModule;
+    m_activeImportFilterModule.clear();
+
+    scopes.push_back(modScope);
+    try
+    {
+        for (auto *stmt : mdecl->block()->statement())
+        {
+            visit(stmt);
+        }
+        modScope = scopes.back();
+        scopes.pop_back();
+    }
+    catch (...)
+    {
+        if (!scopes.empty()) scopes.pop_back();
+        m_activeImportFilterModule = savedFilter;
+        throw;
+    }
+    m_activeImportFilterModule = savedFilter;
+
+    // Attach isolated module scope to functions defined inside this module and export public symbols to caller
+    auto modScopePtr = std::make_shared<std::unordered_map<std::string, TzdValue>>(modScope);
+    for (auto &kv : modScope)
+    {
+        if (kv.second.type == TzdValue::FUNCTION)
+        {
+            kv.second.ensureExtra().closureScope = modScopePtr;
+        }
+        if (!scopes.empty() &&
+            (kv.second.type == TzdValue::FUNCTION ||
+             kv.second.type == TzdValue::NATIVE_FUNCTION ||
+             kv.second.type == TzdValue::CLASS_DEF))
+        {
+            scopes.back()[kv.first] = kv.second;
+        }
+    }
     return TzdValue(true);
 }
 
@@ -8282,6 +9575,9 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             validateAnnotationUsage(member->annotationUsage());
         }
 
+        bool isPriv = (member->accessModifier() && member->accessModifier()->KW_PRIVATE() != nullptr);
+        bool isProt = (member->accessModifier() && member->accessModifier()->KW_PROTECTED() != nullptr);
+
         // B. 处理原生方法 (Native Function)
         if (member->nativeFunctionDeclaration())
         {
@@ -8301,12 +9597,22 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             }
 
             void *procAddr = nullptr;
-            std::string dll = attrs["dll"];
+            std::string dll = resolvePlatformDllAttr(attrs);
             std::string realFun = attrs.count("fun") ? attrs["fun"] : funcName;
 #ifdef _WIN32
-            HMODULE hLib = LoadLibraryA(dll.c_str());
+            HMODULE hLib = loadNativeDllSmart(dll, m_scriptPathStack);
             if (hLib)
+            {
+                tzd_invoke_native_onload((void *)hLib, this);
                 procAddr = (void *)GetProcAddress(hLib, realFun.c_str());
+            }
+#else
+            void *hLib = dlopen(dll.c_str(), RTLD_LAZY);
+            if (hLib)
+            {
+                tzd_invoke_native_onload(hLib, this);
+                procAddr = dlsym(hLib, realFun.c_str());
+            }
 #endif
             if (!procAddr)
                 throw TzdRuntimeException("FFI 错误: 无法加载原生方法 " + realFun, nDecl->getStart());
@@ -8316,10 +9622,13 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             m.name = funcName;
             m.isNative = true;
             m.isStatic = (attrs["static"] == "true");
+            m.isPrivate = isPriv;
+            m.isProtected = isProt;
             m.returnType = retType;
+            parseParamList(nDecl->paramList(), m.params, m.paramTypes, m.isVararg);
             m.nativeWrapper = TzdFFIAdapter::buildWrapper(procAddr, realFun, attrs["type"], retType);
             m.declaringClass = newClass->fullName;
-            newClass->methods[funcName] = m;
+            newClass->addMethod(m);
             continue;
         }
 
@@ -8340,6 +9649,9 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             ClassField f;
             f.name = fieldName;
             f.type = typeName;
+            f.declaringClass = newClass->fullName;
+            f.isPrivate = isPriv;
+            f.isProtected = isProt;
             if (varCtx->expression())
                 f.initExpr = varCtx->expression();
             newClass->fields[fieldName] = f;
@@ -8356,7 +9668,10 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             ClassField f;
             f.name = fieldName;
             f.type = typeName;
+            f.declaringClass = newClass->fullName;
             f.isStatic = true;
+            f.isPrivate = isPriv;
+            f.isProtected = isProt;
             newClass->fields[fieldName] = f;
 
             TzdValue staticVal(0LL);
@@ -8384,8 +9699,11 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             ClassField f;
             f.name = fieldName;
             f.type = typeName;
+            f.declaringClass = newClass->fullName;
             f.isStatic = true;
             f.isConst = true;
+            f.isPrivate = isPriv;
+            f.isProtected = isProt;
             newClass->fields[fieldName] = f;
 
             TzdValue constVal(0LL);
@@ -8411,6 +9729,8 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             std::string mName = methodCtx->IDENTIFIER()->getText();
             ClassMethod m;
             m.name = mName;
+            m.isPrivate = isPriv;
+            m.isProtected = isProt;
             m.returnType = methodCtx->typeType() ? methodCtx->typeType()->getText() : "";
             m.body = methodCtx->block();
             parseParamList(methodCtx->paramList(), m.params, m.paramTypes, m.isVararg);
@@ -8420,7 +9740,7 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             m.column = (int)methodCtx->getStart()->getCharPositionInLine();
             m.declaringClass = newClass->fullName;
 
-            newClass->methods[mName] = m;
+            newClass->addMethod(m);
         }
 
         // F. 处理静态方法 (static fun)
@@ -8429,6 +9749,8 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             std::string mName = smCtx->IDENTIFIER()->getText();
             ClassMethod m;
             m.name = mName;
+            m.isPrivate = isPriv;
+            m.isProtected = isProt;
             m.isStatic = true;
             m.returnType = smCtx->typeType() ? smCtx->typeType()->getText() : "";
             m.body = smCtx->block();
@@ -8438,7 +9760,7 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
             m.column = (int)smCtx->getStart()->getCharPositionInLine();
             m.declaringClass = newClass->fullName;
 
-            newClass->methods[mName] = m;
+            newClass->addMethod(m);
         }
 
         // G. 处理构造函数（支持重载：按参数个数区分）
@@ -8515,7 +9837,7 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
     }
 
     // --- 7. 第二阶段：JIT 编译类方法与构造函数 (类已完全注册，可互相引用) ---
-    if (!m_noJit && m_jitEngine && m_compiler)
+    if (!m_noJit && m_jitEngine && m_compiler && !m_suppressJitEmit)
     {
         for (auto member : ctx->classBody()->classMember())
         {
@@ -8525,31 +9847,75 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
 
             try
             {
+                bool useMethodCache = isJitCacheAnnotation(member->annotationUsage());
+                std::string fileKey = m_currentExecutingFile.empty() ? "memory" : m_currentExecutingFile;
                 if (auto methodCtx = dynamic_cast<TzdLangParser::MethodDeclContext *>(decl))
                 {
                     std::string mName = methodCtx->IDENTIFIER()->getText();
-                    auto mIt = newClass->methods.find(mName);
-                    if (mIt != newClass->methods.end() && !mIt->second.isVararg)
+                    size_t pCount = methodCtx->paramList() ? methodCtx->paramList()->param().size() : 0;
+                    ClassMethod *targetM = newClass->findMethod(mName, pCount);
+                    if (targetM && !targetM->isVararg)
                     {
-                        std::string userMethodName = fullName + "::" + mName;
-                        std::string jitName = fullName + "_" + mName + "_v" + std::to_string(m_funcVersion++);
-                        m_compiler->compileClassMethod(ctx, methodCtx, jitName);
-                        m_pendingJitFunctions.insert(jitName);
-                        m_jitNameToUserMap[jitName] = userMethodName;
+                        std::string userMethodName = fullName + "::" + mName + "#" + std::to_string(pCount);
+                        if (useMethodCache)
+                        {
+                            std::string cacheKey = fileKey + "::fn::" + fullName + "." + mName + "#" + std::to_string(pCount);
+                            std::string symName = makeDeterministicCacheSym(cacheKey, fullName + "_" + mName + "_" + std::to_string(pCount));
+                            void (*fnPtr)(void *, void *) = compileOrLoadCachedMethod(
+                                m_jitEngine.get(), cacheKey, member->getText(), symName, userMethodName,
+                                [&](TzdCompiler &comp) {
+                                    comp.compileClassMethod(ctx, methodCtx, symName);
+                                });
+                            if (fnPtr)
+                            {
+                                targetM->jittedPtr = fnPtr;
+                                auto mIt = newClass->methods.find(mName);
+                                if (mIt != newClass->methods.end() && mIt->second.params.size() == pCount)
+                                    mIt->second.jittedPtr = fnPtr;
+                            }
+                        }
+                        else
+                        {
+                            std::string jitName = fullName + "_" + mName + "_" + std::to_string(pCount) + "_v" + std::to_string(m_funcVersion++);
+                            m_compiler->compileClassMethod(ctx, methodCtx, jitName);
+                            m_pendingJitFunctions.insert(jitName);
+                            m_jitNameToUserMap[jitName] = userMethodName;
+                        }
                     }
                 }
                 else if (auto smCtx = dynamic_cast<TzdLangParser::MethodStaticDeclContext *>(decl))
                 {
                     std::string mName = smCtx->IDENTIFIER()->getText();
-                    auto mIt = newClass->methods.find(mName);
-                    if (mIt != newClass->methods.end() && !mIt->second.isVararg)
+                    size_t pCount = smCtx->paramList() ? smCtx->paramList()->param().size() : 0;
+                    ClassMethod *targetM = newClass->findMethod(mName, pCount);
+                    if (targetM && !targetM->isVararg)
                     {
-                        std::string userMethodName = fullName + "::" + mName;
-                        std::string jitName = fullName + "_" + mName + "_v" + std::to_string(m_funcVersion++);
+                        std::string userMethodName = fullName + "::" + mName + "#" + std::to_string(pCount);
                         std::string retType = smCtx->typeType() ? smCtx->typeType()->getText() : "";
-                        m_compiler->compileNamedFunction(smCtx->block(), smCtx->paramList(), jitName, retType);
-                        m_pendingJitFunctions.insert(jitName);
-                        m_jitNameToUserMap[jitName] = userMethodName;
+                        if (useMethodCache)
+                        {
+                            std::string cacheKey = fileKey + "::fn::" + fullName + "." + mName + "#" + std::to_string(pCount);
+                            std::string symName = makeDeterministicCacheSym(cacheKey, fullName + "_" + mName + "_" + std::to_string(pCount));
+                            void (*fnPtr)(void *, void *) = compileOrLoadCachedMethod(
+                                m_jitEngine.get(), cacheKey, member->getText(), symName, userMethodName,
+                                [&](TzdCompiler &comp) {
+                                    comp.compileNamedFunction(smCtx->block(), smCtx->paramList(), symName, retType);
+                                });
+                            if (fnPtr)
+                            {
+                                targetM->jittedPtr = fnPtr;
+                                auto mIt = newClass->methods.find(mName);
+                                if (mIt != newClass->methods.end() && mIt->second.params.size() == pCount)
+                                    mIt->second.jittedPtr = fnPtr;
+                            }
+                        }
+                        else
+                        {
+                            std::string jitName = fullName + "_" + mName + "_" + std::to_string(pCount) + "_v" + std::to_string(m_funcVersion++);
+                            m_compiler->compileNamedFunction(smCtx->block(), smCtx->paramList(), jitName, retType);
+                            m_pendingJitFunctions.insert(jitName);
+                            m_jitNameToUserMap[jitName] = userMethodName;
+                        }
                     }
                 }
                 else if (auto ctorCtx = dynamic_cast<TzdLangParser::ConstructorDeclContext *>(decl))
@@ -8560,10 +9926,29 @@ std::any TzdInterpreter::visitClassDeclaration(TzdLangParser::ClassDeclarationCo
                     if (ctor && !ctor->isVararg)
                     {
                         std::string userCtorName = fullName + "::" + ctorName + "_ctor_" + std::to_string(pCount);
-                        std::string jitName = fullName + "_" + ctorName + "_ctor_" + std::to_string(pCount) + "_v" + std::to_string(m_funcVersion++);
-                        m_compiler->compileConstructor(ctx, ctorCtx, jitName);
-                        m_pendingJitFunctions.insert(jitName);
-                        m_jitNameToUserMap[jitName] = userCtorName;
+                        if (useMethodCache)
+                        {
+                            std::string cacheKey = fileKey + "::fn::" + fullName + "." + ctorName + "_ctor_" + std::to_string(pCount);
+                            std::string symName = makeDeterministicCacheSym(cacheKey, fullName + "_" + ctorName + "_ctor_" + std::to_string(pCount));
+                            void (*fnPtr)(void *, void *) = compileOrLoadCachedMethod(
+                                m_jitEngine.get(), cacheKey, member->getText(), symName, userCtorName,
+                                [&](TzdCompiler &comp) {
+                                    comp.compileConstructor(ctx, ctorCtx, symName);
+                                });
+                            if (fnPtr)
+                            {
+                                ctor->jittedPtr = fnPtr;
+                                if (newClass->methods.count(ctorName))
+                                    newClass->methods[ctorName].jittedPtr = fnPtr;
+                            }
+                        }
+                        else
+                        {
+                            std::string jitName = fullName + "_" + ctorName + "_ctor_" + std::to_string(pCount) + "_v" + std::to_string(m_funcVersion++);
+                            m_compiler->compileConstructor(ctx, ctorCtx, jitName);
+                            m_pendingJitFunctions.insert(jitName);
+                            m_jitNameToUserMap[jitName] = userCtorName;
+                        }
                     }
                 }
             }
@@ -8584,6 +9969,9 @@ void TzdInterpreter::validateAnnotationUsage(TzdLangParser::AnnotationUsageConte
         return;
 
     std::string annoName = ctx->IDENTIFIER()->getText();
+    if (annoName == "JitCache" || annoName == "CompileCache" || annoName == "JitToGpu")
+        return;
+
     TzdClassDef *cls = TzdOopManager::getClass(annoName);
 
     if (!cls || !cls->isAnnotation)
@@ -8617,15 +10005,19 @@ bool TzdInterpreter::isTypeValid(const std::string &typeName)
     return false;
 }
 
-bool TzdInterpreter::checkParamValueType(const std::string &typeName, const TzdValue &val)
+bool TzdInterpreter::checkParamValueType(const std::string &typeName, const TzdValue &val, TzdValue *outConverted)
 {
     if (typeName.empty() || typeName == "any")
+    {
+        if (outConverted) *outConverted = val;
         return true;
+    }
     if (val.type == TzdValue::CLASS_DEF && val.classDefVal)
     {
+        if (outConverted) *outConverted = val;
         return val.classDefVal->fullName == typeName || val.classDefVal->simpleName == typeName;
     }
-    return isTzdValueCompatibleWithType(typeName, val);
+    return isTzdValueCompatibleWithType(typeName, val, outConverted);
 }
 
 // --- 实例化 (New) ---
@@ -8677,9 +10069,11 @@ std::any TzdInterpreter::visitNewExpr(TzdLangParser::NewExprContext *ctx)
         {
             for (auto const &[name, field] : currentCls->fields)
             {
-                if (!field.isStatic && field.initExpr)
+                if (!field.isStatic && (field.initExpr || field.constValue))
                 {
-                    TzdValue initVal = std::any_cast<TzdValue>(visit(field.initExpr));
+                    TzdValue initVal = field.initExpr
+                                           ? std::any_cast<TzdValue>(visit(field.initExpr))
+                                           : *field.constValue;
                     try
                     {
                         inst->setMember(name, initVal);
@@ -8796,6 +10190,12 @@ std::any TzdInterpreter::visitMemberAccessExpr(TzdLangParser::MemberAccessExprCo
             // Selector-based dispatch table lookup (immutable once registered).
             if (const TzdMemberSlot *slot = cls->tzdDispatch.find(selector))
             {
+                if ((slot->isPrivate || slot->isProtected) &&
+                    !TzdClassDef::canAccessMember(slot->isPrivate, slot->isProtected, slot->declaringCls,
+                                                  m_activeClassStack.empty() ? nullptr : m_activeClassStack.back()))
+                {
+                    throw TzdRuntimeException("访问权限错误: 无法在外部访问私有/受保护成员 '" + memberName + "'", ctx->getStart());
+                }
                 if (slot->staticValue)
                 {
                     TzdValue res = *slot->staticValue;
@@ -8835,6 +10235,18 @@ std::any TzdInterpreter::visitMemberAccessExpr(TzdLangParser::MemberAccessExprCo
         {
             try
             {
+                if (base.instanceVal && base.instanceVal->definition)
+                {
+                    if (const TzdMemberSlot *slot = base.instanceVal->definition->tzdDispatch.find(selector))
+                    {
+                        if ((slot->isPrivate || slot->isProtected) &&
+                            !TzdClassDef::canAccessMember(slot->isPrivate, slot->isProtected, slot->declaringCls,
+                                                          m_activeClassStack.empty() ? nullptr : m_activeClassStack.back()))
+                        {
+                            throw std::runtime_error("访问权限错误: 无法在外部访问私有/受保护成员 '" + memberName + "'");
+                        }
+                    }
+                }
                 // Selector-based member lookup; precedence: instance field,
                 // inherited static value, then method. The string name is
                 // passed alongside for error messages / package fallback.
@@ -9047,6 +10459,7 @@ std::any TzdInterpreter::visitSuperExpr(TzdLangParser::SuperExprContext *ctx)
     }
 
     TzdValue ctorFunc(parentClass->simpleName, parentCtor->params, parentCtor->body);
+    ctorFunc.ensureExtra().declaringClass = parentClass->fullName;
     ctorFunc.ensureExtra().paramTypes = parentCtor->paramTypes;
     ctorFunc.ensureExtra().isVararg = parentCtor->isVararg;
     ctorFunc.ensureExtra().jittedPtr = parentCtor->jittedPtr;
@@ -9165,15 +10578,38 @@ std::any TzdInterpreter::visitCallExpr(TzdLangParser::CallExprContext *ctx)
                 // 方法：直接调用，避免 bound TzdValue 拷贝。
                 if (slot && slot->method)
                 {
+                    if ((slot->isPrivate || slot->isProtected) &&
+                        !TzdClassDef::canAccessMember(slot->isPrivate, slot->isProtected, slot->declaringCls,
+                                                      m_activeClassStack.empty() ? nullptr : m_activeClassStack.back()))
+                    {
+                        throw TzdRuntimeException("访问权限错误: 无法在外部调用私有/受保护方法 '" + memberName + "'", ctx->getStart());
+                    }
                     std::vector<TzdValue> args;
                     if (ctx->exprList())
                     {
                         for (auto expr : ctx->exprList()->expression())
                             args.push_back(std::any_cast<TzdValue>(visit(expr)));
                     }
+                    ClassMethod *targetMethod = slot->method;
+                    if (targetMethod && !targetMethod->isVararg && targetMethod->params.size() != args.size())
+                    {
+                        if (ClassMethod *ov = inst->definition->findMethod(memberName, args.size()))
+                        {
+                            targetMethod = ov;
+                            const TzdClassDef *declCls = ov->declaringClass.empty()
+                                ? inst->definition
+                                : TzdOopManager::getClass(ov->declaringClass);
+                            if ((ov->isPrivate || ov->isProtected) &&
+                                !TzdClassDef::canAccessMember(ov->isPrivate, ov->isProtected, declCls,
+                                                              m_activeClassStack.empty() ? nullptr : m_activeClassStack.back()))
+                            {
+                                throw TzdRuntimeException("访问权限错误: 无法在外部调用私有/受保护方法 '" + memberName + "'", ctx->getStart());
+                            }
+                        }
+                    }
                     try
                     {
-                        return callMethod(*slot->method, inst, args);
+                        return callMethod(*targetMethod, inst, args);
                     }
                     catch (const TzdReturnException &e)
                     {
@@ -9236,6 +10672,12 @@ std::any TzdInterpreter::visitCallExpr(TzdLangParser::CallExprContext *ctx)
             {
                 TzdClassDef *cls = base.classDefVal;
                 const TzdMemberSlot *slot = cls->tzdDispatch.find(selector);
+                if (slot && (slot->isPrivate || slot->isProtected) &&
+                    !TzdClassDef::canAccessMember(slot->isPrivate, slot->isProtected, slot->declaringCls,
+                                                  m_activeClassStack.empty() ? nullptr : m_activeClassStack.back()))
+                {
+                    throw TzdRuntimeException("访问权限错误: 无法在外部访问私有/受保护静态成员 '" + memberName + "'", ctx->getStart());
+                }
 
                 // callable static field precedence.
                 if (slot && slot->staticValue &&
@@ -9277,9 +10719,17 @@ std::any TzdInterpreter::visitCallExpr(TzdLangParser::CallExprContext *ctx)
                         for (auto expr : ctx->exprList()->expression())
                             args.push_back(std::any_cast<TzdValue>(visit(expr)));
                     }
+                    ClassMethod *targetMethod = slot->method;
+                    if (targetMethod && !targetMethod->isVararg && targetMethod->params.size() != args.size())
+                    {
+                        if (ClassMethod *ov = cls->findMethod(memberName, args.size()))
+                        {
+                            if (ov->isStatic) targetMethod = ov;
+                        }
+                    }
                     try
                     {
-                        return callMethod(*slot->method, nullptr, args);
+                        return callMethod(*targetMethod, nullptr, args);
                     }
                     catch (const TzdReturnException &e)
                     {

@@ -29,3 +29,25 @@ import "collections.Set";
 import "collections.LinkedList";
 
 import "sys.Process";
+import "thread.Thread";
+import "thread.Mutex";
+import "thread.CondVar";
+import "thread.Channel";
+import "thread.Event";
+import "thread.Atomic";
+import "thread.ThreadPool";
+import "math.BigFloat";
+import "math.BigInt";
+import "math.Rational";
+import "math.Complex";
+import "math.Vector";
+import "math.Matrix";
+import "math.Statistics";
+import "math.Math";
+import "math.FFT";
+import "math.Polynomial";
+import "math.Calculus";
+import "math.SpecialFunctions";
+import "math.Optimization";
+
+module All {}

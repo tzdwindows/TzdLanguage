@@ -2,6 +2,7 @@
 // RNG.tzd - Random Number Generator State Management (Category 15)
 // ============================================================================
 
+module torch.RNG {
 fun getRngState() {
     return torch_get_rng_state();
 }
@@ -12,4 +13,6 @@ fun setRngState(state) {
 
 fun manualSeed(seed) {
     return torch_manual_seed(seed);
+}
+
 }

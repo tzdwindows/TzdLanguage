@@ -2,6 +2,7 @@
 // SummaryWriter.tzd - TensorBoard Logging Integration (Category 15)
 // ============================================================================
 
+module torch.SummaryWriter {
 class SummaryWriter {
     var string log_dir;
     var ptr records;
@@ -37,4 +38,6 @@ class SummaryWriter {
     fun close() {
         return true;
     }
+}
+
 }

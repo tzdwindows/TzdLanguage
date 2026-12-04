@@ -27,6 +27,8 @@ public:
 
     virtual std::any visitClassDeclStmt(TzdLangParser::ClassDeclStmtContext *context) = 0;
 
+    virtual std::any visitModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext *context) = 0;
+
     virtual std::any visitAnnotationDeclStmt(TzdLangParser::AnnotationDeclStmtContext *context) = 0;
 
     virtual std::any visitEnumDeclStmt(TzdLangParser::EnumDeclStmtContext *context) = 0;
@@ -114,6 +116,8 @@ public:
     virtual std::any visitForInit(TzdLangParser::ForInitContext *context) = 0;
 
     virtual std::any visitForEachInit(TzdLangParser::ForEachInitContext *context) = 0;
+
+    virtual std::any visitModuleDeclaration(TzdLangParser::ModuleDeclarationContext *context) = 0;
 
     virtual std::any visitImportStatement(TzdLangParser::ImportStatementContext *context) = 0;
 

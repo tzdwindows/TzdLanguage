@@ -5,6 +5,7 @@
 import "torch/Module.tzd";
 import "torch/Init.tzd";
 
+module torch.RNN {
 fun rnnCell(input, hidden, weight_ih, weight_hh, bias_ih, bias_hh, nonlinearity) {
     return torch_rnn_cell(input, hidden, weight_ih, weight_hh, bias_ih, bias_hh, nonlinearity);
 }
@@ -180,4 +181,6 @@ class LSTM extends Module {
 
         return torch_lstm_forward(input, h, c, w_ih, w_hh, b_ih, b_hh);
     }
+}
+
 }

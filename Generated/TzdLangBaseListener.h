@@ -28,6 +28,9 @@ public:
   virtual void enterClassDeclStmt(TzdLangParser::ClassDeclStmtContext * /*ctx*/) override { }
   virtual void exitClassDeclStmt(TzdLangParser::ClassDeclStmtContext * /*ctx*/) override { }
 
+  virtual void enterModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext * /*ctx*/) override { }
+  virtual void exitModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext * /*ctx*/) override { }
+
   virtual void enterAnnotationDeclStmt(TzdLangParser::AnnotationDeclStmtContext * /*ctx*/) override { }
   virtual void exitAnnotationDeclStmt(TzdLangParser::AnnotationDeclStmtContext * /*ctx*/) override { }
 
@@ -159,6 +162,9 @@ public:
 
   virtual void enterForEachInit(TzdLangParser::ForEachInitContext * /*ctx*/) override { }
   virtual void exitForEachInit(TzdLangParser::ForEachInitContext * /*ctx*/) override { }
+
+  virtual void enterModuleDeclaration(TzdLangParser::ModuleDeclarationContext * /*ctx*/) override { }
+  virtual void exitModuleDeclaration(TzdLangParser::ModuleDeclarationContext * /*ctx*/) override { }
 
   virtual void enterImportStatement(TzdLangParser::ImportStatementContext * /*ctx*/) override { }
   virtual void exitImportStatement(TzdLangParser::ImportStatementContext * /*ctx*/) override { }

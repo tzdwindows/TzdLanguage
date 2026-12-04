@@ -495,6 +495,11 @@ int TzdBytecodeCompiler::declareLocal(const std::string& name) {
     int slot = m_localIndex++;
     if (m_scopeStack.empty()) m_scopeStack.push_back({});
     m_scopeStack.back()[name] = slot;
+    if (m_currentFunc) {
+        if ((int)m_currentFunc->localNames.size() <= slot)
+            m_currentFunc->localNames.resize(slot + 1);
+        m_currentFunc->localNames[slot] = name;
+    }
     return slot;
 }
 
@@ -577,26 +582,61 @@ std::vector<std::string> TzdBytecodeCompiler::extractParamNames(
 }
 
 BytecodeModule TzdBytecodeCompiler::compile(TzdLangParser::ProgramContext* tree, const std::string& sourceCode) {
-    m_module = BytecodeModule{};
-    m_module.name = "main";
-    m_module.sourceCode = sourceCode;
+    BytecodeModule mod;
+    mod.name = "main";
+    mod.sourceCode = sourceCode;
+    compileInto(mod, tree, sourceCode);
+    return mod;
+}
 
-    // Pre-register all top-level function names so forward references resolve.
+void TzdBytecodeCompiler::compileInto(BytecodeModule& targetMod, TzdLangParser::ProgramContext* tree, const std::string& sourceCode) {
+    const size_t prevFuncCount = targetMod.functions.size();
+    const size_t prevConstCount = targetMod.constants.size();
+    const auto prevFuncIndex = targetMod.funcIndex;
+    const std::string prevSourceCode = targetMod.sourceCode;
+
+    m_module = std::move(targetMod);
+    if (m_module.name.empty()) m_module.name = "main";
+    if (!sourceCode.empty()) {
+        if (m_module.sourceCode.empty()) m_module.sourceCode = sourceCode;
+        else m_module.sourceCode += "\n" + sourceCode;
+    }
+
+    m_moduleFuncNames.clear();
+    for (const auto& kv : m_module.funcIndex) {
+        m_moduleFuncNames[kv.first] = kv.second;
+    }
+
+    try {
+    std::vector<TzdLangParser::StatementContext*> declStmts;
     if (tree) {
         for (auto stmt : tree->statement()) {
-            if (auto funStmt = dynamic_cast<TzdLangParser::FunDeclStmtContext*>(stmt)) {
-                auto fdecl = funStmt->functionDeclaration();
-                if (!fdecl || tzd_gpu::TzdGpuJitManager::isJitToGpuFunction(fdecl)) continue;
-                if (fdecl->paramList()) {
-                    for (auto p : fdecl->paramList()->param()) {
-                        if (p->ELLIPSIS()) {
-                            throw std::runtime_error("Bytecode compiler does not support varargs");
-                        }
+            if (auto modStmt = dynamic_cast<TzdLangParser::ModuleDeclStmtContext*>(stmt)) {
+                if (modStmt->moduleDeclaration() && modStmt->moduleDeclaration()->block()) {
+                    for (auto mstmt : modStmt->moduleDeclaration()->block()->statement()) {
+                        declStmts.push_back(mstmt);
                     }
                 }
-                std::string fname = fdecl->IDENTIFIER()->getText();
-                m_moduleFuncNames[fname] = (size_t)-1; // placeholder
+            } else {
+                declStmts.push_back(stmt);
             }
+        }
+    }
+
+    // Pre-register all top-level function names so forward references resolve.
+    for (auto stmt : declStmts) {
+        if (auto funStmt = dynamic_cast<TzdLangParser::FunDeclStmtContext*>(stmt)) {
+            auto fdecl = funStmt->functionDeclaration();
+            if (!fdecl || tzd_gpu::TzdGpuJitManager::isJitToGpuFunction(fdecl)) continue;
+            if (fdecl->paramList()) {
+                for (auto p : fdecl->paramList()->param()) {
+                    if (p->ELLIPSIS()) {
+                        throw std::runtime_error("Bytecode compiler does not support varargs");
+                    }
+                }
+            }
+            std::string fname = fdecl->IDENTIFIER()->getText();
+            m_moduleFuncNames[fname] = (size_t)-1; // placeholder
         }
     }
 
@@ -605,29 +645,102 @@ BytecodeModule TzdBytecodeCompiler::compile(TzdLangParser::ProgramContext* tree,
     if (tree) visit(tree);
     endFunction(true);
 
-    // Phase 2: compile each function body into its own BytecodeFunc.
-    if (tree) {
-        for (auto stmt : tree->statement()) {
+    // Phase 2: compile each function body and class methods/constructors into their own BytecodeFunc.
+    for (auto stmt : declStmts) {
             if (auto funStmt = dynamic_cast<TzdLangParser::FunDeclStmtContext*>(stmt)) {
                 visit(funStmt);
+            } else if (auto clsStmt = dynamic_cast<TzdLangParser::ClassDeclStmtContext*>(stmt)) {
+                auto* clsDecl = clsStmt->classDeclaration();
+                if (!clsDecl || !clsDecl->qualifiedName(0) || !clsDecl->classBody()) continue;
+                std::string clsName = clsDecl->qualifiedName(0)->getText();
+                for (auto* mem : clsDecl->classBody()->classMember()) {
+                    auto* memberDecl = mem ? mem->memberDecl() : nullptr;
+                    if (!memberDecl) continue;
+                    if (auto* ctor = dynamic_cast<TzdLangParser::ConstructorDeclContext*>(memberDecl)) {
+                        if (!ctor->block() || ctor->block()->getText().find("super(") != std::string::npos) continue;
+                        auto params = extractParamNames(ctor->paramList());
+                        std::string fnName = clsName + "::ctor_" + std::to_string(params.size());
+                        size_t savedFuncIdx = m_currentFuncIdx;
+                        int savedLocal = m_localIndex;
+                        auto savedScopes = m_scopeStack;
+                        auto savedLoops = m_loops;
+                        beginFunction(fnName, 1 + (int)params.size());
+                        declareLocal("this");
+                        std::vector<std::string> allParams = {"this"};
+                        for (size_t i = 0; i < params.size(); ++i) {
+                            int pSlot = declareLocal(params[i]);
+                            allParams.push_back(params[i]);
+                            if (ctor->paramList() && i < ctor->paramList()->param().size()) {
+                                auto pCtx = ctor->paramList()->param(i);
+                                if (pCtx->typeType()) setLocalDeclaredType(pSlot, params[i], pCtx->typeType()->getText());
+                            }
+                        }
+                        m_currentFunc->paramNames = allParams;
+                        visit(ctor->block());
+                        emit(OpCode::LOAD_LOCAL, 0);
+                        emit(OpCode::RET);
+                        endFunction(false);
+                        m_currentFuncIdx = savedFuncIdx;
+                        m_currentFunc = (savedFuncIdx != (size_t)-1) ? &m_module.functions[savedFuncIdx] : nullptr;
+                        m_localIndex = savedLocal;
+                        m_scopeStack = std::move(savedScopes);
+                        m_loops = std::move(savedLoops);
+                    } else if (auto* meth = dynamic_cast<TzdLangParser::MethodDeclContext*>(memberDecl)) {
+                        if (!meth->block() || !meth->IDENTIFIER()) continue;
+                        std::string mName = meth->IDENTIFIER()->getText();
+                        auto params = extractParamNames(meth->paramList());
+                        std::string fnName = clsName + "::" + mName;
+                        size_t savedFuncIdx = m_currentFuncIdx;
+                        int savedLocal = m_localIndex;
+                        auto savedScopes = m_scopeStack;
+                        auto savedLoops = m_loops;
+                        beginFunction(fnName, 1 + (int)params.size());
+                        if (meth->typeType()) m_currentFunc->returnType = meth->typeType()->getText();
+                        declareLocal("this");
+                        std::vector<std::string> allParams = {"this"};
+                        for (size_t i = 0; i < params.size(); ++i) {
+                            int pSlot = declareLocal(params[i]);
+                            allParams.push_back(params[i]);
+                            if (meth->paramList() && i < meth->paramList()->param().size()) {
+                                auto pCtx = meth->paramList()->param(i);
+                                if (pCtx->typeType()) setLocalDeclaredType(pSlot, params[i], pCtx->typeType()->getText());
+                            }
+                        }
+                        m_currentFunc->paramNames = allParams;
+                        visit(meth->block());
+                        endFunction(true);
+                        m_currentFuncIdx = savedFuncIdx;
+                        m_currentFunc = (savedFuncIdx != (size_t)-1) ? &m_module.functions[savedFuncIdx] : nullptr;
+                        m_localIndex = savedLocal;
+                        m_scopeStack = std::move(savedScopes);
+                        m_loops = std::move(savedLoops);
+                    }
+                }
             }
         }
-    }
 
-    // Phase 3: verify bytecode and compute maxStackDepth
+    // Phase 3: verify bytecode and compute maxStackDepth (only newly compiled functions)
     std::string verifyErr;
-    if (!verifyModule(m_module, &verifyErr)) {
+    if (!verifyModule(m_module, &verifyErr, prevFuncCount)) {
         std::cerr << "[Bytecode Verifier] " << verifyErr << std::endl;
         throw std::runtime_error(verifyErr);
     }
 
-    // Phase 4: peephole optimization & superinstruction fusion
-    peepholeOptimize(m_module);
+    // Phase 4: peephole optimization & superinstruction fusion (only newly compiled functions)
+    peepholeOptimize(m_module, prevFuncCount);
 
-    return m_module;
+    targetMod = std::move(m_module);
+    } catch (...) {
+        m_module.functions.resize(prevFuncCount);
+        m_module.constants.resize(prevConstCount);
+        m_module.funcIndex = std::move(prevFuncIndex);
+        m_module.sourceCode = prevSourceCode;
+        targetMod = std::move(m_module);
+        throw;
+    }
 }
 
-void TzdBytecodeCompiler::peepholeOptimize(BytecodeModule& mod) {
+void TzdBytecodeCompiler::peepholeOptimize(BytecodeModule& mod, size_t startFuncIdx) {
     auto isJumpOp = [](OpCode op) {
         return op == OpCode::JMP || op == OpCode::JMP_FALSE || op == OpCode::JMP_TRUE ||
                op == OpCode::TRY ||
@@ -637,7 +750,8 @@ void TzdBytecodeCompiler::peepholeOptimize(BytecodeModule& mod) {
         return op >= OpCode::LOCAL_LT_IMM_JF && op <= OpCode::LOCAL_GE_LOCAL_JF;
     };
 
-    for (auto& f : mod.functions) {
+    for (size_t fi = startFuncIdx; fi < mod.functions.size(); ++fi) {
+        auto& f = mod.functions[fi];
         f.hasDeclaredTypes = false;
         for (const auto& dt : f.localDeclaredTypes) {
             if (!dt.empty()) { f.hasDeclaredTypes = true; break; }
@@ -742,6 +856,13 @@ void TzdBytecodeCompiler::peepholeOptimize(BytecodeModule& mod) {
                         i += 4;
                         continue;
                     }
+                    if (c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::LOAD_LOCAL &&
+                        c2.op == OpCode::STORE_MEMBER && c3.op == OpCode::POP) {
+                        Instruction fused{OpCode::STORE_LOCAL_MEMBER_LOCAL, c0.arg1, c1.arg1, c2.arg1, nullptr, -1};
+                        out.push_back(fused);
+                        i += 4;
+                        continue;
+                    }
                 }
 
                 // 3-instruction patterns
@@ -772,6 +893,12 @@ void TzdBytecodeCompiler::peepholeOptimize(BytecodeModule& mod) {
                 if (i + 1 < n && !isTarget[i + 1]) {
                     const Instruction& c1 = f.code[i + 1];
                     if (c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::POP) {
+                        i += 2;
+                        continue;
+                    }
+                    if (c0.op == OpCode::LOAD_LOCAL && c1.op == OpCode::LOAD_MEMBER) {
+                        Instruction fused{OpCode::LOAD_LOCAL_MEMBER, c0.arg1, c1.arg1, -1, nullptr, -1};
+                        out.push_back(fused);
                         i += 2;
                         continue;
                     }
@@ -892,6 +1019,10 @@ static int stackDelta(OpCode op, int32_t arg1, int32_t arg2) {
         return 0;
     case OpCode::STORE_MEMBER:
         return -1;
+    case OpCode::LOAD_LOCAL_MEMBER:
+        return 1;
+    case OpCode::STORE_LOCAL_MEMBER_LOCAL:
+        return 0;
 
     // Index: LOAD pops 2 pushes 1 = -1; STORE pops 3 pushes 2 = -1
     case OpCode::LOAD_INDEX:
@@ -946,15 +1077,23 @@ static bool usesLocalOp(OpCode op) {
     return op == OpCode::LOAD_LOCAL || op == OpCode::STORE_LOCAL || op == OpCode::INC_LOCAL;
 }
 
-bool TzdBytecodeCompiler::verifyModule(BytecodeModule& mod, std::string* errMsg) {
-    for (size_t fi = 0; fi < mod.functions.size(); ++fi) {
+bool TzdBytecodeCompiler::verifyModule(BytecodeModule& mod, std::string* errMsg, size_t startFuncIdx) {
+    for (size_t fi = startFuncIdx; fi < mod.functions.size(); ++fi) {
         BytecodeFunc& f = mod.functions[fi];
         int32_t stackDepth = 0;
         int32_t maxDepth = 0;
         int32_t localLimit = (f.localCount > f.paramCount ? f.localCount : f.paramCount);
+        std::unordered_set<size_t> catchTargets;
 
         for (size_t i = 0; i < f.code.size(); ++i) {
             const Instruction& ins = f.code[i];
+            if (ins.op == OpCode::TRY && ins.arg1 >= 0) {
+                catchTargets.insert((size_t)ins.arg1);
+            }
+            if (catchTargets.count(i)) {
+                stackDepth += 1;
+                if (stackDepth > maxDepth) maxDepth = stackDepth;
+            }
 
             // 1. Constant index bounds check
             if (usesConstantOp(ins.op) && ins.arg1 >= (int32_t)mod.constants.size()) {
@@ -1018,6 +1157,19 @@ std::any TzdBytecodeCompiler::visitBlockStmt(TzdLangParser::BlockStmtContext* ct
     return std::any();
 }
 
+std::any TzdBytecodeCompiler::visitModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext* ctx) {
+    if (ctx && ctx->moduleDeclaration() && ctx->moduleDeclaration()->block()) {
+        for (auto stmt : ctx->moduleDeclaration()->block()->statement()) {
+            if (dynamic_cast<TzdLangParser::FunDeclStmtContext*>(stmt) ||
+                dynamic_cast<TzdLangParser::ClassDeclStmtContext*>(stmt)) {
+                continue;
+            }
+            visit(stmt);
+        }
+    }
+    return std::any();
+}
+
 std::any TzdBytecodeCompiler::visitBlock(TzdLangParser::BlockContext* ctx) {
     pushScope();
     for (auto stmt : ctx->statement()) {
@@ -1042,6 +1194,7 @@ std::any TzdBytecodeCompiler::visitFunDeclStmt(TzdLangParser::FunDeclStmtContext
     auto savedLoops = m_loops;
 
     beginFunction(fname, (int)params.size());
+    if (fdecl->typeType()) m_currentFunc->returnType = fdecl->typeType()->getText();
     for (size_t i = 0; i < params.size(); ++i) {
         int pSlot = declareLocal(params[i]);
         if (fdecl->paramList() && i < fdecl->paramList()->param().size()) {
@@ -1653,15 +1806,14 @@ std::any TzdBytecodeCompiler::visitAssignmentExpr(
         if (auto mem = dynamic_cast<TzdLangParser::MemberAccessExprContext*>(atom)) {
             int nameIdx = addConstant(mem->IDENTIFIER()->getText());
             visit(mem->atom());                   // object
-            emit(OpCode::DUP);                    // keep object for store
             if (isCompound) {
+                emit(OpCode::DUP);                    // keep object for store
                 emit(OpCode::LOAD_MEMBER, nameIdx);   // old
                 visit(ctx->expression(1));            // rhs
                 emit(compoundOp);                     // new
             } else {
                 visit(ctx->expression(1));            // value
             }
-            emit(OpCode::DUP);                    // result
             emit(OpCode::STORE_MEMBER, nameIdx);
             return std::any();
         }
@@ -1768,11 +1920,20 @@ std::any TzdBytecodeCompiler::visitCallExpr(TzdLangParser::CallExprContext* ctx)
         return std::any();
     }
 
-    // plain name(args) -> function call by name
+    // plain name(args) -> local variable/param callback or named function call
     if (auto id = dynamic_cast<TzdLangParser::IdExprContext*>(atom)) {
+        const std::string varName = id->IDENTIFIER()->getText();
+        int localSlot = resolveLocal(varName);
+        if (localSlot >= 0) {
+            emit(OpCode::LOAD_LOCAL, localSlot);
+            if (ctx->exprList())
+                for (auto e : ctx->exprList()->expression()) visit(e);
+            emit(OpCode::CALL_VALUE, argCount);
+            return std::any();
+        }
         if (ctx->exprList())
             for (auto e : ctx->exprList()->expression()) visit(e);
-        emit(OpCode::CALL_FUNC, addConstant(id->IDENTIFIER()->getText()), argCount);
+        emit(OpCode::CALL_FUNC, addConstant(varName), argCount);
         return std::any();
     }
 
@@ -1892,7 +2053,6 @@ std::any TzdBytecodeCompiler::visitPrefixExpr(TzdLangParser::PrefixExprContext* 
             emit(OpCode::LOAD_MEMBER, nameIdx);
             emit(OpCode::PUSH_INT, addConstant((int64_t)1));
             emit(isInc ? OpCode::ADD : OpCode::SUB);
-            emit(OpCode::DUP);
             emit(OpCode::STORE_MEMBER, nameIdx);
             return std::any();
         }
@@ -2198,6 +2358,26 @@ TzdValue TzdBytecodeVM::callValue(const BytecodeModule& module, const TzdValue& 
         !callee.name.empty()) {
         auto it = module.funcIndex.find(callee.name);
         if (it != module.funcIndex.end()) {
+            if (callee.extra && callee.extra->closureScope && !callee.extra->closureScope->empty() && m_interp) {
+                struct BCClosureGuard {
+                    TzdInterpreter* interp;
+                    std::shared_ptr<std::unordered_map<std::string, TzdValue>> cl;
+                    BCClosureGuard(TzdInterpreter* in, const std::shared_ptr<std::unordered_map<std::string, TzdValue>>& c)
+                        : interp(in), cl(c) {
+                        interp->scopes.push_back(*cl);
+                    }
+                    ~BCClosureGuard() {
+                        if (!interp->scopes.empty()) {
+                            auto modified = std::move(interp->scopes.back());
+                            interp->scopes.pop_back();
+                            for (const auto& [k, v] : modified) {
+                                (*cl)[k] = v;
+                            }
+                        }
+                    }
+                } clGuard(m_interp, callee.extra->closureScope);
+                return runBytecodeFunc(module, it->second, args);
+            }
             return runBytecodeFunc(module, it->second, args);
         }
     }
@@ -2425,10 +2605,30 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
     VMVal* localsBasePtr = m_vmLocals.data();
     VMVal* locals = localsBasePtr + localBase;
 
-    // Copy initial arguments into locals
-    for (int i = 0; i < curFunc->paramCount && i < (int)argCount; ++i) {
-        if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
-        locals[i] = tzdToVM(argsData[i]);
+    // Copy initial arguments into locals (with type check & coercion when declared)
+    if (!curFunc->hasDeclaredTypes) {
+        for (int i = 0; i < curFunc->paramCount && i < (int)argCount; ++i) {
+            if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
+            locals[i] = tzdToVM(argsData[i]);
+        }
+    } else {
+        for (int i = 0; i < curFunc->paramCount && i < (int)argCount; ++i) {
+            if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
+            if (i < (int)curFunc->localDeclaredTypes.size() && !curFunc->localDeclaredTypes[i].empty()) {
+                const std::string& expectedType = curFunc->localDeclaredTypes[i];
+                TzdValue converted;
+                if (!isTzdValueCompatibleWithType(expectedType, argsData[i], &converted)) {
+                    std::string paramName = (i < (int)curFunc->localNames.size() && !curFunc->localNames[i].empty())
+                        ? curFunc->localNames[i] : std::to_string(i);
+                    throw std::runtime_error("类型不匹配: 函数参数 '" + paramName + "' 期望类型 " +
+                        expectedType + "，但传入了 " + getTzdValueTypeName(argsData[i]) + " 类型的值");
+                }
+                converted.setDeclaredType(expectedType);
+                locals[i] = tzdMoveToVM(std::move(converted));
+            } else {
+                locals[i] = tzdToVM(argsData[i]);
+            }
+        }
     }
 
     size_t stackBase = m_sp;
@@ -2590,21 +2790,35 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                 ++ip; break;
             }
             case OpCode::LOAD_VAR: {
-                if (instr.cacheClass && m_interp && m_interp->scopes.size() == 1) {
-                    *sp++ = tzdToVM(*static_cast<TzdValue*>(instr.cacheClass));
-                    ++ip; break;
-                }
                 const std::string& name = constsData[instr.arg1].sVal;
                 auto it = module.funcIndex.find(name);
                 if (it != module.funcIndex.end()) {
                     TzdValue fv;
                     fv.type = TzdValue::FUNCTION;
                     fv.name = name;
+                    fv.ensureExtra().params = module.functions[it->second].paramNames;
+                    if (name.rfind("__lambda_", 0) == 0) {
+                        auto cl = std::make_shared<std::unordered_map<std::string, TzdValue>>();
+                        if (m_interp && m_interp->scopes.size() > 1) {
+                            for (size_t si = 1; si < m_interp->scopes.size(); ++si) {
+                                for (const auto& [k, val] : m_interp->scopes[si]) {
+                                    (*cl)[k] = val;
+                                }
+                            }
+                        }
+                        for (size_t li = 0; li < curFunc->localNames.size() && (int)li < curFunc->localCount; ++li) {
+                            if (!curFunc->localNames[li].empty() && curFunc->localNames[li] != "this") {
+                                (*cl)[curFunc->localNames[li]] = vmToTzd(locals[li]);
+                            }
+                        }
+                        if (!cl->empty()) {
+                            fv.ensureExtra().closureScope = std::move(cl);
+                        }
+                    }
                     *sp++ = tzdMoveToVM(std::move(fv));
                 } else if (m_interp && m_interp->scopes.size() == 1) {
                     auto sit = m_interp->scopes[0].find(name);
                     if (sit != m_interp->scopes[0].end()) {
-                        instr.cacheClass = &sit->second;
                         *sp++ = tzdToVM(sit->second);
                     } else {
                         *sp++ = tzdToVM(m_interp->getVariable(name, nullptr));
@@ -2616,19 +2830,9 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
             }
             case OpCode::STORE_VAR: {
                 if (sp > stackBasePtr + stackBase) {
-                    if (instr.cacheClass && m_interp && m_interp->scopes.size() == 1) {
-                        *static_cast<TzdValue*>(instr.cacheClass) = vmMoveToTzd(*--sp);
-                        ++ip; break;
-                    }
                     const std::string& name = constsData[instr.arg1].sVal;
                     TzdValue v = vmMoveToTzd(*--sp);
                     m_interp->setVariable(name, v);
-                    if (m_interp && m_interp->scopes.size() == 1) {
-                        auto sit = m_interp->scopes[0].find(name);
-                        if (sit != m_interp->scopes[0].end()) {
-                            instr.cacheClass = &sit->second;
-                        }
-                    }
                 }
                 ++ip; break;
             }
@@ -3335,36 +3539,48 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                 ++ip; break;
             }
             case OpCode::CALL_METHOD: {
-                const std::string& mname = constsData[instr.arg1].sVal;
                 int argc = instr.arg2;
-                std::vector<TzdValue> callArgs(argc);
-                for (int i = argc - 1; i >= 0; --i) callArgs[i] = vmMoveToTzd(*--sp);
-                TzdValue receiver = vmMoveToTzd(*--sp);
-
-                TzdSelector msel = tzdInternSelector(mname);
-                if (receiver.type == TzdValue::INSTANCE && receiver.instanceVal) {
-                    TzdClassDef* cls = receiver.instanceVal->definition;
-                    ClassMethod* m = cls ? cls->findMethod(mname) : nullptr;
-                    if (m && m->body) {
-                        auto it = module.funcIndex.find(m->name);
-                        if (it != module.funcIndex.end()) {
-                            size_t targetFuncIdx = it->second;
-                            const BytecodeFunc& calleeFunc = funcsData[targetFuncIdx];
-                            int calleeLocals = (calleeFunc.localCount > calleeFunc.paramCount) ? calleeFunc.localCount : calleeFunc.paramCount;
-                            size_t newLocalBase = m_localTop;
-                            size_t neededSlots = newLocalBase + (size_t)calleeLocals + 1;
-                            if (m_vmLocals.size() < neededSlots) {
-                                m_vmLocals.resize((std::max)(m_vmLocals.size() * 2, neededSlots + 256));
-                                localsBasePtr = m_vmLocals.data();
+                VMVal& recvSlot = sp[-1 - argc];
+                if (recvSlot.tag == VMVal::V_INSTANCE && recvSlot.inst) {
+                    TzdClassDef* cls = recvSlot.inst->definition;
+                    size_t targetFuncIdx = (size_t)-1;
+                    if (instr.cacheClass == (void*)cls && instr.cacheIndex >= 0) {
+                        targetFuncIdx = (size_t)instr.cacheIndex;
+                    } else if (cls) {
+                        const std::string& mname = constsData[instr.arg1].sVal;
+                        auto it = module.funcIndex.find(cls->fullName + "::" + mname);
+                        if (it == module.funcIndex.end()) {
+                            ClassMethod* m = cls->findMethod(mname);
+                            if (m && m->body) {
+                                it = module.funcIndex.find(m->name);
                             }
-                            m_localTop = neededSlots;
-                            VMVal* newLocals = localsBasePtr + newLocalBase;
+                        }
+                        if (it != module.funcIndex.end()) {
+                            targetFuncIdx = it->second;
+                            instr.cacheClass = (void*)cls;
+                            instr.cacheIndex = (int32_t)targetFuncIdx;
+                        }
+                    }
+                    if (targetFuncIdx != (size_t)-1) {
+                        const BytecodeFunc& calleeFunc = funcsData[targetFuncIdx];
+                        int calleeLocals = (calleeFunc.localCount > calleeFunc.paramCount) ? calleeFunc.localCount : calleeFunc.paramCount;
+                        size_t newLocalBase = m_localTop;
+                        size_t neededSlots = newLocalBase + (size_t)calleeLocals + 1;
+                        if (m_vmLocals.size() < neededSlots) {
+                            m_vmLocals.resize((std::max)(m_vmLocals.size() * 2, neededSlots + 256));
+                            localsBasePtr = m_vmLocals.data();
+                        }
+                        m_localTop = neededSlots;
+                        VMVal* newLocals = localsBasePtr + newLocalBase;
 
-                            newLocals[0] = tzdMoveToVM(std::move(receiver));
-                            for (int i = 0; i < argc && i + 1 < calleeFunc.paramCount; ++i) {
-                                int slot = 1 + i;
-                                TzdValue argVal = std::move(callArgs[i]);
+                        newLocals[0] = recvSlot;
+                        recvSlot.tag = VMVal::V_NONE;
+                        for (int i = 0; i < argc; ++i) {
+                            VMVal& argSlot = sp[-argc + i];
+                            int slot = 1 + i;
+                            if (slot < calleeFunc.paramCount) {
                                 if (calleeFunc.hasDeclaredTypes && slot < (int)calleeFunc.localDeclaredTypes.size() && !calleeFunc.localDeclaredTypes[slot].empty()) {
+                                    TzdValue argVal = vmMoveToTzd(argSlot);
                                     const std::string& expectedType = calleeFunc.localDeclaredTypes[slot];
                                     TzdValue converted;
                                     if (!isTzdValueCompatibleWithType(expectedType, argVal, &converted)) {
@@ -3372,44 +3588,71 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                                         throw std::runtime_error("类型不匹配: 方法参数 '" + paramName + "' 期望类型 " + expectedType + "，但传入了 " + getTzdValueTypeName(argVal) + " 类型的值");
                                     }
                                     converted.setDeclaredType(expectedType);
-                                    argVal = std::move(converted);
+                                    newLocals[slot] = tzdMoveToVM(std::move(converted));
+                                } else {
+                                    newLocals[slot] = argSlot;
                                 }
-                                newLocals[slot] = tzdMoveToVM(std::move(argVal));
+                            } else {
+                                if (argSlot.tag >= VMVal::V_INSTANCE) vmRelease(argSlot);
                             }
-
-                            size_t newStackBase = (size_t)(sp - stackBasePtr);
-                            size_t needStack = newStackBase + (size_t)(calleeFunc.maxStackDepth > 0 ? calleeFunc.maxStackDepth : 256) + 32;
-                            if (m_vmStack.size() < needStack) {
-                                m_vmStack.resize((std::max)(m_vmStack.size() * 2, needStack));
-                                stackBasePtr = m_vmStack.data();
-                                sp = stackBasePtr + newStackBase;
-                            }
-
-                            m_frames.push_back({
-                                currentFuncIdx,
-                                code,
-                                ip + 1,
-                                localBase,
-                                stackBase,
-                                handlerBase
-                            });
-
-                            currentFuncIdx = targetFuncIdx;
-                            curFunc = &calleeFunc;
-                            curLocalsCount = calleeLocals;
-                            code = curFunc->code.data();
-                            codeEnd = code + curFunc->code.size();
-                            ip = code;
-                            localBase = newLocalBase;
-                            locals = newLocals;
-                            stackBase = newStackBase;
-                            handlerBase = m_handlers.size();
-                            break;
+                            argSlot.tag = VMVal::V_NONE;
                         }
+                        sp -= (1 + argc);
+
+                        size_t newStackBase = (size_t)(sp - stackBasePtr);
+                        size_t needStack = newStackBase + (size_t)(calleeFunc.maxStackDepth > 0 ? calleeFunc.maxStackDepth : 256) + 32;
+                        if (m_vmStack.size() < needStack) {
+                            m_vmStack.resize((std::max)(m_vmStack.size() * 2, needStack));
+                            stackBasePtr = m_vmStack.data();
+                            sp = stackBasePtr + newStackBase;
+                        }
+
+                        m_frames.push_back({
+                            currentFuncIdx,
+                            code,
+                            ip + 1,
+                            localBase,
+                            stackBase,
+                            handlerBase
+                        });
+
+                        currentFuncIdx = targetFuncIdx;
+                        curFunc = &calleeFunc;
+                        curLocalsCount = calleeLocals;
+                        code = curFunc->code.data();
+                        codeEnd = code + curFunc->code.size();
+                        ip = code;
+                        localBase = newLocalBase;
+                        locals = newLocals;
+                        stackBase = newStackBase;
+                        handlerBase = m_handlers.size();
+                        break;
+                    }
+                }
+
+                const std::string& mname = constsData[instr.arg1].sVal;
+                std::vector<TzdValue> callArgs(argc);
+                for (int i = argc - 1; i >= 0; --i) callArgs[i] = vmMoveToTzd(*--sp);
+                TzdValue receiver = vmMoveToTzd(*--sp);
+
+                TzdSelector msel = tzdInternSelector(mname);
+                if (receiver.type == TzdValue::INSTANCE && receiver.instanceVal) {
+                    TzdClassDef* cls = receiver.instanceVal->definition;
+                    ClassMethod* m = cls ? cls->findMethod(mname, (size_t)argc) : nullptr;
+                    if (m && m->body) {
+                        TzdValue bound(m->name, m->params, m->body);
+                        bound.ensureExtra().paramTypes = m->paramTypes;
+                        bound.ensureExtra().jittedPtr = m->jittedPtr;
+                        bound.setInstance(receiver.instanceVal);
+                        syncSpToMember();
+                        *sp++ = tzdMoveToVM(callValue(module, bound, callArgs));
+                        ++ip; break;
                     }
                 } else if (receiver.type == TzdValue::CLASS_DEF && receiver.classDefVal) {
                     const TzdMemberSlot* slot = receiver.classDefVal->tzdDispatch.find(msel);
-                    ClassMethod* sm = (slot && slot->method) ? slot->method : receiver.classDefVal->findMethod(mname);
+                    ClassMethod* sm = (slot && slot->method && (slot->method->isVararg || (int)slot->method->params.size() == argc))
+                        ? slot->method
+                        : receiver.classDefVal->findMethod(mname, (size_t)argc);
                     if (sm) {
                         if (receiver.classDefVal && sm->body && canJit) {
                             std::string fullMName = receiver.classDefVal->fullName + "_" + mname;
@@ -3487,6 +3730,17 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                 }
             }
             case OpCode::RET: {
+                auto checkRetVal = [&](TzdValue& rv) {
+                    const std::string& rt = curFunc->returnType;
+                    if (rt.empty() || rt == "void" || rt == "var" || rt == "auto" || rt == "any" || rt == "object")
+                        return;
+                    TzdValue converted;
+                    if (!isTzdValueCompatibleWithType(rt, rv, &converted)) {
+                        throw std::runtime_error("函数 '" + curFunc->name + "' 返回值类型不匹配: 期望 " + rt +
+                                                 "，实际为 " + getTzdValueTypeName(rv));
+                    }
+                    rv = std::move(converted);
+                };
                 if (m_frames.size() > initialFrameBase) {
                     VMVal* frameStack = stackBasePtr + stackBase;
                     bool hasRet = (sp > frameStack);
@@ -3494,11 +3748,19 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                     if (hasRet) {
                         retVal = *--sp;
                         sp->tag = VMVal::V_NONE;
+                        if (!curFunc->returnType.empty()) {
+                            TzdValue rv = vmMoveToTzd(retVal);
+                            checkRetVal(rv);
+                            retVal = tzdMoveToVM(std::move(rv));
+                        }
                         while (sp > frameStack) {
                             --sp;
                             if (sp->tag >= VMVal::V_INSTANCE) vmRelease(*sp);
                             else sp->tag = VMVal::V_NONE;
                         }
+                    } else if (!curFunc->returnType.empty()) {
+                        TzdValue rv;
+                        checkRetVal(rv);
                     }
 
                     for (int i = 0; i < curLocalsCount; ++i) {
@@ -3529,10 +3791,21 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                     } else {
                         result = TzdValue();
                     }
+                    checkRetVal(result);
                     goto funcExit;
                 }
             }
             case OpCode::RET_VOID: {
+                if (!curFunc->returnType.empty() && curFunc->returnType != "void" &&
+                    curFunc->returnType != "var" && curFunc->returnType != "auto" &&
+                    curFunc->returnType != "any" && curFunc->returnType != "object") {
+                    TzdValue rv;
+                    TzdValue converted;
+                    if (!isTzdValueCompatibleWithType(curFunc->returnType, rv, &converted)) {
+                        throw std::runtime_error("函数 '" + curFunc->name + "' 返回值类型不匹配: 期望 " +
+                                                 curFunc->returnType + "，实际为 " + getTzdValueTypeName(rv));
+                    }
+                }
                 for (int i = 0; i < curLocalsCount; ++i) {
                     if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
                     else locals[i].tag = VMVal::V_NONE;
@@ -3622,6 +3895,87 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
             }
 
             // ---- OOP / Container ----
+            case OpCode::LOAD_LOCAL_MEMBER: {
+                const VMVal& objSlot = locals[instr.arg1];
+                if (objSlot.tag == VMVal::V_INSTANCE && objSlot.inst) {
+                    TzdInstance* inst = objSlot.inst;
+                    TzdClassDef* cls = inst->definition;
+                    if (instr.cacheClass == (void*)cls && instr.cacheIndex >= 0) {
+                        const TzdValue& val = inst->fieldValues[instr.cacheIndex];
+                        if (val.type == TzdValue::DOUBLE) {
+                            sp->tag = VMVal::V_DOUBLE;
+                            sp->dVal = val.dVal;
+                            ++sp;
+                        } else if (val.type == TzdValue::INT || val.type == TzdValue::LONG) {
+                            sp->tag = VMVal::V_INT;
+                            sp->iVal = val.lVal;
+                            ++sp;
+                        } else {
+                            *sp++ = tzdToVM(val);
+                        }
+                        ++ip; break;
+                    }
+                    const std::string& name = constsData[instr.arg2].sVal;
+                    int fieldIdx = cls->getFieldIndex(name);
+                    if (fieldIdx >= 0) {
+                        instr.cacheClass = (void*)cls;
+                        instr.cacheIndex = fieldIdx;
+                        *sp++ = tzdToVM(inst->fieldValues[fieldIdx]);
+                    } else {
+                        TzdSelector sel = tzdInternSelector(name);
+                        *sp++ = tzdMoveToVM(inst->getMember(sel, name));
+                    }
+                } else {
+                    const std::string& name = constsData[instr.arg2].sVal;
+                    TzdValue obj = vmToTzd(objSlot);
+                    *sp++ = tzdMoveToVM(getMember(obj, name));
+                }
+                ++ip; break;
+            }
+            case OpCode::STORE_LOCAL_MEMBER_LOCAL: {
+                const VMVal& objSlot = locals[instr.arg1];
+                const VMVal& valSlot = locals[instr.arg2];
+                if (objSlot.tag == VMVal::V_INSTANCE && objSlot.inst) {
+                    TzdInstance* inst = objSlot.inst;
+                    TzdClassDef* cls = inst->definition;
+                    if (instr.cacheClass == (void*)cls && instr.cacheIndex >= 0 &&
+                        (valSlot.tag == VMVal::V_DOUBLE || valSlot.tag == VMVal::V_INT || valSlot.tag == VMVal::V_BOOL)) {
+                        TzdValue& dst = inst->fieldValues[instr.cacheIndex];
+                        if (dst.type == TzdValue::DOUBLE || dst.type == TzdValue::FLOAT) {
+                            dst.type = TzdValue::DOUBLE;
+                            dst.dVal = (valSlot.tag == VMVal::V_DOUBLE) ? valSlot.dVal : (valSlot.tag == VMVal::V_INT ? (double)valSlot.iVal : (valSlot.bVal ? 1.0 : 0.0));
+                        } else if (dst.type == TzdValue::INT || dst.type == TzdValue::LONG) {
+                            dst.type = TzdValue::LONG;
+                            dst.lVal = (valSlot.tag == VMVal::V_INT) ? valSlot.iVal : (valSlot.tag == VMVal::V_DOUBLE ? (int64_t)valSlot.dVal : (valSlot.bVal ? 1LL : 0LL));
+                        } else if (dst.type == TzdValue::NONE || dst.type == TzdValue::BOOL) {
+                            if (valSlot.tag == VMVal::V_DOUBLE) { dst.type = TzdValue::DOUBLE; dst.dVal = valSlot.dVal; }
+                            else if (valSlot.tag == VMVal::V_INT) { dst.type = TzdValue::LONG; dst.lVal = valSlot.iVal; }
+                            else { dst.type = TzdValue::BOOL; dst.bVal = valSlot.bVal; }
+                        } else {
+                            TzdValue val = vmToTzd(valSlot);
+                            inst->setMemberByIndex(instr.cacheIndex, val);
+                        }
+                        ++ip; break;
+                    }
+                    const std::string& name = constsData[instr.cache].sVal;
+                    TzdValue val = vmToTzd(valSlot);
+                    int fieldIdx = cls->getFieldIndex(name);
+                    if (fieldIdx >= 0) {
+                        instr.cacheClass = (void*)cls;
+                        instr.cacheIndex = fieldIdx;
+                        inst->setMemberByIndex(fieldIdx, val);
+                    } else {
+                        TzdSelector sel = tzdInternSelector(name);
+                        inst->setMember(sel, name, val);
+                    }
+                } else {
+                    const std::string& name = constsData[instr.cache].sVal;
+                    TzdValue val = vmToTzd(valSlot);
+                    TzdValue obj = vmToTzd(objSlot);
+                    setMember(obj, name, val);
+                }
+                ++ip; break;
+            }
             case OpCode::LOAD_MEMBER: {
                 VMVal& objSlot = sp[-1];
                 if (objSlot.tag == VMVal::V_INSTANCE && objSlot.inst) {
@@ -3629,6 +3983,18 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                     TzdClassDef* cls = inst->definition;
                     if (instr.cacheClass == (void*)cls && instr.cacheIndex >= 0) {
                         const TzdValue& val = inst->fieldValues[instr.cacheIndex];
+                        if (val.type == TzdValue::DOUBLE) {
+                            inst->release();
+                            objSlot.tag = VMVal::V_DOUBLE;
+                            objSlot.dVal = val.dVal;
+                            ++ip; break;
+                        }
+                        if (val.type == TzdValue::INT || val.type == TzdValue::LONG) {
+                            inst->release();
+                            objSlot.tag = VMVal::V_INT;
+                            objSlot.iVal = val.lVal;
+                            ++ip; break;
+                        }
                         VMVal res = tzdToVM(val);
                         inst->release();
                         objSlot = res;
@@ -3657,6 +4023,37 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                 ++ip; break;
             }
             case OpCode::STORE_MEMBER: {
+                VMVal& objSlot = sp[-2];
+                VMVal& valSlot = sp[-1];
+                if (objSlot.tag == VMVal::V_INSTANCE && objSlot.inst) {
+                    TzdInstance* inst = objSlot.inst;
+                    TzdClassDef* cls = inst->definition;
+                    if (instr.cacheClass == (void*)cls && instr.cacheIndex >= 0 &&
+                        (valSlot.tag == VMVal::V_DOUBLE || valSlot.tag == VMVal::V_INT || valSlot.tag == VMVal::V_BOOL)) {
+                        int idx = instr.cacheIndex;
+                        TzdValue& dst = inst->fieldValues[idx];
+                        if (dst.type == TzdValue::DOUBLE || dst.type == TzdValue::FLOAT) {
+                            dst.type = TzdValue::DOUBLE;
+                            dst.dVal = (valSlot.tag == VMVal::V_DOUBLE) ? valSlot.dVal : (valSlot.tag == VMVal::V_INT ? (double)valSlot.iVal : (valSlot.bVal ? 1.0 : 0.0));
+                        } else if (dst.type == TzdValue::INT || dst.type == TzdValue::LONG) {
+                            dst.type = TzdValue::LONG;
+                            dst.lVal = (valSlot.tag == VMVal::V_INT) ? valSlot.iVal : (valSlot.tag == VMVal::V_DOUBLE ? (int64_t)valSlot.dVal : (valSlot.bVal ? 1LL : 0LL));
+                        } else if (dst.type == TzdValue::NONE || dst.type == TzdValue::BOOL) {
+                            if (valSlot.tag == VMVal::V_DOUBLE) { dst.type = TzdValue::DOUBLE; dst.dVal = valSlot.dVal; }
+                            else if (valSlot.tag == VMVal::V_INT) { dst.type = TzdValue::LONG; dst.lVal = valSlot.iVal; }
+                            else { dst.type = TzdValue::BOOL; dst.bVal = valSlot.bVal; }
+                        } else {
+                            TzdValue val = vmMoveToTzd(valSlot);
+                            inst->setMemberByIndex(idx, val);
+                            valSlot = tzdMoveToVM(std::move(val));
+                        }
+                        inst->release();
+                        objSlot = valSlot;
+                        valSlot.tag = VMVal::V_NONE;
+                        --sp;
+                        ++ip; break;
+                    }
+                }
                 const std::string& name = constsData[instr.arg1].sVal;
                 TzdValue val = vmMoveToTzd(*--sp);
                 TzdValue obj = vmMoveToTzd(*--sp);
@@ -3685,18 +4082,20 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
             case OpCode::LOAD_INDEX: {
                 TzdValue idx = vmMoveToTzd(*--sp);
                 TzdValue container = vmMoveToTzd(*--sp);
-                int i = (idx.type == TzdValue::DOUBLE) ? (int)idx.dVal : (int)idx.lVal;
+                long long i = (idx.type == TzdValue::DOUBLE || idx.type == TzdValue::FLOAT)
+                                  ? ((idx.dVal >= 9223372036854775808.0) ? LLONG_MAX : (idx.dVal <= -9223372036854775808.0 ? LLONG_MIN : (long long)idx.dVal))
+                                  : idx.lVal;
                 if (container.type == TzdValue::ARRAY) {
                     if (container.isNativeDoubleArr) {
-                        if (i < 0 || i >= (int)container.nativeArr.size())
+                        if (i < 0 || (size_t)i >= container.nativeArr.size())
                             throw std::runtime_error("Array index out of bounds: " + std::to_string(i));
                         sp->tag = VMVal::V_DOUBLE;
-                        sp->dVal = container.nativeArr[i];
+                        sp->dVal = container.nativeArr[(size_t)i];
                         ++sp;
                     } else {
-                        if (i < 0 || i >= (int)container.arrVal.size())
+                        if (i < 0 || (size_t)i >= container.arrVal.size())
                             throw std::runtime_error("Array index out of bounds: " + std::to_string(i));
-                        *sp++ = tzdToVM(container.arrVal[i]);
+                        *sp++ = tzdToVM(container.arrVal[(size_t)i]);
                     }
                 } else if (container.type == TzdValue::STRING) {
                     if (i < 0 || i >= (int)container.sVal.size())
@@ -3738,22 +4137,15 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                 ++ip; break;
             }
             case OpCode::NEW_OBJECT: {
-                const std::string& className = constsData[instr.arg1].sVal;
                 int argc = instr.arg2;
-                std::vector<TzdValue> ctorArgs(argc);
-                for (int i = argc - 1; i >= 0; --i) ctorArgs[i] = vmMoveToTzd(*--sp);
-
                 TzdClassDef* cls = static_cast<TzdClassDef*>(instr.cacheClass);
                 if (!cls) {
+                    const std::string& className = constsData[instr.arg1].sVal;
                     cls = TzdOopManager::getClass(className);
                     if (!cls) throw std::runtime_error("Cannot find class definition: " + className);
                     instr.cacheClass = cls;
-                }
-                TzdInstance* inst = new TzdInstance(cls);
-                TzdValue instVal(inst);
 
-                if (m_interp) {
-                    // Quick check: only walk hierarchy if any class in chain has non-static field initExpr
+                    // Cache whether class hierarchy has any field initExpr (cacheIndex: 0 = none, 1 = hasInit)
                     bool anyInit = false;
                     for (TzdClassDef* cur = cls; cur != nullptr; ) {
                         for (auto const& [fn, field] : cur->fields) {
@@ -3762,21 +4154,100 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
                         if (anyInit || cur->parentName.empty()) break;
                         cur = TzdOopManager::getClass(cur->parentName);
                     }
-                    if (anyInit) {
-                        std::vector<TzdClassDef*> hierarchy;
-                        for (TzdClassDef* cur = cls; cur != nullptr; ) {
-                            hierarchy.insert(hierarchy.begin(), cur);
-                            if (cur->parentName.empty()) break;
-                            cur = TzdOopManager::getClass(cur->parentName);
+                    instr.cacheIndex = anyInit ? 1 : 0;
+
+                    // Cache bytecode constructor if available and no initExpr
+                    if (!anyInit) {
+                        auto cit = module.funcIndex.find(cls->fullName + "::ctor_" + std::to_string(argc));
+                        if (cit != module.funcIndex.end()) {
+                            instr.cache = (int32_t)cit->second;
+                        } else {
+                            instr.cache = -2;
                         }
-                        for (auto* currentCls : hierarchy) {
-                            for (auto const& [name, field] : currentCls->fields) {
-                                if (!field.isStatic && field.initExpr) {
-                                    try {
-                                        TzdValue initVal = std::any_cast<TzdValue>(m_interp->visit(field.initExpr));
-                                        inst->setMember(name, initVal);
-                                    } catch (...) {}
-                                }
+                    } else {
+                        instr.cache = -2;
+                    }
+                }
+
+                // Fast path: direct Bytecode VM constructor dispatch (zero map/vector allocation)
+                if (instr.cache >= 0) {
+                    TzdInstance* inst = new TzdInstance(cls);
+                    inst->retain();
+                    const BytecodeFunc& ctorFunc = funcsData[(size_t)instr.cache];
+                    int calleeLocals = (ctorFunc.localCount > ctorFunc.paramCount) ? ctorFunc.localCount : ctorFunc.paramCount;
+                    size_t newLocalBase = m_localTop;
+                    size_t neededSlots = newLocalBase + (size_t)calleeLocals + 1;
+                    if (m_vmLocals.size() < neededSlots) {
+                        m_vmLocals.resize((std::max)(m_vmLocals.size() * 2, neededSlots + 256));
+                        localsBasePtr = m_vmLocals.data();
+                    }
+                    m_localTop = neededSlots;
+                    VMVal* newLocals = localsBasePtr + newLocalBase;
+
+                    newLocals[0].tag = VMVal::V_INSTANCE;
+                    newLocals[0].inst = inst;
+                    for (int i = 0; i < argc; ++i) {
+                        VMVal& argSlot = sp[-argc + i];
+                        int slot = 1 + i;
+                        if (slot < ctorFunc.paramCount) {
+                            newLocals[slot] = argSlot;
+                        } else {
+                            if (argSlot.tag >= VMVal::V_INSTANCE) vmRelease(argSlot);
+                        }
+                        argSlot.tag = VMVal::V_NONE;
+                    }
+                    sp -= argc;
+
+                    size_t newStackBase = (size_t)(sp - stackBasePtr);
+                    size_t needStack = newStackBase + (size_t)(ctorFunc.maxStackDepth > 0 ? ctorFunc.maxStackDepth : 256) + 32;
+                    if (m_vmStack.size() < needStack) {
+                        m_vmStack.resize((std::max)(m_vmStack.size() * 2, needStack));
+                        stackBasePtr = m_vmStack.data();
+                        sp = stackBasePtr + newStackBase;
+                    }
+
+                    m_frames.push_back({
+                        currentFuncIdx,
+                        code,
+                        ip + 1,
+                        localBase,
+                        stackBase,
+                        handlerBase
+                    });
+
+                    currentFuncIdx = (size_t)instr.cache;
+                    curFunc = &ctorFunc;
+                    curLocalsCount = calleeLocals;
+                    code = curFunc->code.data();
+                    codeEnd = code + curFunc->code.size();
+                    ip = code;
+                    localBase = newLocalBase;
+                    locals = newLocals;
+                    stackBase = newStackBase;
+                    handlerBase = m_handlers.size();
+                    break;
+                }
+
+                std::vector<TzdValue> ctorArgs(argc);
+                for (int i = argc - 1; i >= 0; --i) ctorArgs[i] = vmMoveToTzd(*--sp);
+
+                TzdInstance* inst = new TzdInstance(cls);
+                TzdValue instVal(inst);
+
+                if (m_interp && instr.cacheIndex != 0) {
+                    std::vector<TzdClassDef*> hierarchy;
+                    for (TzdClassDef* cur = cls; cur != nullptr; ) {
+                        hierarchy.insert(hierarchy.begin(), cur);
+                        if (cur->parentName.empty()) break;
+                        cur = TzdOopManager::getClass(cur->parentName);
+                    }
+                    for (auto* currentCls : hierarchy) {
+                        for (auto const& [name, field] : currentCls->fields) {
+                            if (!field.isStatic && field.initExpr) {
+                                try {
+                                    TzdValue initVal = std::any_cast<TzdValue>(m_interp->visit(field.initExpr));
+                                    inst->setMember(name, initVal);
+                                } catch (...) {}
                             }
                         }
                     }
@@ -3902,7 +4373,7 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
         while (m_handlers.size() > initialHandlerBase) {
             CatchFrame cf = m_handlers.back();
             m_handlers.pop_back();
-            if (cf.funcIndex == currentFuncIdx) {
+            if (cf.funcIndex == currentFuncIdx && cf.localBase == localBase) {
                 VMVal* targetSp = stackBasePtr + cf.stackBase;
                 while (sp > targetSp) {
                     --sp;
@@ -3916,13 +4387,13 @@ TzdValue TzdBytecodeVM::runBytecodeFunc(const BytecodeModule& module,
             } else {
                 bool foundInStack = false;
                 for (size_t fi = m_frames.size(); fi > initialFrameBase; --fi) {
-                    if (m_frames[fi - 1].funcIndex == cf.funcIndex) {
+                    if (m_frames[fi - 1].funcIndex == cf.funcIndex && m_frames[fi - 1].localBase == cf.localBase) {
                         foundInStack = true;
                         break;
                     }
                 }
                 if (foundInStack) {
-                    while (m_frames.size() > initialFrameBase && currentFuncIdx != cf.funcIndex) {
+                    while (m_frames.size() > initialFrameBase && (currentFuncIdx != cf.funcIndex || localBase != cf.localBase)) {
                         for (int i = 0; i < curLocalsCount; ++i) {
                             if (locals[i].tag >= VMVal::V_INSTANCE) vmRelease(locals[i]);
                             else locals[i].tag = VMVal::V_NONE;

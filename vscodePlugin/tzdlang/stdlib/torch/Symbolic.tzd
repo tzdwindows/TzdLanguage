@@ -4,6 +4,7 @@
 
 import "torch/Module.tzd";
 
+module torch.Symbolic {
 class SymDim {
     var string name;
     var int min_val;
@@ -93,4 +94,6 @@ fun fxTrace(model) {
     g.createNode("call_module", "forward", ["x"], "output");
     g.createNode("output", "output", ["output"], "final_out");
     return new GraphModule(g);
+}
+
 }

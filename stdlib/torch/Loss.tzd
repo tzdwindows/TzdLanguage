@@ -6,6 +6,7 @@
 
 import "torch/Module.tzd";
 
+module torch.Loss {
 class _LossBase extends Module {
     var string reduction;
 
@@ -115,3 +116,5 @@ fun bceLoss() { return new BCELoss(); }
 fun nllLoss() { return new NLLLoss(); }
 fun klDivLoss() { return new KLDivLoss(); }
 fun tripletMarginLoss() { return new TripletMarginLoss(); }
+
+}

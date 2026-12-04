@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include "TzdPolicy.h"
 #include <cstdint>
 #include <cstdio>
 
@@ -972,6 +973,7 @@ public:
             std::string mname = mem->IDENTIFIER()->getText();
             if (auto* rootId = dynamic_cast<TzdLangParser::IdExprContext*>(mem->atom())) {
                 if (rootId->IDENTIFIER()->getText() == "gpu" && mname == "call_cpu") {
+                    tzd_policy::enforceFeature(tzd_policy::POLICY_GPU_CALL_CPU, "gpu.call_cpu 宿主回调");
                     if (!ctx->exprList() || ctx->exprList()->expression().empty()) {
                         throw std::runtime_error("GPU 编译错误: gpu.call_cpu 至少需要传入目标 CPU 函数名");
                     }
@@ -1279,11 +1281,22 @@ public:
             for (const auto& [fname, finfo] : cls->fields) {
                 if (finfo.isStatic) continue;
                 int fidx = cls->getFieldIndex(fname);
-                if (fidx >= 0 && fidx < (int)val.instanceVal->fieldValues.size()) {
-                    GpuInjectedValue sub;
-                    if (convertVal(val.instanceVal->fieldValues[fidx], sub)) {
-                        entry.fields[fname] = std::move(sub);
-                        entry.fieldOrder.push_back(fname);
+                if (fidx >= 0) {
+                    TzdValue fval;
+                    bool hasVal = false;
+                    if (val.instanceVal->isCompactLayout()) {
+                        fval = val.instanceVal->getCompactSlotAsValue(fidx);
+                        hasVal = true;
+                    } else if (fidx < (int)val.instanceVal->fieldValues.size()) {
+                        fval = val.instanceVal->fieldValues[fidx];
+                        hasVal = true;
+                    }
+                    if (hasVal) {
+                        GpuInjectedValue sub;
+                        if (convertVal(fval, sub)) {
+                            entry.fields[fname] = std::move(sub);
+                            entry.fieldOrder.push_back(fname);
+                        }
                     }
                 }
             }
@@ -1850,6 +1863,7 @@ public:
     // Launch a compiled @JitToGpu kernel from CPU
     TzdValue launch(const std::string& name, const std::vector<TzdValue>& args,
                     int64_t gridDimX = 0, int64_t blockDimX = 0, bool explicitLaunch = false) {
+        tzd_policy::enforceFeature(tzd_policy::POLICY_GPU_JIT, "@JitToGpu GPU JIT");
         auto it = m_funcs.find(name);
         if (it == m_funcs.end()) {
             throw std::runtime_error("GPU 调用错误: 未找到 @JitToGpu 函数 '" + name + "'");

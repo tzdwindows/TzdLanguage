@@ -407,8 +407,12 @@ public:
         tcb->state = ThreadState::NEW;
 
         tcb->childInterp = new TzdInterpreter();
-        if (parentInterp && !parentInterp->scopes.empty()) {
-            tcb->childInterp->scopes[0] = parentInterp->scopes[0];
+        tcb->childInterp->m_isWorkerThread = true;
+        if (parentInterp) {
+            tcb->childInterp->m_noJit = parentInterp->m_noJit;
+            if (!parentInterp->scopes.empty()) {
+                tcb->childInterp->scopes[0] = parentInterp->scopes[0];
+            }
         }
 
         {

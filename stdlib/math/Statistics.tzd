@@ -4,6 +4,7 @@
  * 相关性 (协方差、皮尔逊相关系数)、分布形态 (偏度、峰度) 与 Z-Score 数据标准化
  */
 
+module math.Statistics {
 class Statistics {
 
     static fun sum(arr) {
@@ -188,4 +189,6 @@ class Statistics {
         }
         return res;
     }
+}
+
 }

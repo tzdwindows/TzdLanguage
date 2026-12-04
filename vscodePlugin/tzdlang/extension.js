@@ -92,6 +92,76 @@ function getToolsDir(toolsPath) {
   return path.dirname(toolsPath);
 }
 
+function findTzdpkg(context) {
+  const toolsPath = findTzdTools(context);
+  if (toolsPath) {
+    const sibling = path.join(path.dirname(toolsPath), "tzdpkg.exe");
+    if (fs.existsSync(sibling)) return sibling;
+  }
+  const folders = vscode.workspace.workspaceFolders;
+  if (folders) {
+    for (const ws of folders) {
+      const candidates = [
+        path.join(ws.uri.fsPath, "tzdpkg.exe"),
+        path.join(ws.uri.fsPath, "dist", "bin", "tzdpkg.exe"),
+        path.join(ws.uri.fsPath, "x64", "Release", "tzdpkg.exe"),
+      ];
+      for (const c of candidates) {
+        if (fs.existsSync(c)) return path.resolve(c);
+      }
+    }
+  }
+  const pathDirs = process.env.PATH ? process.env.PATH.split(path.delimiter) : [];
+  for (const dir of pathDirs) {
+    const cand = path.join(dir, "tzdpkg.exe");
+    if (fs.existsSync(cand)) return cand;
+  }
+  return null;
+}
+
+function stripAnsi(str) {
+  return String(str || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
+function findPackageDirFromUri(uri) {
+  const candidates = [];
+  if (uri && uri.fsPath) {
+    let p = uri.fsPath;
+    if (fs.existsSync(p) && fs.statSync(p).isFile()) p = path.dirname(p);
+    candidates.push(p);
+  }
+  if (vscode.window.activeTextEditor) {
+    candidates.push(path.dirname(vscode.window.activeTextEditor.document.fileName));
+  }
+  if (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) {
+    candidates.push(vscode.workspace.workspaceFolders[0].uri.fsPath);
+  }
+  for (const start of candidates) {
+    let cur = start;
+    for (let i = 0; i < 6; i++) {
+      if (fs.existsSync(path.join(cur, "tzdpkg.json"))) return cur;
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      cur = parent;
+    }
+  }
+  return null;
+}
+
+function getPackagesRootDir(context) {
+  const folders = vscode.workspace.workspaceFolders;
+  if (folders && folders.length > 0) {
+    const wsPkg = path.join(folders[0].uri.fsPath, "tzd_packages");
+    if (fs.existsSync(wsPkg)) return wsPkg;
+  }
+  const toolsPath = findTzdTools(context);
+  if (toolsPath) {
+    const tPkg = path.join(path.dirname(toolsPath), "tzd_packages");
+    if (fs.existsSync(tPkg)) return tPkg;
+  }
+  return folders && folders.length > 0 ? path.join(folders[0].uri.fsPath, "tzd_packages") : "";
+}
+
 /**
  * 查找 stdlib 目录（通常位于 TzdTools.exe 同级或子目录）。
  */
@@ -1002,6 +1072,239 @@ function activate(context) {
 
     vscode.commands.registerCommand("tzdlang.resetToolsPath", () => {
       resetToolsPath(context);
+    }),
+
+    vscode.commands.registerCommand("tzdlang.tzdpkgInit", async (uri) => {
+      const tzdpkgExe = findTzdpkg(context);
+      if (!tzdpkgExe) {
+        vscode.window.showErrorMessage("未找到 tzdpkg.exe，请先构建或安装 TzdTools。");
+        return;
+      }
+      let targetDir = uri && uri.fsPath ? uri.fsPath : (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "");
+      if (!targetDir) {
+        const picked = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, canSelectMany: false, openLabel: "选择生成包的父目录" });
+        if (!picked || picked.length === 0) return;
+        targetDir = picked[0].fsPath;
+      }
+      const pkgName = await vscode.window.showInputBox({
+        prompt: "输入新包名称 (仅限字母、数字、下划线或连字符)",
+        placeHolder: "my_pkg",
+        validateInput: (v) => (/^[a-zA-Z0-9_-]+$/.test(v) ? null : "包名只能包含 ASCII 字母、数字、_ 和 -"),
+      });
+      if (!pkgName) return;
+      const tpl = await vscode.window.showQuickPick(
+        [
+          { label: "纯 TzdLang 模块包", description: "module + src/<name>.tzd + tzdpkg.json", native: false },
+          { label: "Native C++ DLL 扩展包 (--native)", description: "含跨平台 native fun + Load_TzdNative 模板", native: true },
+        ],
+        { placeHolder: "选择 tzdpkg 包模板类型" }
+      );
+      if (!tpl) return;
+      const args = ["init", pkgName];
+      if (tpl.native) args.push("--native");
+      const out = getOutputChannel();
+      out.show(true);
+      out.appendLine(`\n[tzdpkg] ${tzdpkgExe} ${args.join(" ")} (cwd: ${targetDir})`);
+      execFile(tzdpkgExe, args, { cwd: targetDir }, async (err, stdout, stderr) => {
+        if (stdout) out.appendLine(stripAnsi(stdout));
+        if (stderr) out.appendLine(stripAnsi(stderr));
+        if (err) {
+          vscode.window.showErrorMessage(`tzdpkg init 失败: ${err.message}`);
+          return;
+        }
+        const entryDoc = path.join(targetDir, pkgName, "src", `${pkgName}.tzd`);
+        if (fs.existsSync(entryDoc)) {
+          const doc = await vscode.workspace.openTextDocument(entryDoc);
+          await vscode.window.showTextDocument(doc);
+        }
+        vscode.window.showInformationMessage(`已生成 tzdpkg 包模板: ${pkgName}`);
+      });
+    }),
+
+    vscode.commands.registerCommand("tzdlang.tzdpkgAddNative", async (uri) => {
+      const tzdpkgExe = findTzdpkg(context);
+      if (!tzdpkgExe) {
+        vscode.window.showErrorMessage("未找到 tzdpkg.exe");
+        return;
+      }
+      const pkgDir = findPackageDirFromUri(uri);
+      if (!pkgDir) {
+        vscode.window.showErrorMessage("未找到包含 tzdpkg.json 的包目录。");
+        return;
+      }
+      const picked = await vscode.window.showOpenDialog({
+        canSelectMany: true,
+        canSelectFiles: true,
+        filters: { "Native Libraries": ["dll", "so", "dylib"] },
+        openLabel: "添加到 native/ 依赖",
+      });
+      if (!picked || picked.length === 0) return;
+      const args = ["add-native", pkgDir, ...picked.map((u) => u.fsPath)];
+      const out = getOutputChannel();
+      out.show(true);
+      execFile(tzdpkgExe, args, { cwd: pkgDir }, (err, stdout, stderr) => {
+        if (stdout) out.appendLine(stripAnsi(stdout));
+        if (stderr) out.appendLine(stripAnsi(stderr));
+        if (err) vscode.window.showErrorMessage(`添加原生依赖失败: ${err.message}`);
+        else vscode.window.showInformationMessage(`已添加 ${picked.length} 个原生库依赖到 tzdpkg.json`);
+      });
+    }),
+
+    vscode.commands.registerCommand("tzdlang.tzdpkgPack", async (uri) => {
+      const tzdpkgExe = findTzdpkg(context);
+      if (!tzdpkgExe) {
+        vscode.window.showErrorMessage("未找到 tzdpkg.exe");
+        return;
+      }
+      const pkgDir = findPackageDirFromUri(uri);
+      if (!pkgDir) {
+        vscode.window.showErrorMessage("未找到包含 tzdpkg.json 的包目录。");
+        return;
+      }
+      const out = getOutputChannel();
+      out.show(true);
+      execFile(tzdpkgExe, ["pack", pkgDir], { cwd: pkgDir }, (err, stdout, stderr) => {
+        if (stdout) out.appendLine(stripAnsi(stdout));
+        if (stderr) out.appendLine(stripAnsi(stderr));
+        if (err) vscode.window.showErrorMessage(`tzdpkg pack 失败: ${err.message}`);
+        else vscode.window.showInformationMessage("tzdpkg 打包完成 (.tzdpkg)");
+      });
+    }),
+
+    vscode.commands.registerCommand("tzdlang.tzdpkgInstall", async (uri) => {
+      const tzdpkgExe = findTzdpkg(context);
+      if (!tzdpkgExe) {
+        vscode.window.showErrorMessage("未找到 tzdpkg.exe");
+        return;
+      }
+      let target = uri && uri.fsPath ? uri.fsPath : "";
+      if (target && path.basename(target) === "tzdpkg.json") target = path.dirname(target);
+      if (!target) {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectFiles: true,
+          canSelectFolders: false,
+          canSelectMany: false,
+          filters: { "TzdLang Package": ["tzdpkg"] },
+          openLabel: "安装 .tzdpkg 包",
+        });
+        if (!picked || picked.length === 0) return;
+        target = picked[0].fsPath;
+      }
+      const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || path.dirname(target);
+      const out = getOutputChannel();
+      out.show(true);
+      execFile(tzdpkgExe, ["install", target], { cwd }, (err, stdout, stderr) => {
+        if (stdout) out.appendLine(stripAnsi(stdout));
+        if (stderr) out.appendLine(stripAnsi(stderr));
+        if (err) {
+          vscode.window.showErrorMessage(`tzdpkg install 失败: ${err.message}`);
+          return;
+        }
+        if (lspClient) lspClient.sendNotification("tzdlang/refreshPackages");
+        vscode.window.showInformationMessage("tzdpkg 包安装并缓存完成，已刷新 LSP 导入索引。");
+      });
+    }),
+
+    vscode.commands.registerCommand("tzdlang.tzdpkgCache", async () => {
+      const tzdpkgExe = findTzdpkg(context);
+      if (!tzdpkgExe) {
+        vscode.window.showErrorMessage("未找到 tzdpkg.exe");
+        return;
+      }
+      const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || path.dirname(tzdpkgExe);
+      const out = getOutputChannel();
+      out.show(true);
+      execFile(tzdpkgExe, ["cache"], { cwd }, (err, stdout, stderr) => {
+        if (stdout) out.appendLine(stripAnsi(stdout));
+        if (stderr) out.appendLine(stripAnsi(stderr));
+        if (err) vscode.window.showErrorMessage(`tzdpkg cache 失败: ${err.message}`);
+        else {
+          if (lspClient) lspClient.sendNotification("tzdlang/refreshPackages");
+          vscode.window.showInformationMessage("全部 tzdpkg 包缓存预热完成。");
+        }
+      });
+    }),
+
+    vscode.commands.registerCommand("tzdlang.tzdpkgManage", async () => {
+      const pkgRoot = getPackagesRootDir(context);
+      const items = [
+        { label: "$(new-folder) 新建包模板 (tzdpkg init)", action: "init" },
+        { label: "$(package) 安装 .tzdpkg 包 (tzdpkg install)", action: "install" },
+        { label: "$(flame) 预热全部已安装包缓存 (tzdpkg cache)", action: "cache" },
+        { label: "$(zap) 一键缓存全部标准库 (cache-stdlib)", action: "cacheStdlib" },
+      ];
+      if (pkgRoot && fs.existsSync(pkgRoot)) {
+        for (const ent of fs.readdirSync(pkgRoot, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const mf = path.join(pkgRoot, ent.name, "tzdpkg.json");
+          if (!fs.existsSync(mf)) continue;
+          try {
+            const m = JSON.parse(fs.readFileSync(mf, "utf8"));
+            items.push({
+              label: `$(symbol-module) ${m.name || ent.name} v${m.version || "1.0.0"}`,
+              description: m.entry || "",
+              detail: `已安装路径: ${path.join(pkgRoot, ent.name)}`,
+              action: "pkg",
+              pkgName: m.name || ent.name,
+              pkgDir: path.join(pkgRoot, ent.name),
+              entry: m.entry || "",
+            });
+          } catch (_) {}
+        }
+      }
+      const pick = await vscode.window.showQuickPick(items, { placeHolder: "tzdpkg 包管理中心" });
+      if (!pick) return;
+      if (pick.action === "init") await vscode.commands.executeCommand("tzdlang.tzdpkgInit");
+      else if (pick.action === "install") await vscode.commands.executeCommand("tzdlang.tzdpkgInstall");
+      else if (pick.action === "cache") await vscode.commands.executeCommand("tzdlang.tzdpkgCache");
+      else if (pick.action === "cacheStdlib") await vscode.commands.executeCommand("tzdlang.cacheStdlib");
+      else if (pick.action === "pkg") {
+        const sub = await vscode.window.showQuickPick(
+          [
+            { label: "打开入口文件", op: "open" },
+            { label: "重新预热缓存", op: "cache" },
+            { label: "卸载包 (uninstall)", op: "uninstall" },
+          ],
+          { placeHolder: `管理包 ${pick.pkgName}` }
+        );
+        if (!sub) return;
+        if (sub.op === "open" && pick.entry) {
+          const ep = path.join(pick.pkgDir, pick.entry);
+          if (fs.existsSync(ep)) {
+            const doc = await vscode.workspace.openTextDocument(ep);
+            await vscode.window.showTextDocument(doc);
+          }
+        } else if (sub.op === "cache") {
+          const tzdpkgExe = findTzdpkg(context);
+          if (tzdpkgExe) execFile(tzdpkgExe, ["cache", pick.pkgName], { cwd: path.dirname(pkgRoot) }, () => {
+            if (lspClient) lspClient.sendNotification("tzdlang/refreshPackages");
+            vscode.window.showInformationMessage(`已预热包 ${pick.pkgName} 缓存`);
+          });
+        } else if (sub.op === "uninstall") {
+          const tzdpkgExe = findTzdpkg(context);
+          if (tzdpkgExe) execFile(tzdpkgExe, ["uninstall", pick.pkgName], { cwd: path.dirname(pkgRoot) }, () => {
+            if (lspClient) lspClient.sendNotification("tzdlang/refreshPackages");
+            vscode.window.showInformationMessage(`已卸载包 ${pick.pkgName}`);
+          });
+        }
+      }
+    }),
+
+    vscode.commands.registerCommand("tzdlang.cacheStdlib", async () => {
+      const toolsExe = findTzdTools(context);
+      if (!toolsExe) {
+        vscode.window.showErrorMessage("未找到 TzdTools.exe");
+        return;
+      }
+      const out = getOutputChannel();
+      out.show(true);
+      out.appendLine(`\n[TzdLang] ${toolsExe} cache-stdlib`);
+      execFile(toolsExe, ["cache-stdlib"], { cwd: path.dirname(toolsExe) }, (err, stdout, stderr) => {
+        if (stdout) out.appendLine(stripAnsi(stdout));
+        if (stderr) out.appendLine(stripAnsi(stderr));
+        if (err) vscode.window.showErrorMessage(`cache-stdlib 失败: ${err.message}`);
+        else vscode.window.showInformationMessage("标准库 JIT + ANTLR4 缓存预热完成！");
+      });
     }),
   ];
 

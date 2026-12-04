@@ -7,6 +7,7 @@
 
 import "math.Matrix";
 
+module math.Calculus {
 class Calculus {
 
     // =========================================================================
@@ -419,4 +420,6 @@ class Calculus {
 
         return { "t": tArr, "y": yArr };
     }
+}
+
 }

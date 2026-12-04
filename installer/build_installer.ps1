@@ -2,7 +2,7 @@
 # TzdTools Installer One-Click Build Script
 # ==============================================================================
 param(
-    [string]$Version = "0.3.0"
+    [string]$Version = "0.3.1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,6 +60,7 @@ if (-not (Test-Path $StagingDir)) {
 # Copy binary & runtime header
 $NativeRuntimeSrc = if (Test-Path (Join-Path $RepoRoot "src\TzdNativeRuntime.hpp")) { Join-Path $RepoRoot "src\TzdNativeRuntime.hpp" } else { Join-Path $RepoRoot "TzdNativeRuntime.hpp" }
 Sync-FileIncremental (Join-Path $ReleaseDir "TzdTools.exe") (Join-Path $StagingDir "TzdTools.exe") | Out-Null
+if (Test-Path (Join-Path $ReleaseDir "tzdpkg.exe")) { Sync-FileIncremental (Join-Path $ReleaseDir "tzdpkg.exe") (Join-Path $StagingDir "tzdpkg.exe") | Out-Null }
 Sync-FileIncremental (Join-Path $ReleaseDir "tzd.dll") (Join-Path $StagingDir "tzd.dll") | Out-Null
 Sync-FileIncremental $NativeRuntimeSrc (Join-Path $StagingDir "TzdNativeRuntime.hpp") | Out-Null
 
@@ -80,10 +81,18 @@ if (Test-Path (Join-Path $RepoRoot "licenses")) {
     Copy-Item (Join-Path $RepoRoot "licenses") (Join-Path $StagingDir "licenses") -Recurse -Force
 }
 
-# 增量复制所有运行时 DLL，绝不无意义全量覆写
+# 增量复制所有运行时 DLL，排除非必要/调试冗余文件
+$SkipGpuRuntimeFiles = @("cusolverMg64_11.dll", "cupti64_2023.1.1.dll", "libiompstubs5md.dll")
 Get-ChildItem -Path $ReleaseDir -Filter "*.dll" | ForEach-Object {
-    Sync-FileIncremental $_.FullName (Join-Path $StagingDir $_.Name) | Out-Null
+    if ($SkipGpuRuntimeFiles -notcontains $_.Name) {
+        Sync-FileIncremental $_.FullName (Join-Path $StagingDir $_.Name) | Out-Null
+    }
 }
+foreach ($skipFile in $SkipGpuRuntimeFiles) {
+    $stale = Join-Path $StagingDir $skipFile
+    if (Test-Path $stale) { Remove-Item $stale -Force }
+}
+Remove-Item (Join-Path $StagingDir "*.pdb"),(Join-Path $StagingDir "*.exp") -Force -ErrorAction SilentlyContinue
 
 # Ensure nvrtc-builtins64_126.dll is copied
 $NvrtcBuiltins = Join-Path $CudaBin "nvrtc-builtins64_126.dll"
@@ -107,17 +116,15 @@ $TzdCmd = Join-Path $StagingDir "tzd.cmd"
 Copy-Item (Join-Path $InstallerDir "setup_env.cmd") $StagingDir -Force -ErrorAction SilentlyContinue
 Copy-Item (Join-Path $InstallerDir "uninstall.cmd") $StagingDir -Force -ErrorAction SilentlyContinue
 
-# 3. Compress Payload with 7-Zip LZMA2
-# 3. Compress Payload with 7-Zip LZMA2 (使用增量更新模式避免磁盘 100% 卡死)
-Write-Host "[2/5] Compressing GPU payload with 7-Zip (incremental update)..." -ForegroundColor Yellow
+# 3. Compress Payload with 7-Zip LZMA2 Ultra (最大化精简 GPU 版安装包体积)
+Write-Host "[2/5] Compressing GPU payload with 7-Zip (LZMA2 Ultra)..." -ForegroundColor Yellow
 $PayloadFile = Join-Path $InstallerDir "payload.7z"
+if (Test-Path $PayloadFile) {
+    Remove-Item $PayloadFile -Force
+}
 Push-Location $StagingDir
 try {
-    if (Test-Path $PayloadFile) {
-        & $SevenZip u -y -mx=3 $PayloadFile "TzdTools.exe" "TzdNativeRuntime.hpp" "stdlib" "tzd.dll" "include" "lib" "licenses" | Out-Null
-    } else {
-        & $SevenZip a -y -mx=3 $PayloadFile "*" | Out-Null
-    }
+    & $SevenZip a -y -mx=9 -m0=lzma2:d=64m -ms=on $PayloadFile "*" | Out-Null
 } finally {
     Pop-Location
 }
@@ -143,6 +150,7 @@ if (-not (Test-Path $CpuStagingDir)) {
 }
 
 Sync-FileIncremental (Join-Path $ReleaseDir "TzdTools.exe") (Join-Path $CpuStagingDir "TzdTools.exe") | Out-Null
+if (Test-Path (Join-Path $ReleaseDir "tzdpkg.exe")) { Sync-FileIncremental (Join-Path $ReleaseDir "tzdpkg.exe") (Join-Path $CpuStagingDir "tzdpkg.exe") | Out-Null }
 Sync-FileIncremental (Join-Path $ReleaseDir "tzd.dll") (Join-Path $CpuStagingDir "tzd.dll") | Out-Null
 Sync-FileIncremental $NativeRuntimeSrc (Join-Path $CpuStagingDir "TzdNativeRuntime.hpp") | Out-Null
 if (Test-Path $StdlibDir) {

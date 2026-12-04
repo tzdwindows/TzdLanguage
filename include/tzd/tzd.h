@@ -259,6 +259,49 @@ TZD_API int tzd_gpu_get_cuda_source(const char* func_name, char* out_buf, size_t
 TZD_API int tzd_gpu_clear_pool(void);
 TZD_API int tzd_gpu_reset(void);
 
+/* ========================================================================= */
+/* 11. Script Execution Policy API (Zero-Overhead When Disabled)             */
+/* ========================================================================= */
+typedef enum tzd_policy_flag_e {
+    TZD_POLICY_NATIVE_DECL  = (1ULL << 0),
+    TZD_POLICY_GPU_INJECT   = (1ULL << 1),
+    TZD_POLICY_GPU_JIT      = (1ULL << 2),
+    TZD_POLICY_GPU_CALL_CPU = (1ULL << 3),
+    TZD_POLICY_FFI          = (1ULL << 4),
+    TZD_POLICY_FILE_IO      = (1ULL << 5),
+    TZD_POLICY_PROCESS      = (1ULL << 6),
+    TZD_POLICY_NETWORK      = (1ULL << 7),
+    TZD_POLICY_THREADS      = (1ULL << 8),
+    TZD_POLICY_TORCH        = (1ULL << 9),
+    TZD_POLICY_IMPORT       = (1ULL << 10),
+    TZD_POLICY_ALL          = 0xFFFFFFFFFFFFFFFFULL
+} tzd_policy_flag_t;
+
+/* Pass ctx = NULL for global policy, or a specific tzd_context_t* */
+TZD_API void     tzd_policy_reset(tzd_context_t* ctx);
+TZD_API void     tzd_policy_set_enabled(tzd_context_t* ctx, int enabled);
+TZD_API int      tzd_policy_is_enabled(tzd_context_t* ctx);
+TZD_API void     tzd_policy_set_flags(tzd_context_t* ctx, uint64_t allowed_flags);
+TZD_API uint64_t tzd_policy_get_flags(tzd_context_t* ctx);
+TZD_API void     tzd_policy_set_feature(tzd_context_t* ctx, uint64_t flag, int allowed);
+TZD_API void     tzd_policy_set_allowlist_mode(tzd_context_t* ctx, int allowlist_only);
+TZD_API void     tzd_policy_allow_api(tzd_context_t* ctx, const char* api_name);
+TZD_API void     tzd_policy_block_api(tzd_context_t* ctx, const char* api_name);
+TZD_API void     tzd_policy_clear_api_rules(tzd_context_t* ctx);
+
+/* JIT Cache APIs */
+TZD_API void        tzd_jit_cache_set_enabled(int enabled);
+TZD_API int         tzd_jit_cache_is_enabled(void);
+TZD_API void        tzd_jit_cache_set_default_stdlib(int enabled);
+TZD_API int         tzd_jit_cache_is_default_stdlib(void);
+TZD_API void        tzd_jit_cache_set_dir(const char* dir);
+TZD_API const char* tzd_jit_cache_get_dir(void);
+TZD_API int         tzd_jit_cache_clear(void);
+
+/* Module Import APIs */
+TZD_API int         tzd_import_module(tzd_context_t* ctx, const char* file_path, const char* module_name, int use_cache);
+TZD_API int         tzd_module_is_loaded(tzd_context_t* ctx, const char* module_name);
+
 #ifdef __cplusplus
 }
 #endif

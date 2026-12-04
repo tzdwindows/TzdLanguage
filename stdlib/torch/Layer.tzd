@@ -2,10 +2,13 @@
 import "torch/Module.tzd";
 import "torch/Init.tzd";
 
+module torch.Layer {
 class Linear extends Module {
     var int in_features;
     var int out_features;
-    var int use_bias;
+    var bool use_bias;
+    var ptr _weight;
+    var ptr _bias;
 
     Linear(in_features, out_features) {
         super("Linear");
@@ -18,10 +21,17 @@ class Linear extends Module {
         var b = torch_zeros(out_features);
         initZeros(b);
         this.registerParameter("bias", b);
+        this._weight = w;
+        this._bias = b;
+    }
+
+    fun _onDeviceChange() {
+        this._weight = this._params["weight"];
+        this._bias = this._params["bias"];
     }
 
     fun forward(x) {
-        return torch_linear(x, this._params["weight"], this._params["bias"]);
+        return torch_linear(x, this._weight, this._bias);
     }
 }
 
@@ -68,7 +78,7 @@ class Conv2d extends Module {
     var int kernel_size;
     var int stride;
     var int padding;
-    var int use_bias;
+    var bool use_bias;
 
     Conv2d(in_channels, out_channels, kernel_size) {
         super("Conv2d");
@@ -115,7 +125,7 @@ class Conv1d extends Module {
     var int kernel_size;
     var int stride;
     var int padding;
-    var int use_bias;
+    var bool use_bias;
 
     Conv1d(in_channels, out_channels, kernel_size) {
         super("Conv1d");
@@ -263,4 +273,6 @@ class AdaptiveAvgPool2d extends Module {
     var int output_size;
     AdaptiveAvgPool2d(output_size) { super("AdaptiveAvgPool2d"); this.output_size = output_size; }
     fun forward(x) { return torch_adaptive_avg_pool2d(x, this.output_size, this.output_size); }
+}
+
 }

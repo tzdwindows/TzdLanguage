@@ -58,6 +58,7 @@ struct ExeCompileOptions {
     // === Compiler Backend & PyTorch Integration ===
     CompilerToolchain toolchain = CompilerToolchain::AUTO; // Backend toolchain (AUTO: MSVC -> LLVM -> GCC)
     bool forceTorch = false;                // Force integrate PyTorch runtime
+    bool forceCuda = false;                 // Compile & export CUDA API/runtime when script uses CUDA/GPU
     bool torchGpu = true;                   // When forceTorch is true: true = GPU, false = CPU
 
     // === Smart / CPU-only build flags ===
@@ -181,7 +182,9 @@ public:
      * Used for smart dependency detection: only copy torch DLLs when actually needed.
      */
     static bool sourceUsesTorch(const std::string& sourceCode);
+    static bool sourceUsesCudaApi(const std::string& sourceCode);
     static bool sourceUsesGpu(const std::string& sourceCode);
+    static bool exportCudaRuntimeDlls(const std::string& targetExeDir, bool includeTorch);
 
     /**
      * Copy required companion DLLs (e.g. torch, cublas, etc.) to target executable directory.

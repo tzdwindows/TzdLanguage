@@ -6,9 +6,12 @@
 #include "TzdDebugger.h"
 #include "TzdCommandSystem.h"
 #include "TzdExeCompiler.h"
+#include "TzdJitCache.h"
+#include "TzdProgressBar.h"
 
 // 包含标准库
 #include <algorithm>
+#include <chrono>
 #include <sstream>
 #include <iomanip>
 #include <fstream>
@@ -18,12 +21,142 @@
 #include <vector>
 #include <iostream>
 #include <set>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "Generated/TzdConsole.h"
 #include "Generated/TzdBytecode.h"
 #include "Generated/TzdJit.h"
 
 TzdInterpreter* TzdCommandSystem::interpreter = nullptr;
+
+static std::filesystem::path findStdlibDirectory() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidates = { fs::current_path() / "stdlib" };
+#ifdef _WIN32
+    char exePath[MAX_PATH] = {0};
+    if (GetModuleFileNameA(nullptr, exePath, MAX_PATH) > 0) {
+        fs::path exeDir = fs::path(exePath).parent_path();
+        candidates.push_back(exeDir / "stdlib");
+        candidates.push_back(exeDir.parent_path() / "stdlib");
+        candidates.push_back(exeDir.parent_path().parent_path() / "stdlib");
+    }
+#endif
+    for (const auto& c : candidates) {
+        std::error_code ec;
+        if (fs::exists(c, ec) && fs::is_directory(c, ec)) {
+            return fs::weakly_canonical(c, ec);
+        }
+    }
+    return {};
+}
+
+static void cacheStdlibJit(bool force) {
+    namespace fs = std::filesystem;
+    fs::path stdlibDir = findStdlibDirectory();
+    if (stdlibDir.empty()) {
+        std::cerr << "[JIT Cache] 未找到 stdlib 目录，请确认当前工作目录或可执行文件旁存在 stdlib/。\n";
+        return;
+    }
+
+    std::vector<fs::path> files;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(stdlibDir, ec);
+         !ec && it != fs::recursive_directory_iterator(); ++it) {
+        if (it->is_regular_file(ec) && it->path().extension() == ".tzd") {
+            files.push_back(it->path());
+        }
+    }
+    std::sort(files.begin(), files.end(), [](const fs::path& a, const fs::path& b) {
+        bool aAll = (a.filename() == "All.tzd");
+        bool bAll = (b.filename() == "All.tzd");
+        if (aAll != bAll) return !aAll;
+        return a < b;
+    });
+
+    if (files.empty()) {
+        std::cout << "[JIT Cache] stdlib 目录中未发现 .tzd 文件: " << stdlibDir.string() << "\n";
+        return;
+    }
+
+    if (force) {
+        TzdJitCache::getInstance().clearCache();
+    }
+    TzdJitCache::getInstance().setEnabled(true);
+
+    std::cout << "\n  \033[96m[JIT Cache]\033[0m 预热标准库 (" << files.size()
+              << " 个模块 · -O" << TzdJitEngine::getOptLevel()
+              << (force ? " · 强制重编" : "") << ")\n"
+              << "  \033[90m目录:\033[0m " << stdlibDir.string() << "\n"
+              << "  \033[90m缓存:\033[0m " << TzdJitCache::getInstance().getCacheDir() << "\n\n";
+
+    auto t0 = std::chrono::steady_clock::now();
+    size_t compiled = 0;
+    size_t hit = 0;
+    size_t failed = 0;
+    std::vector<std::string> errors;
+
+    auto warmInterp = std::make_unique<TzdInterpreter>();
+    warmInterp->m_silentMode = true;
+
+    TzdProgressBar bar(files.size(), "Stdlib JIT", 30, "cyan");
+
+    for (size_t i = 0; i < files.size(); ++i) {
+        std::string absPath = fs::absolute(files[i]).string();
+        std::string canonPath = fs::weakly_canonical(files[i], ec).string();
+        std::string relPath = fs::relative(files[i], stdlibDir, ec).generic_string();
+        if (relPath.empty()) relPath = files[i].filename().string();
+
+        bar.update(i, relPath);
+
+        if (warmInterp->m_importedFiles.count(absPath) || (!canonPath.empty() && warmInterp->m_importedFiles.count(canonPath))) {
+            ++hit;
+            bar.update(i + 1, relPath);
+            continue;
+        }
+
+        size_t cacheBefore = TzdJitCache::getInstance().listCacheFiles().size();
+        std::ostringstream outSink;
+        std::ostringstream errSink;
+        std::streambuf* oldCout = std::cout.rdbuf(outSink.rdbuf());
+        std::streambuf* oldCerr = std::cerr.rdbuf(errSink.rdbuf());
+        try {
+            warmInterp->loadScriptFromFile(absPath);
+            std::cout.rdbuf(oldCout);
+            std::cerr.rdbuf(oldCerr);
+            size_t cacheAfter = TzdJitCache::getInstance().listCacheFiles().size();
+            if (cacheAfter > cacheBefore) ++compiled;
+            else ++hit;
+        } catch (const std::exception& e) {
+            std::cout.rdbuf(oldCout);
+            std::cerr.rdbuf(oldCerr);
+            ++failed;
+            errors.push_back(relPath + ": " + e.what());
+        } catch (...) {
+            std::cout.rdbuf(oldCout);
+            std::cerr.rdbuf(oldCerr);
+            ++failed;
+            errors.push_back(relPath + ": unknown error");
+        }
+        bar.update(i + 1, relPath);
+    }
+
+    auto t1 = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::ostringstream summaryMsg;
+    summaryMsg << "完成 · 新增 " << compiled << " · 命中 " << hit << " · 失败 " << failed;
+    if (failed == 0) {
+        bar.finish(summaryMsg.str());
+    } else {
+        bar.fail(summaryMsg.str());
+        for (const auto& err : errors) {
+            std::cerr << "  \033[91m[ERR]\033[0m " << err << "\n";
+        }
+    }
+    std::cout << "  \033[90m耗时 " << std::fixed << std::setprecision(1) << ms
+              << " ms · HMAC-SHA256 + DPAPI 完整性签名已启用\033[0m\n\n";
+}
 
 TzdCommandSystem::TzdCommandSystem() : inputBuffer("") {
     if (interpreter == nullptr) {
@@ -171,6 +304,83 @@ void TzdCommandSystem::init() {
         TzdCommandSystem::handleBuildExe(argsToStrings(args));
         return TzdValue(0.0);
     });
+
+    registerCmd("cache-stdlib",
+        "一键预热并缓存全部标准库 JIT 机器码 (.tzdjit)",
+        "cache-stdlib [--force]",
+        "扫描 stdlib/ 下全部 .tzd 模块并编译写入本地 jit_cache/*.tzdjit 缓存，加速后续启动与脚本执行。",
+        "示例: cache-stdlib 或 cache-stdlib --force",
+        [](const std::vector<std::string>& args) {
+            bool force = false;
+            for (const auto& a : args) {
+                if (a == "--force" || a == "-f") force = true;
+            }
+            cacheStdlibJit(force);
+        });
+
+    registerCmd("jitcache",
+        "查看或管理本地 JIT 缓存 (.tzdjit)",
+        "jitcache <list | inspect <file.tzdjit> | clear | stdlib [--force]>",
+        "列出本地 .tzdjit 缓存文件、查看缓存内部符号/字符串/Selector 元信息、清空缓存或一键缓存全部标准库。",
+        "示例: jitcache stdlib  或  jitcache inspect jit_cache/Complex_xxx.tzdjit",
+        [](const std::vector<std::string>& jArgs) {
+            std::string sub = jArgs.empty() ? "list" : jArgs[0];
+            if (sub == "stdlib" || sub == "warmup") {
+                bool force = false;
+                for (size_t i = 1; i < jArgs.size(); ++i) {
+                    if (jArgs[i] == "--force" || jArgs[i] == "-f") force = true;
+                }
+                cacheStdlibJit(force);
+            } else if (sub == "list") {
+                std::cout << "[JIT Cache] Dir: " << TzdJitCache::getInstance().getCacheDir() << "\n";
+                auto files = TzdJitCache::getInstance().listCacheFiles();
+                if (files.empty()) {
+                    std::cout << "  (empty)\n";
+                    return;
+                }
+                for (const auto& f : files) {
+                    std::error_code ec;
+                    auto sz = std::filesystem::file_size(f, ec);
+                    std::cout << "  " << std::filesystem::path(f).filename().string()
+                              << " (" << sz << " bytes)\n";
+                }
+            } else if (sub == "inspect" && jArgs.size() >= 2) {
+                std::string target = jArgs[1];
+                if (!std::filesystem::exists(target)) {
+                    std::filesystem::path inDir = std::filesystem::path(TzdJitCache::getInstance().getCacheDir()) / target;
+                    if (std::filesystem::exists(inDir)) target = inDir.string();
+                }
+                TzdJitCacheEntry entry;
+                if (!TzdJitCache::getInstance().inspectFile(target, entry)) {
+                    std::cerr << "[JIT Cache] Failed to read .tzdjit file: " << target << "\n";
+                    return;
+                }
+                std::cout << "=== TzdJitCache Inspector ===\n";
+                std::cout << "  File        : " << target << "\n";
+                std::cout << "  Source Hash : 0x" << std::hex << entry.sourceHash << std::dec << "\n";
+                std::cout << "  Opt Level   : -O" << entry.optLevel << "\n";
+                std::cout << "  JIT Debug   : " << (entry.jitDebug ? "true" : "false") << "\n";
+                std::cout << "  Init Symbol : " << (entry.initSymbol.empty() ? "(none)" : entry.initSymbol) << "\n";
+                std::cout << "  Object Size : " << entry.objBytes.size() << " bytes\n";
+                std::cout << "  Symbols (" << entry.symbols.size() << "):\n";
+                for (const auto& kv : entry.symbols) {
+                    std::cout << "    - " << kv.first << " -> " << kv.second << "\n";
+                }
+                std::cout << "  Interned Strings (" << entry.strings.size() << "):\n";
+                for (size_t i = 0; i < entry.strings.size(); ++i) {
+                    std::cout << "    [" << i << "] \"" << entry.strings[i] << "\"\n";
+                }
+                std::cout << "  Selectors (" << entry.selectors.size() << "):\n";
+                for (size_t i = 0; i < entry.selectors.size(); ++i) {
+                    std::cout << "    [" << i << "] " << entry.selectors[i] << "\n";
+                }
+            } else if (sub == "clear") {
+                bool ok = TzdJitCache::getInstance().clearCache();
+                std::cout << (ok ? "[JIT Cache] Cleared.\n" : "[JIT Cache] Clear failed.\n");
+            } else {
+                std::cout << "用法: jitcache <list | inspect <file.tzdjit> | clear | stdlib [--force]>\n";
+            }
+        });
 }
 
 void printRuntimeError(const std::string& msg, antlr4::Token* token) {
@@ -711,36 +921,37 @@ void TzdCommandSystem::process(std::string input) {
 }
 
 void TzdCommandSystem::enterInteractiveMode() {
-    std::cout << R"(
-  ____________________________________________________________________
- |                                                                    |
- |   _______ ________   __   _____                                    |
- |  |__   __|___  /\ \ / /  / ____|                 _                 |
- |     | |     / /  \ V /  | |     ___  _ __  _ __ | |_ _ __ ___      |
- |     | |    / /    > <   | |    / _ \| '_ \| '_ \| __| '__/ _ \     |
- |     | |   / /__  / . \  | |___| (_) | | | | | | | |_| | | (_) |    |
- |     |_|  /_____|/_/ \_\  \_____\___/|_| |_|_| |_|\__|_|  \___/     |
- |                                                                    |
- |_____________________________________ Powered by TzdEngine _________|
-)" << std::endl;
+#ifdef _WIN32
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut != INVALID_HANDLE_VALUE) {
+        DWORD mode = 0;
+        if (GetConsoleMode(hOut, &mode)) {
+            SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+#endif
+    const size_t cachedCount = TzdJitCache::getInstance().listCacheFiles().size();
+    const char* archStr = (sizeof(void*) == 8 ? "x64" : "x86");
 
-    std::cout << " [System Info]" << std::endl;
-    std::cout << "   * 版本号  : 1.0.0 Alpha" << std::endl;
-    std::cout << "   * 构建于  : " << __DATE__ << " " << __TIME__ << std::endl;
-    std::cout << "   * 开发者  : " << AUTHOR << std::endl;
-    std::cout << "   * 架构    : " << (sizeof(void*) == 8 ? "x64 (64-bit)" : "x86 (32-bit)") << std::endl;
-
-    std::cout << "\n [Module Status]" << std::endl;
-    std::cout << "   * StackTrace ... [OK]" << std::endl;
-    std::cout << "   * MemoryAsm  ... [OK]" << std::endl;
-    std::cout << "   * PdbReader  ... [OK]" << std::endl;
-    std::cout << "   * GUI System ... [Standby]" << std::endl;
-
-    std::cout << "\n [Interactive Shell]" << std::endl;
-    std::cout << "   输入 'help' 查看完整命令列表。" << std::endl;
-    std::cout << "   输入 'exit' 退出程序。" << std::endl;
-    std::cout << "   支持多行输入 (直到大括号闭合或遇到分号)。" << std::endl;
-    std::cout << " --------------------------------------------------------------------\n" << std::endl;
+    std::cout
+        << "\n"
+        << "\033[90m  ╭────────────────────────────────────────────────────────────────────╮\033[0m\n"
+        << "\033[90m  │\033[96m  ████████╗███████╗██████╗     ██╗      █████╗ ███╗   ██╗ ██████╗   \033[90m│\033[0m\n"
+        << "\033[90m  │\033[96m  ╚══██╔══╝╚══███╔╝██╔══██╗    ██║     ██╔══██╗████╗  ██║██╔════╝   \033[90m│\033[0m\n"
+        << "\033[90m  │\033[36m     ██║     ███╔╝ ██║  ██║    ██║     ███████║██╔██╗ ██║██║  ███╗  \033[90m│\033[0m\n"
+        << "\033[90m  │\033[36m     ██║    ███╔╝  ██║  ██║    ██║     ██╔══██║██║╚██╗██║██║   ██║  \033[90m│\033[0m\n"
+        << "\033[90m  │\033[94m     ██║   ███████╗██████╔╝    ███████╗██║  ██║██║ ╚████║╚██████╔╝  \033[90m│\033[0m\n"
+        << "\033[90m  │\033[94m     ╚═╝   ╚══════╝╚═════╝     ╚══════╝╚═╝  ╚═╝╚═╝  ╚═══╝ ╚═════╝   \033[90m│\033[0m\n"
+        << "\033[90m  │                                                                    │\033[0m\n"
+        << "\033[90m  │  \033[1;97mTzdEngine v1.0.0 Alpha\033[0m\033[90m  ·  \033[96m" << archStr
+        << "\033[90m  ·  \033[37mLLVM JIT + LibTorch + CUDA\033[90m      │\033[0m\n"
+        << "\033[90m  ╰────────────────────────────────────────────────────────────────────╯\033[0m\n"
+        << "\033[90m    构建:\033[0m " << __DATE__ << " " << __TIME__
+        << "   \033[90m开发者:\033[0m " << AUTHOR
+        << "   \033[90mJIT 缓存:\033[0m \033[96m" << cachedCount << "\033[0m 个模块\n"
+        << "\033[90m    组件:\033[0m StackTrace \033[92m[OK]\033[0m  MemoryAsm \033[92m[OK]\033[0m  PdbReader \033[92m[OK]\033[0m  GUI \033[33m[Standby]\033[0m\n"
+        << "\033[90m    命令:\033[0m \033[97mhelp\033[0m 帮助  ·  \033[97mcache-stdlib\033[0m 缓存标准库  ·  \033[97mexit\033[0m 退出  \033[90m(支持多行输入)\033[0m\n"
+        << std::endl;
 
     // Use TzdConsole for interactive mode with syntax highlighting, history, clipboard
     TzdConsole console;
@@ -751,6 +962,113 @@ void TzdCommandSystem::enterInteractiveMode() {
 }
 
 void TzdCommandSystem::start(int argc, char* argv[]) {
+    // 0a. 快速响应 --help / -h / /? / --version / -v，无需等待完整引擎初始化
+    for (int i = 1; i < argc; ++i) {
+        if (_stricmp(argv[i], "--help") == 0 || _stricmp(argv[i], "-h") == 0 ||
+            _stricmp(argv[i], "/?") == 0 || (i == 1 && _stricmp(argv[i], "help") == 0)) {
+            std::cout
+                << "TzdTools v0.3.1 - TzdLanguage Runtime, JIT & AOT Compiler (x64)\n"
+                << "\n"
+                << "用法 (Usage):\n"
+                << "  tzd                              启动交互式 REPL 终端\n"
+                << "  tzd <script.tzd> [args...]       运行指定 Tzd 脚本文件\n"
+                << "  tzd \"<inline_code>\"              直接执行单行 Tzd 代码\n"
+                << "  tzd build <script.tzd> [opts]    使用 AOT 编译器打包独立可执行文件\n"
+                << "  tzd cache-stdlib [--force]       一键预热并缓存全部标准库 (.tzdjit)\n"
+                << "  tzd jitcache <list|clear|stdlib> 管理本地 JIT 缓存\n"
+                << "\n"
+                << "常用选项 (Options):\n"
+                << "  -h, --help                       显示此帮助信息并退出\n"
+                << "  -v, --version                    显示版本信息并退出\n"
+                << "  -s, --silent                     静默模式（隐藏 REPL/求值返回值回显）\n"
+                << "  --runMainTzd=<file>              加载并运行指定主脚本\n"
+                << "  --setProjectDirectory=<dir>      设置项目工作目录（简写 --setpd=<dir>）\n"
+                << "  --addLibraryDirectory=<d1,d2>    添加模块搜索路径\n"
+                << "  --jit / --noJit                  启用或禁用 LLVM JIT 编译\n"
+                << "  -O0 / -O1 / -O2 / -O3            设置 JIT 优化级别（--opt-level=N）\n"
+                << "  --forceGPU / --forceCPU          强制 BigInt/NTT 使用 GPU 或 CPU 后端\n"
+                << "  --debug-port=<port>              启用 DAP 调试服务器监听端口\n";
+            return;
+        }
+        if (_stricmp(argv[i], "--version") == 0 || _stricmp(argv[i], "-v") == 0) {
+            std::cout << "TzdTools v0.3.1 (TzdEngine x64, LLVM JIT + CUDA/NVRTC + LibTorch)" << std::endl;
+            return;
+        }
+    }
+
+    // 0b. 快速响应 cache-stdlib / jitcache 子命令
+    if (argc > 1 && (_stricmp(argv[1], "cache-stdlib") == 0 || _stricmp(argv[1], "--cache-stdlib") == 0)) {
+        bool force = false;
+        for (int i = 2; i < argc; ++i) {
+            if (_stricmp(argv[i], "--force") == 0 || _stricmp(argv[i], "-f") == 0) force = true;
+        }
+        init();
+        cacheStdlibJit(force);
+        return;
+    }
+
+    if (argc > 1 && (_stricmp(argv[1], "jitcache") == 0 || _stricmp(argv[1], "--jitcache") == 0)) {
+        std::string sub = (argc > 2) ? argv[2] : "list";
+        if (sub == "stdlib" || sub == "warmup") {
+            bool force = false;
+            for (int i = 3; i < argc; ++i) {
+                if (_stricmp(argv[i], "--force") == 0 || _stricmp(argv[i], "-f") == 0) force = true;
+            }
+            init();
+            cacheStdlibJit(force);
+            return;
+        } else if (sub == "list") {
+            std::cout << "[JIT Cache] Dir: " << TzdJitCache::getInstance().getCacheDir() << "\n";
+            auto files = TzdJitCache::getInstance().listCacheFiles();
+            if (files.empty()) {
+                std::cout << "  (empty)\n";
+                return;
+            }
+            for (const auto& f : files) {
+                std::error_code ec;
+                auto sz = std::filesystem::file_size(f, ec);
+                std::cout << "  " << std::filesystem::path(f).filename().string()
+                          << " (" << sz << " bytes)\n";
+            }
+        } else if (sub == "inspect" && argc > 3) {
+            std::string target = argv[3];
+            if (!std::filesystem::exists(target)) {
+                std::filesystem::path inDir = std::filesystem::path(TzdJitCache::getInstance().getCacheDir()) / target;
+                if (std::filesystem::exists(inDir)) target = inDir.string();
+            }
+            TzdJitCacheEntry entry;
+            if (!TzdJitCache::getInstance().inspectFile(target, entry)) {
+                std::cerr << "[JIT Cache] Failed to read .tzdjit file: " << target << "\n";
+                return;
+            }
+            std::cout << "=== TzdJitCache Inspector ===\n";
+            std::cout << "  File        : " << target << "\n";
+            std::cout << "  Source Hash : 0x" << std::hex << entry.sourceHash << std::dec << "\n";
+            std::cout << "  Opt Level   : -O" << entry.optLevel << "\n";
+            std::cout << "  JIT Debug   : " << (entry.jitDebug ? "true" : "false") << "\n";
+            std::cout << "  Init Symbol : " << (entry.initSymbol.empty() ? "(none)" : entry.initSymbol) << "\n";
+            std::cout << "  Object Size : " << entry.objBytes.size() << " bytes\n";
+            std::cout << "  Symbols (" << entry.symbols.size() << "):\n";
+            for (const auto& kv : entry.symbols) {
+                std::cout << "    - " << kv.first << " -> " << kv.second << "\n";
+            }
+            std::cout << "  Interned Strings (" << entry.strings.size() << "):\n";
+            for (size_t i = 0; i < entry.strings.size(); ++i) {
+                std::cout << "    [" << i << "] \"" << entry.strings[i] << "\"\n";
+            }
+            std::cout << "  Selectors (" << entry.selectors.size() << "):\n";
+            for (size_t i = 0; i < entry.selectors.size(); ++i) {
+                std::cout << "    [" << i << "] " << entry.selectors[i] << "\n";
+            }
+        } else if (sub == "clear") {
+            bool ok = TzdJitCache::getInstance().clearCache();
+            std::cout << (ok ? "[JIT Cache] Cleared.\n" : "[JIT Cache] Clear failed.\n");
+        } else {
+            std::cout << "用法: tzd jitcache <list | inspect <file.tzdjit> | clear | stdlib [--force]>\n";
+        }
+        return;
+    }
+
     init();
 
     // 0. 命令行独立子命令: build / -b / --build
@@ -1055,9 +1373,43 @@ void TzdCommandSystem::start(int argc, char* argv[]) {
                 }
             }
         }
+        catch (const TzdRuntimeException& e) {
+            interpreter->m_callDepth = 0;
+            interpreter->m_callStackFrames.clear();
+            std::string srcText;
+            std::string errPath = !e.sourceFile.empty() ? e.sourceFile : runMainScript;
+            std::ifstream ifs(errPath, std::ios::binary);
+            if (!ifs.is_open() && errPath != runMainScript) {
+                ifs.open(runMainScript, std::ios::binary);
+            }
+            if (ifs.is_open()) {
+                srcText.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            }
+            TzdErrorHandler::report("Tzd 运行时错误", e.line, e.column, e.what(), srcText, e.stackTrace);
+        }
+        catch (const TzdThrowException& e) {
+            interpreter->m_callDepth = 0;
+            interpreter->m_callStackFrames.clear();
+            std::string msg = "Unknown error";
+            if (e.value.type == TzdValue::INSTANCE && e.value.instanceVal) {
+                try {
+                    TzdValue toStr = e.value.instanceVal->getMember("message");
+                    if (toStr.type == TzdValue::STRING && !toStr.sVal.empty()) msg = toStr.sVal;
+                } catch (...) {}
+            } else if (e.value.type == TzdValue::STRING) {
+                msg = e.value.sVal;
+            }
+            std::string srcText;
+            std::ifstream ifs(runMainScript, std::ios::binary);
+            if (ifs.is_open()) {
+                srcText.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            }
+            TzdErrorHandler::report("Tzd 未捕获异常", 0, 0, msg, srcText, e.stackTrace);
+        }
         catch (const std::exception& e) {
-            std::fprintf(stderr, TzdErr::EXECUTION, e.what());
-            std::cerr << std::endl;
+            interpreter->m_callDepth = 0;
+            interpreter->m_callStackFrames.clear();
+            TzdErrorHandler::report("Tzd 运行时错误", 0, 0, e.what(), "", interpreter->m_callStackFrames);
         }
 
         if (enableDebug && debugPort > 0) {
@@ -1121,9 +1473,39 @@ void TzdCommandSystem::start(int argc, char* argv[]) {
                         }
                     }
                 }
+                catch (const TzdRuntimeException& e) {
+                    interpreter->m_callDepth = 0;
+                    interpreter->m_callStackFrames.clear();
+                    std::string srcText;
+                    std::ifstream ifs(candidatePath, std::ios::binary);
+                    if (ifs.is_open()) {
+                        srcText.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    }
+                    TzdErrorHandler::report("Tzd 运行时错误", e.line, e.column, e.what(), srcText, e.stackTrace);
+                }
+                catch (const TzdThrowException& e) {
+                    interpreter->m_callDepth = 0;
+                    interpreter->m_callStackFrames.clear();
+                    std::string msg = "Unknown error";
+                    if (e.value.type == TzdValue::INSTANCE && e.value.instanceVal) {
+                        try {
+                            TzdValue toStr = e.value.instanceVal->getMember("message");
+                            if (toStr.type == TzdValue::STRING && !toStr.sVal.empty()) msg = toStr.sVal;
+                        } catch (...) {}
+                    } else if (e.value.type == TzdValue::STRING) {
+                        msg = e.value.sVal;
+                    }
+                    std::string srcText;
+                    std::ifstream ifs(candidatePath, std::ios::binary);
+                    if (ifs.is_open()) {
+                        srcText.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    }
+                    TzdErrorHandler::report("Tzd 未捕获异常", 0, 0, msg, srcText, e.stackTrace);
+                }
                 catch (const std::exception& e) {
-                    std::fprintf(stderr, TzdErr::EXECUTION, e.what());
-                    std::cerr << std::endl;
+                    interpreter->m_callDepth = 0;
+                    interpreter->m_callStackFrames.clear();
+                    TzdErrorHandler::report("Tzd 运行时错误", 0, 0, e.what(), "", interpreter->m_callStackFrames);
                 }
                 fflush(stdout); fflush(stderr);
                 TerminateProcess(GetCurrentProcess(), 0);

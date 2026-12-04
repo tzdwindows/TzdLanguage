@@ -10,6 +10,7 @@ import "torch/Loss.tzd";
 
 // Create an optimizer for a model's parameters
 // typeStr: "adam", "sgd", "adamw", "rmsprop", "adagrad"
+module torch.Training {
 fun createOptimizer(model, typeStr, lr) {
     var params = model.parameters();
     return torch_optimizer_create(typeStr, params, lr);
@@ -268,4 +269,6 @@ fun modelSummary(model) {
         print("  " + modNames[i] + ": " + submod.getName() + " (" + toString(submod.numParams()) + " params)");
     }
     return numParams;
+}
+
 }

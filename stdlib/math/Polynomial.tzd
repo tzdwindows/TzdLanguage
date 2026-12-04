@@ -7,6 +7,7 @@
 import "math.Complex";
 import "math.Matrix";
 
+module math.Polynomial {
 class Polynomial {
     var any coeffs; // [c0, c1, c2, ..., cn] 对应 c0 + c1*x + c2*x^2 + ... + cn*x^n
 
@@ -18,7 +19,7 @@ class Polynomial {
     }
 
     Polynomial(c) {
-        if (c != null && c.coeffs != null) {
+        if (c != null && (c in Polynomial)) {
             this.coeffs = c.coeffs;
         } else if (c != null) {
             var arr = [ ];
@@ -86,7 +87,7 @@ class Polynomial {
         var i = n - 2;
 
         // 如果是复数输入
-        if (x != null && x.real != null && x.imag != null) {
+        if (x != null && (x in Complex)) {
             var cRes = new Complex(this.coeffs[n - 1], 0.0);
             while (i >= 0) {
                 cRes = cRes.mul(x).add(this.coeffs[i]);
@@ -110,7 +111,7 @@ class Polynomial {
      */
     fun add(other) {
         var oPoly = other;
-        if (other == null || other.coeffs == null) {
+        if (other == null || !(other in Polynomial)) {
             oPoly = new Polynomial([other]);
         }
         var n1 = len(this.coeffs);
@@ -138,7 +139,7 @@ class Polynomial {
      */
     fun sub(other) {
         var oPoly = other;
-        if (other == null || other.coeffs == null) {
+        if (other == null || !(other in Polynomial)) {
             oPoly = new Polynomial([other]);
         }
         var n1 = len(this.coeffs);
@@ -181,7 +182,7 @@ class Polynomial {
      */
     fun mul(other) {
         if (other == null) return new Polynomial([0.0]);
-        if (other.coeffs == null) {
+        if (!(other in Polynomial)) {
             return this.scale(other);
         }
 
@@ -213,7 +214,7 @@ class Polynomial {
      */
     fun divmod(divisor) {
         var dPoly = divisor;
-        if (divisor == null || divisor.coeffs == null) {
+        if (divisor == null || !(divisor in Polynomial)) {
             dPoly = new Polynomial([divisor]);
         }
         if (dPoly.degree() == 0 && abs(dPoly.coeffs[0]) < 0.000000000001) {
@@ -453,7 +454,7 @@ class Polynomial {
         while (i < n) {
             var r = rootsArray[i];
             var factor = null;
-            if (r != null && r.real != null && r.imag != null) {
+            if (r != null && (r in Complex)) {
                 // 如果虚部极小则作实数处理
                 factor = new Polynomial([-r.real, 1.0]);
             } else {
@@ -501,7 +502,7 @@ class Polynomial {
         }
         var VTy = VT.mul(yMat);
 
-        var cMat = Matrix.solve(VTV, VTy);
+        var cMat = VTV.solve(VTy);
         if (cMat == null) return null;
 
         var coeffs = [ ];
@@ -512,4 +513,6 @@ class Polynomial {
         }
         return new Polynomial(coeffs);
     }
+}
+
 }

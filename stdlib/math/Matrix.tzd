@@ -3,6 +3,7 @@
  * 支持矩阵乘法、转置、行列式 (det)、逆矩阵 (inverse)、解线性方程组 (solve)、迹 (trace)、特征运算
  */
 
+module math.Matrix {
 class Matrix {
     var int rows;
     var int cols;
@@ -412,4 +413,6 @@ class Matrix {
         }
         return m;
     }
+}
+
 }

@@ -30,6 +30,7 @@ struct TzdJitConfig {
     bool enableAstInlining = true;     // AST-level small function inlining
     bool enableMathIntrinsics = true;  // Direct LLVM math intrinsics
     bool enableLoopUnroll = true;      // Loop unrolling for O2/O3
+    bool enableFastMath = false;     // Strict IEEE 754 by default; opt-in for reassoc/nsz/contract
     bool enableJitDebug = false;       // JIT debugging interface / safepoints
     int maxInlineDepth = 8;            // Max nested inlining depth
     int maxInlineStmts = 60;           // Max statements in inlined function
@@ -53,15 +54,38 @@ struct JittedFunctionInfo {
     bool isInlined = false;
 };
 
+struct TzdCpuProfile {
+    std::string cpuName = "generic";
+    uint32_t osPageSize = 4096;
+    uint32_t cacheLineBytes = 64;
+    uint32_t l1dSizeKB = 32;
+    uint32_t l2SizeKB = 256;
+    uint32_t l3SizeKB = 8192;
+    uint32_t physicalCores = 1;
+    uint32_t logicalCores = 1;
+    uint32_t vaBits = 48;
+    uint32_t simdWidthBytes = 16; // 16=SSE2, 32=AVX/AVX2, 64=AVX-512
+    bool hasSSE2 = true;
+    bool hasAVX = false;
+    bool hasAVX2 = false;
+    bool hasFMA = false;
+    bool hasAVX512F = false;
+    bool canBitFold48 = true;
+    size_t arenaCommitStep = 8ULL * 1024 * 1024;
+    std::string fingerprint;
+};
+
 /**
  * TzdJitEngine: LLVM ORC JIT Engine with Multi-Tier Optimization & Debug Interface
  */
 class TzdJitEngine {
 public:
+    static const TzdCpuProfile& getCpuProfile();
     TzdJitEngine();
     ~TzdJitEngine();
     void registerRuntimeSymbols();
-    void addModule(llvm::orc::ThreadSafeModule TSM);
+    void addModule(llvm::orc::ThreadSafeModule TSM, std::vector<uint8_t>* outObjBytes = nullptr);
+    bool addCachedObjectFile(const void* data, size_t size);
     void jitModule(std::unique_ptr<llvm::Module> M);
     llvm::Expected<llvm::orc::ExecutorAddr>
         lookupSymbol(const std::string& name);
@@ -116,6 +140,22 @@ public:
     void inlineStoreNativeToPtr(llvm::Value* dest, llvm::Value* nativeDouble);
     // Inline rt_to_double_fast: direct GEP+Load on TzdValue.dVal
     llvm::Value* inlineToDoubleFast(llvm::Value* src);
+    // Inline bump-pointer arena alloc + direct GEP field access for CompactNumeric escaping objects
+    llvm::Value* emitArenaAllocCompact(const std::string& className, int fieldCount, const std::vector<std::pair<int, llvm::Value*>>& fieldStores, uint32_t instanceFlags = 1u);
+    llvm::Value* emitFastGetFieldDouble(llvm::Value* objValPtr, int fieldIdx);
+    void emitFastSetFieldDouble(llvm::Value* objValPtr, int fieldIdx, llvm::Value* dVal);
+    llvm::Value* emitFastGetFieldDoubleFromInst(llvm::Value* instPtr, llvm::Value* objValPtr, int fieldIdx, bool knownCompact = false);
+    void emitFastSetFieldDoubleFromInst(llvm::Value* instPtr, llvm::Value* objValPtr, int fieldIdx, llvm::Value* dVal, bool knownCompact = false);
+    llvm::Value* emitFastArrayIndexPtr(llvm::Value* container, llvm::Value* idxI64, llvm::Value* indexRaw);
+    llvm::Value* emitFastLoadInstFromArray(const std::string& containerName, llvm::Value* container, llvm::Value* idxI64, llvm::Value* indexRaw, const std::string& idxExprText = "");
+    void emitFastCopyInstanceValue(llvm::Value* dstPtr, llvm::Value* srcPtr);
+    void emitSimdCopy(llvm::Value* dstPtr, llvm::Value* srcPtr, uint32_t bytes);
+    void emitAvx2Copy64(llvm::Value* dstPtr, llvm::Value* srcPtr);
+    llvm::Value* emitPackTaggedInstPtr(llvm::Value* rawInstPtr, uint16_t classId, bool isCompact);
+    llvm::Value* emitUntagInstPtr(llvm::Value* taggedPtr);
+    llvm::Value* emitTaggedIsCompact(llvm::Value* taggedPtr);
+    llvm::Value* emitTaggedClassId(llvm::Value* taggedPtr);
+    llvm::Value* emitCachedGlobalVarPtr(const std::string& name, int line, int col);
 
     // Advanced Inlining (AST-level small function inlining & math intrinsics)
     bool tryInlineFunction(const std::string& funcName, const std::vector<TzdLangParser::ExpressionContext*>& exprs, llvm::Value*& result, llvm::Value* receiverVal = nullptr, const std::string& explicitClassName = "", const std::string& receiverVarName = "");
@@ -148,6 +188,11 @@ public:
     llvm::orc::ThreadSafeModule extractThreadSafeModule();
     llvm::Value* boxToTzdValue(llvm::Value* val);
     llvm::Value* emitTruthyCond(TzdLangParser::ExpressionContext* exprCtx);
+    llvm::Value* emitStringLiteralSlot(const std::string& str);
+    llvm::Value* emitSelectorValue(const std::string& name);
+    const std::string& getInitSymbolName() const { return m_initSymbolName; }
+    const std::vector<std::string>& getRelocStrings() const { return m_relocStringsOrder; }
+    const std::vector<std::string>& getRelocSelectors() const { return m_relocSelectorsOrder; }
 
     virtual std::any visitProgram(TzdLangParser::ProgramContext* ctx) override;
     virtual std::any visitFunctionDeclaration(TzdLangParser::FunctionDeclarationContext* ctx) override;
@@ -156,6 +201,7 @@ public:
     virtual std::any visitFunDeclStmt(TzdLangParser::FunDeclStmtContext* ctx) override;
     virtual std::any visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmtContext* ctx) override;
     virtual std::any visitClassDeclStmt(TzdLangParser::ClassDeclStmtContext* ctx) override;
+    virtual std::any visitModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext* ctx) override;
     virtual std::any visitExprStmt(TzdLangParser::ExprStmtContext* ctx) override;
     virtual std::any visitVarDeclStmt(TzdLangParser::VarDeclStmtContext* ctx) override;
     virtual std::any visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext* ctx) override;
@@ -234,9 +280,15 @@ private:
         llvm::Value* fastBuf = nullptr;
         llvm::Value* fastLen = nullptr;
         llvm::Value* hasBuf = nullptr;
+        llvm::Value* hasInstBuf = nullptr;
         std::string safeIndexVar;
         llvm::Value* safeFastCond = nullptr;
         bool inFastLoop = false;
+        bool isInstArray = false;
+        uint64_t soaNeededMask = 0;
+        int soaFieldCount = 0;
+        std::string soaElemClass;
+        std::unordered_map<int, llvm::Value*> soaFieldPtrs;
     };
     std::unordered_map<std::string, HoistedArrayInfo> m_hoistedArrays;
     std::unordered_map<std::string, llvm::AllocaInst*> m_shadowI64IndVars;
@@ -248,6 +300,13 @@ private:
     llvm::Type* m_boolTy;
     llvm::Type* m_voidTy;
     llvm::Value* m_currentRetPtr;
+    std::string m_currentReturnType;
+    std::unordered_map<std::string, llvm::GlobalVariable*> m_relocStringSlots;
+    std::unordered_map<std::string, llvm::GlobalVariable*> m_globalSlotCaches;
+    std::unordered_map<std::string, llvm::GlobalVariable*> m_relocSelectorSlots;
+    std::vector<std::string> m_relocStringsOrder;
+    std::vector<std::string> m_relocSelectorsOrder;
+    std::string m_initSymbolName;
     llvm::GlobalVariable* m_globalRet;
 
     llvm::Type* m_int32Ty;
@@ -278,4 +337,16 @@ private:
     std::unordered_map<std::string, TzdSelector> m_selectorIds;
     std::unordered_map<std::string, std::string> m_varClassTypes;
     std::unordered_map<std::string, std::string> m_varDeclaredTypes;
+    std::unordered_map<std::string, std::string> m_arrayElemClass;
+    struct LocalArrayElemRef {
+        std::string arrName;
+        llvm::Value* idxI64 = nullptr;
+        std::string className;
+    };
+    std::unordered_map<std::string, LocalArrayElemRef> m_localArrayElems;
+    std::unordered_map<std::string, llvm::AllocaInst*> m_localInstancePtrs;
+    std::unordered_map<std::string, llvm::AllocaInst*> m_localTaggedInstPtrs;
+    std::unordered_set<std::string> m_localCompactInsts;
+    llvm::Value* m_lastCompactInstPtr = nullptr;
+    llvm::AllocaInst* m_tlsArenaSlot = nullptr;
 };

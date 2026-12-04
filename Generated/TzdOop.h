@@ -18,8 +18,11 @@ using JittedFunc = void (*)(void*, void*);
 struct ClassField {
     std::string name;
     std::string type; // int, float, etc.
+    std::string declaringClass = "";
     bool isStatic = false;
     bool isConst = false;
+    bool isPrivate = false;
+    bool isProtected = false;
     TzdLangParser::ExpressionContext* initExpr = nullptr;
     struct TzdValue* constValue = nullptr;
 };
@@ -45,6 +48,8 @@ struct ClassMethod {
     std::string name;
     std::string declaringClass = "";
     bool isStatic = false;
+    bool isPrivate = false;
+    bool isProtected = false;
     bool isNative = false;
     TzdFFIAdapter::WrapperFunc nativeWrapper;
     bool isAbstract = false;
@@ -79,6 +84,7 @@ public:
 
     std::unordered_map<std::string, struct ClassField> fields;
     std::unordered_map<std::string, struct ClassMethod> methods;
+    std::unordered_map<std::string, std::vector<struct ClassMethod>> methodOverloads;
     std::unordered_map<std::string, struct TzdValue> staticValues;
     std::vector<ClassConstructor> constructors;
     std::vector<std::string> annotations;
@@ -94,8 +100,13 @@ public:
     std::unordered_map<std::string, int> methodIndexMap; // methodName → methodIndex
     int nextMethodIndex = 0;
 
+    bool isSubclassOf(const std::string& baseName) const;
+    static bool canAccessMember(bool isPrivate, bool isProtected, const TzdClassDef* declCls, const TzdClassDef* callerCls);
+
     // 【vtable 优化】：字段名 → 索引的快速查找
     std::unordered_map<std::string, int> fieldNameToIndex; // fieldName → fieldValues index
+    enum class CompactSlotKind : uint8_t { DOUBLE = 0, INT64 = 1, BOOL = 2, VAL_PTR = 3 };
+    std::vector<uint8_t> compactSlotKinds;
 
     // 【类型ID】：用于 inline cache 的类型检查
     uint32_t typeId = 0;
@@ -110,7 +121,9 @@ public:
     bool isSubclassOf(const std::string& targetParentName);
     void getAllSubclasses(std::vector<TzdClassDef*>& outSubclasses);
 
+    void addMethod(const struct ClassMethod& method);
     struct ClassMethod* findMethod(const std::string& methodName);
+    struct ClassMethod* findMethod(const std::string& methodName, size_t argCount);
     struct ClassField* findField(const std::string& fieldName);
     struct TzdValue* findStaticValue(const std::string& fieldName);
 
@@ -126,18 +139,34 @@ public:
 
 class TzdInstance {
 public:
+    static constexpr uint32_t FLAG_COMPACT_NUMERIC = 1u;
+    static constexpr uint32_t FLAG_COMPACT_MIXED   = 2u;
+
+    // Compact 16-byte header (must remain at offsets 0, 8, 12 for JIT inline arena & GEP access)
     TzdClassDef* definition;
+    mutable std::atomic<int> refCount{ 0 };
+    uint32_t instanceFlags{ 0 };
+
+    inline bool isCompactNumeric() const { return (instanceFlags & FLAG_COMPACT_NUMERIC) != 0; }
+    inline bool isCompactMixed() const { return (instanceFlags & FLAG_COMPACT_MIXED) != 0; }
+    inline bool isCompactLayout() const { return (instanceFlags & (FLAG_COMPACT_NUMERIC | FLAG_COMPACT_MIXED)) != 0; }
+    inline double* compactDoubles() { return reinterpret_cast<double*>(reinterpret_cast<char*>(this) + 16); }
+    inline const double* compactDoubles() const { return reinterpret_cast<const double*>(reinterpret_cast<const char*>(this) + 16); }
+    inline uint64_t* compactSlots() { return reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(this) + 16); }
+    inline const uint64_t* compactSlots() const { return reinterpret_cast<const uint64_t*>(reinterpret_cast<const char*>(this) + 16); }
+    struct TzdValue getCompactSlotAsValue(int index) const;
+    void setCompactSlotFromValue(int index, const struct TzdValue& val);
 
     std::vector<struct TzdValue> fieldValues;
 
     // 动态压缩 (Dynamic Compression)
     struct CompressedData;
 
-    bool isCompressed() const { return m_isCompressed; }
+    bool isCompressed() const { return !isCompactLayout() && m_isCompressed; }
     size_t compress();
     void decompress();
     inline void ensureDecompressed() {
-        if (m_isCompressed) decompress();
+        if (isCompressed()) decompress();
     }
     void clearCompression();
     size_t getCompressedMemoryBytes() const;
@@ -153,9 +182,13 @@ public:
     static void recycle(TzdInstance* inst);
 
     // 侵入式引用计数：TzdValue 拷贝时 retain，析构/覆盖时 release；归 0 自删。
-    mutable std::atomic<int> refCount{ 0 };
-    inline void retain() const { refCount.fetch_add(1, std::memory_order_relaxed); }
+    // refCount < 0 表示 Arena/永生对象，零原子操作开销！
+    inline void retain() const {
+        if (refCount.load(std::memory_order_relaxed) < 0) return;
+        refCount.fetch_add(1, std::memory_order_relaxed);
+    }
     inline void release() const {
+        if (refCount.load(std::memory_order_relaxed) < 0) return;
         int prev = refCount.fetch_sub(1, std::memory_order_acq_rel);
         if (prev == 1) recycle(const_cast<TzdInstance*>(this));
     }

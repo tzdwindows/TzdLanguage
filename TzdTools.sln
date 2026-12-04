@@ -11,6 +11,11 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "TzdTools", "TzdTools.vcxpro
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "test_c_api", "test\test_c_api.vcxproj", "{A3D7B1E4-2C6F-4B8A-9F12-3D8B4C5E6A7B}"
 	ProjectSection(ProjectDependencies) = postProject
+		{B70B9FA1-4E6D-47AE-971D-3C89b6631e4D} = {B70B9FA1-4E6D-47AE-971D-3C89B6631e4D}
+	EndProjectSection
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "tzdpkg", "tools\tzdpkg\tzdpkg.vcxproj", "{C9E12F34-8B4A-4D2E-9F11-6A7B8C9D0E12}"
+	ProjectSection(ProjectDependencies) = postProject
 		{B70B9FA1-4E6D-47AE-971D-3C89B6631E4D} = {B70B9FA1-4E6D-47AE-971D-3C89B6631E4D}
 	EndProjectSection
 EndProject
@@ -42,6 +47,10 @@ Global
 		{A3D7B1E4-2C6F-4B8A-9F12-3D8B4C5E6A7B}.Debug|x64.Build.0 = Release|x64
 		{A3D7B1E4-2C6F-4B8A-9F12-3D8B4C5E6A7B}.Release|x64.ActiveCfg = Release|x64
 		{A3D7B1E4-2C6F-4B8A-9F12-3D8B4C5E6A7B}.Release|x64.Build.0 = Release|x64
+		{C9E12F34-8B4A-4D2E-9F11-6A7B8C9D0E12}.Debug|x64.ActiveCfg = Debug|x64
+		{C9E12F34-8B4A-4D2E-9F11-6A7B8C9D0E12}.Debug|x64.Build.0 = Debug|x64
+		{C9E12F34-8B4A-4D2E-9F11-6A7B8C9D0E12}.Release|x64.ActiveCfg = Release|x64
+		{C9E12F34-8B4A-4D2E-9F11-6A7B8C9D0E12}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

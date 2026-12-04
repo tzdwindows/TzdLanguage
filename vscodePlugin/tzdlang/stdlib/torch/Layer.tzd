@@ -2,6 +2,7 @@
 import "torch/Module.tzd";
 import "torch/Init.tzd";
 
+module torch.Layer {
 class Linear extends Module {
     var int in_features;
     var int out_features;
@@ -263,4 +264,6 @@ class AdaptiveAvgPool2d extends Module {
     var int output_size;
     AdaptiveAvgPool2d(output_size) { super("AdaptiveAvgPool2d"); this.output_size = output_size; }
     fun forward(x) { return torch_adaptive_avg_pool2d(x, this.output_size, this.output_size); }
+}
+
 }

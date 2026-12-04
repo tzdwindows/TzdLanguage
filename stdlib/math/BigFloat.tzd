@@ -3,6 +3,7 @@
  * 基于 GNU MPFR 工业级快速大数浮点计算引擎
  */
 
+module math.BigFloat {
 class BigFloat {
     var BigFloat val;
 
@@ -186,4 +187,6 @@ class BigFloat {
     static fun zeta(x) {
         return new BigFloat(bfZeta(x));
     }
+}
+
 }

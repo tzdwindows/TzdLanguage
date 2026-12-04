@@ -5,6 +5,7 @@
  * 零阶与一阶贝塞尔函数 (BesselJ0, BesselJ1)、Sinc 函数、Heaviside 阶跃函数、以及现代神经激活函数 (Sigmoid, Softplus, GELU)。
  */
 
+module math.SpecialFunctions {
 class SpecialFunctions {
     const PI = 3.14159265358979323846;
     const SQRT_PI = 1.77245385090551602730;
@@ -176,6 +177,7 @@ class SpecialFunctions {
         var logTerm = log(1.0 - yVal * yVal);
         var term1 = 2.0 / (3.14159265358979323846 * a) + logTerm / 2.0;
         var term2 = logTerm / a;
+        var inner = term1 * term1 - term2;
         var sign = 1.0;
         if (yVal < 0.0) {
             sign = -1.0;
@@ -291,4 +293,6 @@ class SpecialFunctions {
         var xVal = valToDouble(x);
         return 0.5 * xVal * (1.0 + SpecialFunctions.erf(xVal / 1.41421356237309504880));
     }
+}
+
 }

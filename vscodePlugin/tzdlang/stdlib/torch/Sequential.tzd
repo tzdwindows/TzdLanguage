@@ -1,6 +1,7 @@
 // Sequential.tzd
 import "torch/Module.tzd";
 
+module torch.Sequential {
 class Sequential extends Module {
     var ptr _layers;
 
@@ -26,4 +27,6 @@ class Sequential extends Module {
 
     fun len() { return len(this._layers); }
     fun get(index) { return this._layers[index]; }
+}
+
 }

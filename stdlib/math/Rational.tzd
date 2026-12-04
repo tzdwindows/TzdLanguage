@@ -3,6 +3,7 @@
  * 基于任意精度大整数分子分母化简，支持无限精度四则运算、倒数、小数转换
  */
 
+module math.Rational {
 class Rational {
     var Rational val;
 
@@ -95,4 +96,6 @@ class Rational {
     static fun one() {
         return new Rational(1, 1);
     }
+}
+
 }

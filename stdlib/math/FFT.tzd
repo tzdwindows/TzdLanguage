@@ -7,6 +7,7 @@
 
 import "math.Complex";
 
+module math.FFT {
 class FFT {
     const PI = 3.14159265358979323846;
     const TWO_PI = 6.28318530717958647692;
@@ -39,7 +40,7 @@ class FFT {
         var i = 0;
         while (i < n) {
             var item = input[i];
-            if (item != null && item.real != null && item.imag != null) {
+            if (item != null && (item in Complex)) {
                 res = push(res, new Complex(item.real, item.imag));
             } else {
                 res = push(res, new Complex(valToDouble(item), 0.0));
@@ -458,7 +459,7 @@ class FFT {
         var i = 0;
         while (i < n) {
             var item = fftResult[i];
-            if (item != null && item.magnitude != null) {
+            if (item != null && (item in Complex)) {
                 res = push(res, item.magnitude());
             } else {
                 res = push(res, abs(valToDouble(item)));
@@ -479,7 +480,7 @@ class FFT {
         while (i < n) {
             var mag = 0.0;
             var item = fftResult[i];
-            if (item != null && item.magnitude != null) {
+            if (item != null && (item in Complex)) {
                 mag = item.magnitude();
             } else {
                 mag = abs(valToDouble(item));
@@ -499,7 +500,7 @@ class FFT {
         var i = 0;
         while (i < n) {
             var item = fftResult[i];
-            if (item != null && item.phase != null) {
+            if (item != null && (item in Complex)) {
                 res = push(res, item.phase());
             } else {
                 res = push(res, 0.0);
@@ -661,4 +662,6 @@ class FFT {
         }
         return res;
     }
+}
+
 }

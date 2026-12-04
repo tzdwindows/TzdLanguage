@@ -2,6 +2,7 @@
  * TzdLang 线程同步标准库 - Mutex 互斥锁与 LockGuard
  */
 
+module thread.Mutex {
 class Mutex {
     var any id;
 
@@ -47,4 +48,6 @@ class LockGuard {
             this.mutex = null;
         }
     }
+}
+
 }

@@ -4,6 +4,7 @@
 
 import "torch/Module.tzd";
 
+module torch.Compile {
 class FusedLinearReLU extends Module {
     var ptr linear_mod;
 
@@ -44,4 +45,6 @@ fun compileTorch(model, backend) {
     var b = "inductor";
     if (backend != null) { b = backend; }
     return new CompiledModel(model, b);
+}
+
 }

@@ -73,6 +73,11 @@ TzdLang 是一个现代面向对象、工业级混合编译编程语言与工具
     - 无断点零开销 GPU 断点调试、显存池加速与 `TZD_GPU_DEBUG=1` 遥测
     - CPU & GPU 通用多返回值与解构接收（`ret (a, b, c);` / `(a, b, c) = fn();`）
     - VS Code 扩展 **v0.3.0**（542+ 本地函数全量文档、IDEA 级上下文与后缀补全、条件/日志/GPU 断点调试）
+14. [**`tzdpkg` 包管理器、跨平台 Native FFI 与安全缓存架构**](Package-Manager-and-Native-FFI-zh.md)
+    - `tzdpkg` CLI（`init`、`add-native` 多 DLL 依赖、`pack`、`install`、`cache`）与 `tzdpkg.json` 跨平台清单
+    - 模块化跨平台 `native fun`（`dll_win` / `dll_linux` / `dll_macos`）与 `import "<pkg>" from <module>;`
+    - `Load_TzdNative(tzd_context_t*, tzd_env_t, void*)` 类 JNI_OnLoad 原生库初始化钩子
+    - 类方法按参数个数（Arity）重载、`-> bool` JIT 精确装箱、HMAC-SHA256 + DPAPI 签名 `.tzdjit` 缓存与 `cache-stdlib`
 
 ---
 

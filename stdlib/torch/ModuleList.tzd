@@ -4,6 +4,7 @@
 
 import "torch/Module.tzd";
 
+module torch.ModuleList {
 class ModuleList extends Module {
     var ptr _items;
 
@@ -29,4 +30,6 @@ class ModuleList extends Module {
         }
         return curr;
     }
+}
+
 }

@@ -111,6 +111,11 @@ struct tzd_native_interface_s {
 /* Obtain the TNI environment from a context */
 TZD_API tzd_env_t tzd_get_env(tzd_context_t* ctx);
 
+/* Optional DLL initialization hook exported by native libraries as "Load_TzdNative"
+ * (analogous to Java JNI_OnLoad). Invoked once when the library is loaded into memory.
+ * Return 0 (or >= 0) on success; return < 0 to abort loading with a runtime error. */
+typedef int (*tzd_native_onload_fn)(tzd_context_t* ctx, tzd_env_t env, void* reserved);
+
 #ifdef __cplusplus
 }
 #endif

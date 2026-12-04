@@ -2,6 +2,7 @@
 // Sparse.tzd - Sparse Tensors & Operations (Category 9)
 // ============================================================================
 
+module torch.Sparse {
 fun sparseCooTensor(indices, values, shape) {
     return torch_sparse_coo(indices, values, shape);
 }
@@ -55,4 +56,6 @@ class SparseTensor {
     fun smm(sparse_mat) {
         return sparseSparseMm(this._tensor, sparse_mat);
     }
+}
+
 }

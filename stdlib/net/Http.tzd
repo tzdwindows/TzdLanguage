@@ -2,6 +2,7 @@
  * TzdLang 网络标准库 - HTTP / HTTPS 客户端
  */
 
+module net.Http {
 class HttpResponse {
     var int status;
     var string statusText;
@@ -153,4 +154,6 @@ class Http {
     static fun request(method, url) {
         return new HttpRequest(url, method);
     }
+}
+
 }

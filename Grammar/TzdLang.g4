@@ -14,6 +14,7 @@ qualifiedName
 statement
     : block                                                                 # BlockStmt
     | classDeclaration                                                      # ClassDeclStmt
+    | moduleDeclaration                                                     # ModuleDeclStmt
     | annotationDeclaration                                                 # AnnotationDeclStmt
     | enumDeclaration                                                       # EnumDeclStmt
     | functionDeclaration                                                   # FunDeclStmt
@@ -116,7 +117,10 @@ variableDeclaration
 
 forInit : variableDeclaration | expression ;
 forEachInit : (typeType | KW_VAR)? IDENTIFIER ;
-importStatement : KW_IMPORT STRING ';' ;
+moduleDeclaration
+    : {_input->LT(1)->getText() == "module"}? IDENTIFIER qualifiedName block
+    ;
+importStatement : KW_IMPORT STRING (IDENTIFIER qualifiedName)? (IDENTIFIER IDENTIFIER)? ';' ;
 paramList : param (',' param)* ;
 param : typeType ELLIPSIS IDENTIFIER
       | ELLIPSIS IDENTIFIER
@@ -278,7 +282,7 @@ ELLIPSIS    : '...';
 IDENTIFIER : [a-zA-Z_] [a-zA-Z0-9_]* ;
 INTEGER : [0-9]+ | '0' [xX] [0-9a-fA-F]+ ;
 FLOAT : [0-9]+ '.' [0-9]+ ;
-STRING : ('"' .*? '"' | '\'' .*? '\'') ;
+STRING : ('"' ( '\\' . | ~["\\] )* '"' | '\'' ( '\\' . | ~['\\] )* '\'') ;
 LINE_COMMENT : '//' ~[\r\n]* -> skip ;
 BLOCK_COMMENT : '/*' .*? '*/' -> skip ;
 WS : [ \t\r\n]+ -> skip ;

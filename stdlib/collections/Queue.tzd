@@ -2,6 +2,7 @@
  * TzdLang 集合标准库 - Queue 先进先出队列
  */
 
+module collections.Queue {
 class Queue {
     var ptr items;
 
@@ -41,4 +42,6 @@ class Queue {
     fun toArray() {
         return this.items;
     }
+}
+
 }

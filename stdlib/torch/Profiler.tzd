@@ -2,6 +2,7 @@
 // Profiler.tzd - Performance & Memory Profiler (Category 15)
 // ============================================================================
 
+module torch.Profiler {
 class Profiler {
     var int running;
 
@@ -18,4 +19,6 @@ class Profiler {
         this.running = false;
         return torch_profiler_stop();
     }
+}
+
 }

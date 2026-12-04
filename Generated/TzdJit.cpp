@@ -12,6 +12,9 @@
 #include <shared_mutex>
 #include <functional>
 #include <immintrin.h>
+#ifdef _WIN32
+#include <intrin.h>
+#endif
 
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/Error.h"
@@ -80,10 +83,12 @@ static thread_local bool s_inTailPosition = false;
 static thread_local llvm::Function *s_currentWorkerFunc = nullptr;
 static thread_local llvm::Function *s_currentNativeWorkerFunc = nullptr;
 static thread_local bool s_compilingNativeWorker = false;
+static thread_local bool s_compilingLambda = false;
 static thread_local int s_currentRecursionPeelDepth = 0;
 static thread_local std::string s_currentCompilingFuncName;
 static thread_local TzdLangParser::BlockContext *s_currentFunctionBlock = nullptr;
 static thread_local std::vector<std::string> s_currentFunctionParams;
+static thread_local bool s_suppressNextNewAlloc = false;
 // Note: Cross-module direct LLVM Function* calls are invalid in LLVM due to per-module LLVMContext isolation.
 // Dynamic cross-module calls use runtime function pointers via s_workerPointers and rt_get_worker_ptr.
 static std::unordered_map<std::string, void *> s_workerPointers;
@@ -110,6 +115,7 @@ struct InlineReturnTarget
     llvm::AllocaInst *retNativeDouble = nullptr;
     llvm::AllocaInst *retBoxed = nullptr;
     bool expectsDouble = false;
+    size_t tryStackBase = 0;
 };
 static thread_local std::vector<InlineReturnTarget> s_inlineReturnStack;
 static thread_local std::unordered_set<std::string> s_inlinedFunctionsInStack;
@@ -117,6 +123,123 @@ static thread_local int s_currentInlineDepth = 0;
 static thread_local size_t s_inlineUid = 0;
 
 TzdJitConfig &TzdJitEngine::getConfig() { return s_jitConfig; }
+
+const TzdCpuProfile &TzdJitEngine::getCpuProfile()
+{
+    static TzdCpuProfile s_profile;
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        TzdCpuProfile p;
+        p.cpuName = llvm::sys::getHostCPUName().str();
+        if (p.cpuName.empty())
+            p.cpuName = "generic";
+
+#ifdef _WIN32
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        if (si.dwPageSize >= 4096 && (si.dwPageSize & (si.dwPageSize - 1)) == 0)
+            p.osPageSize = (uint32_t)si.dwPageSize;
+
+        // Probe cache topology & core counts via GetLogicalProcessorInformationEx
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
+        if (len > 0)
+        {
+            std::vector<uint8_t> buf(len);
+            if (GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf.data(), &len))
+            {
+                uint32_t phys = 0;
+                uint32_t logic = 0;
+                uint32_t l1dKB = 0, l2KB = 0, l3KB = 0, l1Line = 0;
+                DWORD off = 0;
+                while (off < len)
+                {
+                    auto *info = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf.data() + off);
+                    if (info->Relationship == RelationProcessorCore)
+                    {
+                        phys++;
+                        for (WORD g = 0; g < info->Processor.GroupCount; ++g)
+                            logic += (uint32_t)__popcnt64((unsigned __int64)info->Processor.GroupMask[g].Mask);
+                    }
+                    else if (info->Relationship == RelationCache)
+                    {
+                        const CACHE_RELATIONSHIP &c = info->Cache;
+                        if (c.Level == 1 && (c.Type == CacheData || c.Type == CacheUnified))
+                        {
+                            if (c.LineSize >= 16 && (c.LineSize & (c.LineSize - 1)) == 0)
+                                l1Line = c.LineSize;
+                            l1dKB = (std::max)(l1dKB, (uint32_t)(c.CacheSize / 1024));
+                        }
+                        else if (c.Level == 2)
+                        {
+                            l2KB = (std::max)(l2KB, (uint32_t)(c.CacheSize / 1024));
+                        }
+                        else if (c.Level == 3)
+                        {
+                            l3KB = (std::max)(l3KB, (uint32_t)(c.CacheSize / 1024));
+                        }
+                    }
+                    off += info->Size;
+                }
+                if (phys > 0) p.physicalCores = phys;
+                if (logic > 0) p.logicalCores = logic;
+                if (l1Line >= 16 && l1Line <= 256) p.cacheLineBytes = l1Line;
+                if (l1dKB > 0) p.l1dSizeKB = l1dKB;
+                if (l2KB > 0) p.l2SizeKB = l2KB;
+                if (l3KB > 0) p.l3SizeKB = l3KB;
+            }
+        }
+
+        // Probe virtual address bit-width (48-bit vs 57-bit LA57)
+        int regs[4] = {0, 0, 0, 0};
+        __cpuid(regs, (int)0x80000000u);
+        if ((uint32_t)regs[0] >= 0x80000008u)
+        {
+            __cpuid(regs, (int)0x80000008u);
+            uint32_t va = ((uint32_t)regs[0] >> 8) & 0xFFu;
+            if (va >= 32 && va <= 64)
+                p.vaBits = va;
+        }
+#endif
+
+        // Probe ISA features dynamically via LLVM Host feature map
+        llvm::StringMap<bool> feats;
+        if (llvm::sys::getHostCPUFeatures(feats))
+        {
+            auto hasF = [&](const char *k) {
+                auto it = feats.find(k);
+                return it != feats.end() && it->second;
+            };
+            p.hasSSE2 = hasF("sse2") || sizeof(void *) == 8;
+            p.hasAVX = hasF("avx");
+            p.hasAVX2 = hasF("avx2");
+            p.hasFMA = hasF("fma");
+            p.hasAVX512F = hasF("avx512f");
+        }
+
+        if (p.hasAVX512F)
+            p.simdWidthBytes = 64;
+        else if (p.hasAVX2 || p.hasAVX)
+            p.simdWidthBytes = 32;
+        else
+            p.simdWidthBytes = 16;
+
+        p.canBitFold48 = (sizeof(void *) == 8) && (p.vaBits <= 48);
+
+        size_t rawCommit = (p.l3SizeKB >= 4096)
+                               ? (8ULL * 1024 * 1024)
+                               : ((p.l3SizeKB >= 1024) ? (4ULL * 1024 * 1024) : (2ULL * 1024 * 1024));
+        size_t pg = (size_t)p.osPageSize;
+        p.arenaCommitStep = ((rawCommit + pg - 1) / pg) * pg;
+
+        p.fingerprint = p.cpuName + "_simd" + std::to_string(p.simdWidthBytes) +
+                        "_cl" + std::to_string(p.cacheLineBytes) +
+                        "_va" + std::to_string(p.vaBits) +
+                        "_pg" + std::to_string(p.osPageSize);
+        s_profile = std::move(p);
+    });
+    return s_profile;
+}
 
 void TzdJitEngine::setOptLevel(int level)
 {
@@ -291,6 +414,13 @@ static std::string getParamType(TzdLangParser::ParamContext *p)
     return p->typeType()->getText();
 }
 
+static bool isIntDeclaredType(const std::string &t)
+{
+    return t == "int" || t == "i32" || t == "long" || t == "i64" ||
+           t == "short" || t == "byte" || t == "u8" || t == "sbyte" ||
+           t == "uint" || t == "ulong" || t == "ushort";
+}
+
 static bool isNonNumericParam(TzdLangParser::ParamContext *p)
 {
     if (!p)
@@ -441,7 +571,35 @@ static bool isParamUsedAsContainer(antlr4::tree::ParseTree *tree, const std::str
 }
 
 // 辅助函数：判断 AST 是否为纯数值计算（无对象、数组索引、成员访问、非纯外部调用）
-static bool isTreePureNumeric(antlr4::tree::ParseTree *tree, const std::string &selfFuncName)
+static void collectLocalSymbolNames(const std::vector<std::string> &paramNames,
+                                    antlr4::tree::ParseTree *block,
+                                    std::unordered_set<std::string> &out)
+{
+    for (const auto &p : paramNames)
+        out.insert(p);
+    std::function<void(antlr4::tree::ParseTree *)> walk = [&](antlr4::tree::ParseTree *n)
+    {
+        if (!n)
+            return;
+        if (auto *vd = dynamic_cast<TzdLangParser::VarDeclStmtContext *>(n))
+        {
+            if (vd->variableDeclaration() && vd->variableDeclaration()->IDENTIFIER())
+                out.insert(vd->variableDeclaration()->IDENTIFIER()->getText());
+        }
+        else if (auto *vdecl = dynamic_cast<TzdLangParser::VariableDeclarationContext *>(n))
+        {
+            if (vdecl->IDENTIFIER())
+                out.insert(vdecl->IDENTIFIER()->getText());
+        }
+        for (size_t i = 0; i < n->children.size(); ++i)
+            walk(n->children[i]);
+    };
+    walk(block);
+}
+
+static bool isTreePureNumeric(antlr4::tree::ParseTree *tree,
+                              const std::string &selfFuncName,
+                              const std::unordered_set<std::string> &localNames)
 {
     if (!tree)
         return true;
@@ -459,6 +617,16 @@ static bool isTreePureNumeric(antlr4::tree::ParseTree *tree, const std::string &
         return false;
     if (dynamic_cast<TzdLangParser::GpuLaunchExprContext *>(tree))
         return false;
+    if (dynamic_cast<TzdLangParser::LambdaExprContext *>(tree))
+        return false;
+
+    if (auto *id = dynamic_cast<TzdLangParser::IdExprContext *>(tree))
+    {
+        std::string name = id->IDENTIFIER() ? id->IDENTIFIER()->getText() : id->getText();
+        if (localNames.find(name) == localNames.end())
+            return false;
+        return true;
+    }
 
     if (auto call = dynamic_cast<TzdLangParser::CallExprContext *>(tree))
     {
@@ -474,14 +642,45 @@ static bool isTreePureNumeric(antlr4::tree::ParseTree *tree, const std::string &
         {
             return false;
         }
+        // Only check call arguments, not call->atom() (which is the function name itself)
+        if (call->exprList())
+        {
+            return isTreePureNumeric(call->exprList(), selfFuncName, localNames);
+        }
+        return true;
     }
 
     for (size_t i = 0; i < tree->children.size(); ++i)
     {
-        if (!isTreePureNumeric(tree->children[i], selfFuncName))
+        if (!isTreePureNumeric(tree->children[i], selfFuncName, localNames))
             return false;
     }
     return true;
+}
+
+static bool isPureNumericFunction(const std::vector<std::string> &paramNames,
+                                  antlr4::tree::ParseTree *block,
+                                  const std::string &selfFuncName)
+{
+    std::unordered_set<std::string> localNames;
+    collectLocalSymbolNames(paramNames, block, localNames);
+    return isTreePureNumeric(block, selfFuncName, localNames);
+}
+
+static bool isPureNumericFunction(TzdLangParser::ParamListContext *paramList,
+                                  antlr4::tree::ParseTree *block,
+                                  const std::string &selfFuncName)
+{
+    std::vector<std::string> names;
+    if (paramList)
+    {
+        for (auto *p : paramList->param())
+        {
+            if (p && p->IDENTIFIER())
+                names.push_back(p->IDENTIFIER()->getText());
+        }
+    }
+    return isPureNumericFunction(names, block, selfFuncName);
 }
 // #endregion
 
@@ -516,6 +715,13 @@ static bool isExprNonDouble(antlr4::tree::ParseTree *tree, antlr4::tree::ParseTr
         return true;
     if (dynamic_cast<TzdLangParser::NewExprContext *>(tree))
         return true;
+    if (auto add = dynamic_cast<TzdLangParser::AdditiveExprContext *>(tree))
+    {
+        if (add->PLUS())
+        {
+            return isExprNonDouble(add->expression(0), block) || isExprNonDouble(add->expression(1), block);
+        }
+    }
     if (dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(tree))
         return true;
     if (dynamic_cast<TzdLangParser::TupleLiteralExprContext *>(tree))
@@ -657,7 +863,7 @@ static bool isExprNonDouble(antlr4::tree::ParseTree *tree, antlr4::tree::ParseTr
                 {
                     if (getParamName(param) == text)
                     {
-                        if (!isExplicitNumericParam(param))
+                        if (isNonNumericParam(param))
                         {
                             return true;
                         }
@@ -868,15 +1074,47 @@ static std::vector<std::string> resolveConstructorFields(TzdClassDef *def, int a
     return {};
 }
 
+static std::unordered_map<std::string, std::string> s_funcReturnClass;
+static std::mutex s_funcReturnClassMtx;
+
 static std::string deduceExprClassName(antlr4::tree::ParseTree *tree,
                                        const std::unordered_map<std::string, std::string> &varTypes,
-                                       TzdClassDef *currentDef)
+                                       TzdClassDef *currentDef,
+                                       const std::unordered_map<std::string, std::string> *arrayElemTypes = nullptr)
 {
     if (!tree)
         return "";
     std::string newCls = getNewExprClassName(tree);
     if (!newCls.empty())
         return newCls;
+    if (auto *idxCtx = dynamic_cast<TzdLangParser::IndexExprContext *>(tree))
+    {
+        if (arrayElemTypes && idxCtx->expression(0))
+        {
+            auto aIt = arrayElemTypes->find(idxCtx->expression(0)->getText());
+            if (aIt != arrayElemTypes->end() && !aIt->second.empty() && aIt->second != "__MIXED__")
+                return aIt->second;
+        }
+    }
+    if (auto *callCtx = dynamic_cast<TzdLangParser::CallExprContext *>(tree))
+    {
+        if (callCtx->atom())
+        {
+            std::lock_guard<std::mutex> lk(s_funcReturnClassMtx);
+            auto fIt = s_funcReturnClass.find(callCtx->atom()->getText());
+            if (fIt != s_funcReturnClass.end() && !fIt->second.empty() && fIt->second != "__MIXED__")
+                return fIt->second;
+        }
+    }
+    if (auto *atomExpr = dynamic_cast<TzdLangParser::AtomExprContext *>(tree))
+    {
+        if (atomExpr->atom())
+        {
+            std::string inner = deduceExprClassName(atomExpr->atom(), varTypes, currentDef, arrayElemTypes);
+            if (!inner.empty())
+                return inner;
+        }
+    }
     std::string text = tree->getText();
     auto it = varTypes.find(text);
     if (it != varTypes.end())
@@ -1086,6 +1324,25 @@ static inline bool isInternedLiteral(const void *ptr)
 
 extern "C"
 {
+    void rt_init_str_slot(void **slotPtr, const char *str)
+    {
+        if (slotPtr)
+        {
+            *slotPtr = internStringLiteral(str ? str : "");
+        }
+    }
+
+    void rt_init_selector_slot(uint32_t *slotPtr, const char *name)
+    {
+        if (slotPtr)
+        {
+            *slotPtr = tzdInternSelector(name ? name : "");
+        }
+    }
+}
+
+extern "C"
+{
     TzdValue *g_LastJitValue = nullptr;
     static thread_local jmp_buf *g_tzdFatalJmp = nullptr;
     static thread_local jmp_buf *g_tzdCatchJmp = nullptr;
@@ -1117,6 +1374,8 @@ extern "C"
                 auto it = scopeIt->find(funcName);
                 if (it != scopeIt->end() && it->second.type == TzdValue::FUNCTION)
                 {
+                    if (it->second.extra && it->second.extra->closureScope && !it->second.extra->closureScope->empty())
+                        return nullptr;
                     void *worker = nullptr;
                     if (it->second.extra && !it->second.extra->jitInternalName.empty())
                     {
@@ -1191,6 +1450,25 @@ extern "C"
         }
     }
 
+    void *rt_get_var_ptr(const char *name, int line, int col);
+    void *rt_get_var_ptr_cached(const char *name, int line, int col, void **cacheSlot)
+    {
+        void *p = rt_get_var_ptr(name, line, col);
+        if (p && cacheSlot && g_CurrentInterpreter && !g_CurrentInterpreter->m_isWorkerThread && !g_CurrentInterpreter->scopes.empty())
+        {
+            auto &front = g_CurrentInterpreter->scopes.front();
+            auto it = front.find(name);
+            if (it != front.end() && (void *)&(it->second) == p)
+            {
+                // cacheSlot is [2 x ptr]: [0] = owning interpreter, [1] = TzdValue*
+                // Write [1] before publishing [0] with release ordering.
+                std::atomic_ref<void *>(cacheSlot[1]).store(p, std::memory_order_release);
+                std::atomic_ref<void *>(cacheSlot[0]).store((void *)g_CurrentInterpreter, std::memory_order_release);
+            }
+        }
+        return p;
+    }
+
     void *rt_get_var_ptr(const char *name, int line, int col)
     {
         if (!g_CurrentInterpreter)
@@ -1208,7 +1486,7 @@ extern "C"
         const void *base = scopesRef.empty() ? nullptr : (const void *)&scopesRef.front();
         const size_t depth = scopesRef.size();
         Entry &e = s_cache[(((uintptr_t)name) >> 4) & 15];
-        if (e.key == name && e.depth == depth && e.base == base && e.ptr)
+        if (depth == 1 && e.key == name && e.depth == 1 && e.base == base && e.ptr)
             return e.ptr;
 
         // 1. 查找局部/全局作用域
@@ -1217,8 +1495,9 @@ extern "C"
             auto scope_it = it->find(name);
             if (scope_it != it->end())
             {
-                e = {name, &(scope_it->second), depth, base};
-                return e.ptr;
+                if (depth == 1)
+                    e = {name, &(scope_it->second), depth, base};
+                return &(scope_it->second);
             }
         }
 
@@ -1345,7 +1624,7 @@ extern "C"
             return;
         TzdValue *d = (TzdValue *)dest;
         TzdValue *s = (TzdValue *)src;
-        if (s->isNativeDoubleArr && !s->nativeArr.empty())
+        if (s->isNativeDoubleArr && !s->nativeArr.empty() && g_JitPool.contains(s))
         {
             *d = std::move(*s);
             d->syncFastBuf();
@@ -1440,10 +1719,26 @@ extern "C"
         return g_JitPool.next();
     }
 
+    void *rt_get_param(int paramIdx)
+    {
+        if (!g_CurrentInterpreter)
+            return g_JitPool.next();
+        if (!g_CurrentInterpreter->m_callFrameStack.empty())
+        {
+            const auto &frame = g_CurrentInterpreter->m_callFrameStack.back();
+            if (frame.args && paramIdx >= 0 && paramIdx < frame.argCount)
+                return &frame.args[paramIdx];
+        }
+        return g_JitPool.next();
+    }
+
     void rt_set_null(void *dest)
     {
         ((TzdValue *)dest)->type = TzdValue::NONE;
     }
+
+    static TzdValue *tzd_make_class_method_value(ClassMethod *method);
+    static TzdValue *tzd_make_bound_method_value(TzdInstance *recv, ClassMethod *method);
 
     void *rt_tzd_call_method(void *objPtr, int32_t selector, const char *name, int argCount, TzdValue *args);
 
@@ -1454,11 +1749,22 @@ extern "C"
         {
             vargs.assign(args, args + argCount);
         }
-        TzdValue res = tzd_gpu::TzdGpuJitManager::getInstance().launch(
-            funcName ? funcName : "", vargs, (int64_t)grid, (int64_t)block, true);
-        TzdValue *out = g_JitPool.next();
-        *out = std::move(res);
-        return out;
+        try
+        {
+            TzdValue res = tzd_gpu::TzdGpuJitManager::getInstance().launch(
+                funcName ? funcName : "", vargs, (int64_t)grid, (int64_t)block, true);
+            TzdValue *out = g_JitPool.next();
+            *out = std::move(res);
+            return out;
+        }
+        catch (const std::exception &e)
+        {
+            if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
+            {
+                g_CurrentInterpreter->reportJitError(e.what());
+            }
+            return g_JitPool.next();
+        }
     }
 
     // Cached method frame string — avoids per-call string concatenation/heap allocation.
@@ -1486,6 +1792,58 @@ extern "C"
         frameName += ") (JIT Compiled)";
         auto [ins, _] = s_cache.emplace(key, std::move(frameName));
         return ins->second;
+    }
+
+    struct JitFrameMetaGuard {
+        std::vector<TzdInterpreter::JitFrameMeta> *stk = nullptr;
+        JitFrameMetaGuard(const char *fn, const char *cls, const char *file, int defLine) {
+            if (g_CurrentInterpreter && !jitTrackFrames()) {
+                stk = &g_CurrentInterpreter->m_jitFrameMetaStack;
+                stk->push_back({fn, cls, file, defLine, g_CurrentInterpreter->m_jitLine});
+            }
+        }
+        ~JitFrameMetaGuard() {
+            if (stk && !stk->empty()) {
+                stk->pop_back();
+            }
+        }
+    };
+
+    static bool tzdInvokeJitCallback(void (*fn)(void *), void *ctx)
+    {
+        jmp_buf *savedJmp = g_tzdCatchJmp;
+        if (!savedJmp)
+        {
+            fn(ctx);
+            return false;
+        }
+        jmp_buf localJmp;
+        g_tzdCatchJmp = &localJmp;
+#ifdef _WIN32
+        if (_setjmp(localJmp) != 0)
+#else
+        if (setjmp(localJmp) != 0)
+#endif
+        {
+            g_tzdCatchJmp = savedJmp;
+            return true;
+        }
+#ifdef _WIN32
+        // Prevent MSVC x64 longjmp from calling RtlUnwindEx across LLVM JIT frames without .pdata
+        reinterpret_cast<_JUMP_BUFFER *>(&localJmp)->Frame = 0;
+#endif
+        fn(ctx);
+        g_tzdCatchJmp = savedJmp;
+        return false;
+    }
+
+    static bool tzdInvokeJitPtr(void (*fn)(void *, void *), void *interp, void *res)
+    {
+        struct Pair { void (*fn)(void *, void *); void *interp; void *res; } p{fn, interp, res};
+        return tzdInvokeJitCallback([](void *raw) {
+            auto *pp = static_cast<Pair *>(raw);
+            pp->fn(pp->interp, pp->res);
+        }, &p);
     }
 
     void *rt_call_sub_fast(const char *funcName, int argCount, void *args)
@@ -1599,14 +1957,86 @@ extern "C"
             g_CurrentInterpreter->m_callStackFrames.push_back(frameName);
             ++g_CurrentInterpreter->m_callDepth;
 
-            funcObjPtr->extra->jittedPtr(g_CurrentInterpreter, res);
+            volatile bool caughtThrow = false;
+            {
+                static std::mutex s_closureMutexes[64];
+                struct FastClosureScopeGuard
+                {
+                    std::deque<std::unordered_map<std::string, TzdValue>> &scopes;
+                    std::shared_ptr<std::unordered_map<std::string, TzdValue>> closure;
+                    bool pushed = false;
+                    FastClosureScopeGuard(std::deque<std::unordered_map<std::string, TzdValue>> &sc,
+                                          const std::shared_ptr<std::unordered_map<std::string, TzdValue>> &cl)
+                        : scopes(sc), closure(cl)
+                    {
+                        if (closure)
+                        {
+                            std::lock_guard<std::mutex> lk(s_closureMutexes[((uintptr_t)closure.get() >> 4) & 63]);
+                            if (!closure->empty())
+                            {
+                                scopes.push_back(*closure);
+                                pushed = true;
+                            }
+                        }
+                    }
+                    ~FastClosureScopeGuard()
+                    {
+                        if (pushed && !scopes.empty())
+                        {
+                            auto modified = std::move(scopes.back());
+                            scopes.pop_back();
+                            if (closure)
+                            {
+                                std::lock_guard<std::mutex> lk(s_closureMutexes[((uintptr_t)closure.get() >> 4) & 63]);
+                                for (const auto &[k, v] : modified)
+                                {
+                                    (*closure)[k] = v;
+                                }
+                            }
+                        }
+                    }
+                } closureGuard(g_CurrentInterpreter->scopes, funcObjPtr->extra->closureScope);
 
-            if (g_CurrentInterpreter->m_callDepth > 0)
-                --g_CurrentInterpreter->m_callDepth;
-            g_CurrentInterpreter->m_callStackFrames.pop_back();
-            g_CurrentInterpreter->m_argPtrStack.pop_back();
-            g_CurrentInterpreter->m_callFrameStack.pop_back();
+                JitFrameMetaGuard fmGuard(funcName,
+                                          funcObjPtr->extra ? funcObjPtr->extra->declaringClass.c_str() : nullptr,
+                                          funcObjPtr->extra ? funcObjPtr->extra->sourceFile.c_str() : nullptr,
+                                          funcObjPtr->extra ? funcObjPtr->extra->line : 0);
+
+                caughtThrow = tzdInvokeJitPtr(funcObjPtr->extra->jittedPtr, g_CurrentInterpreter, res);
+
+                if (g_CurrentInterpreter->m_callDepth > 0)
+                    --g_CurrentInterpreter->m_callDepth;
+                g_CurrentInterpreter->m_callStackFrames.pop_back();
+                g_CurrentInterpreter->m_argPtrStack.pop_back();
+                g_CurrentInterpreter->m_callFrameStack.pop_back();
+            }
+            if (caughtThrow && g_tzdCatchJmp)
+                longjmp(*g_tzdCatchJmp, 1);
             return res;
+        }
+
+        if (funcObjPtr->type == TzdValue::NATIVE_FUNCTION && funcObjPtr->extra && funcObjPtr->extra->nativeFunc)
+        {
+            try
+            {
+                std::vector<TzdValue> callArgs;
+                callArgs.reserve(argCount);
+                TzdValue *arr = (TzdValue *)args;
+                for (int i = 0; i < argCount; ++i)
+                    callArgs.push_back(arr[i]);
+                TzdValue fallback = funcObjPtr->extra->nativeFunc(callArgs);
+                TzdValue *res = g_JitPool.next();
+                rt_write_fast_ret(res, &fallback);
+                return res;
+            }
+            catch (const std::exception &e)
+            {
+                if (g_CurrentInterpreter)
+                {
+                    g_CurrentInterpreter->reportJitError(e.what(), funcObjPtr->extra ? funcObjPtr->extra->line : 0, funcObjPtr->extra ? funcObjPtr->extra->column : 0);
+                }
+                return g_JitPool.next();
+            }
         }
 
         try
@@ -1698,6 +2128,11 @@ extern "C"
             *val = TzdValue();
         }
         return val;
+    }
+
+    void *rt_get_class_def_raw(const char *name)
+    {
+        return name ? (void *)TzdOopManager::getClass(name) : nullptr;
     }
 
     void *rt_create_num(double v) { return make_double(v); }
@@ -1797,6 +2232,17 @@ extern "C"
         return rt_op_add(a, b);
     }
 
+    static inline size_t fastNumToChars(char *buf, size_t bufSize, double val)
+    {
+        if (val == (double)(int64_t)val && std::abs(val) < 9e15)
+        {
+            auto [ptr, ec] = std::to_chars(buf, buf + bufSize, (int64_t)val);
+            return (size_t)(ptr - buf);
+        }
+        auto [ptr, ec] = std::to_chars(buf, buf + bufSize, val);
+        return (size_t)(ptr - buf);
+    }
+
     // 快速数字与字符串拼接：num + str
     void *rt_str_concat_num_str(double a, void *b)
     {
@@ -1806,8 +2252,7 @@ extern "C"
         if (v2->type == TzdValue::STRING)
         {
             char buf[64];
-            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), a);
-            size_t numLen = ptr - buf;
+            size_t numLen = fastNumToChars(buf, sizeof(buf), a);
             TzdValue *res = g_JitPool.next();
             res->type = TzdValue::STRING;
             res->sVal.clear();
@@ -1842,8 +2287,7 @@ extern "C"
         if (v1->type == TzdValue::STRING)
         {
             char buf[64];
-            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), b);
-            size_t numLen = ptr - buf;
+            size_t numLen = fastNumToChars(buf, sizeof(buf), b);
             if (g_JitPool.contains(v1))
             {
                 v1->sVal.append(buf, numLen);
@@ -1932,16 +2376,20 @@ extern "C"
             res->sVal.append(v3->sVal);
             return res;
         }
-        TzdValue *res = g_JitPool.next();
-        res->type = TzdValue::STRING;
-        res->sVal.clear();
-        if (v1)
-            TzdInterpreter::appendValueToString(res->sVal, *v1);
-        if (v2)
-            TzdInterpreter::appendValueToString(res->sVal, *v2);
-        if (v3)
-            TzdInterpreter::appendValueToString(res->sVal, *v3);
-        return res;
+        if (v1->type == TzdValue::STRING || v2->type == TzdValue::STRING || v3->type == TzdValue::STRING)
+        {
+            TzdValue *res = g_JitPool.next();
+            res->type = TzdValue::STRING;
+            res->sVal.clear();
+            if (v1)
+                TzdInterpreter::appendValueToString(res->sVal, *v1);
+            if (v2)
+                TzdInterpreter::appendValueToString(res->sVal, *v2);
+            if (v3)
+                TzdInterpreter::appendValueToString(res->sVal, *v3);
+            return res;
+        }
+        return rt_op_add(rt_op_add(a, b), c);
     }
 
     // 快速就地字符串追加：s += rhs / s = s + rhs
@@ -1956,6 +2404,7 @@ extern "C"
             if (isInternedLiteral(v1) || g_JitPool.contains(v1))
             {
                 TzdValue *fresh = new TzdValue(*v1);
+                fresh->sVal.reserve(std::max<size_t>(fresh->sVal.size() + 32, 64));
                 if (g_CurrentInterpreter)
                     g_CurrentInterpreter->trackJitValue(fresh);
                 v1 = fresh;
@@ -1984,13 +2433,14 @@ extern "C"
             if (isInternedLiteral(v1) || g_JitPool.contains(v1))
             {
                 TzdValue *fresh = new TzdValue(*v1);
+                fresh->sVal.reserve(std::max<size_t>(fresh->sVal.size() + 32, 64));
                 if (g_CurrentInterpreter)
                     g_CurrentInterpreter->trackJitValue(fresh);
                 v1 = fresh;
             }
             char buf[64];
-            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), b);
-            v1->sVal.append(buf, ptr - buf);
+            size_t numLen = fastNumToChars(buf, sizeof(buf), b);
+            v1->sVal.append(buf, numLen);
             return v1;
         }
         return rt_op_add(a, rt_create_num(b));
@@ -2050,6 +2500,22 @@ extern "C"
             res->sVal = r;
             return res;
         }
+        if (v1->type >= TzdValue::SBYTE && v1->type <= TzdValue::LONG &&
+            v2->type >= TzdValue::SBYTE && v2->type <= TzdValue::LONG)
+        {
+            long long lv = v1->lVal, rv = v2->lVal;
+            if ((rv > 0 && lv > LLONG_MAX - rv) || (rv < 0 && lv < LLONG_MIN - rv))
+            {
+                TzdValue *res = g_JitPool.next();
+                res->type = TzdValue::BIGINT;
+                res->sVal = bigint_add(to_bigint_str(*v1), to_bigint_str(*v2));
+                return res;
+            }
+            TzdValue *res = g_JitPool.next();
+            res->type = TzdValue::LONG;
+            res->lVal = lv + rv;
+            return res;
+        }
         if (v1->type == TzdValue::DOUBLE && v2->type == TzdValue::DOUBLE)
         {
             return make_double(v1->dVal + v2->dVal);
@@ -2086,6 +2552,22 @@ extern "C"
             TzdValue *res = g_JitPool.next();
             res->type = TzdValue::BIGINT;
             res->sVal = r;
+            return res;
+        }
+        if (v1->type >= TzdValue::SBYTE && v1->type <= TzdValue::LONG &&
+            v2->type >= TzdValue::SBYTE && v2->type <= TzdValue::LONG)
+        {
+            long long lv = v1->lVal, rv = v2->lVal;
+            if ((rv < 0 && lv > LLONG_MAX + rv) || (rv > 0 && lv < LLONG_MIN + rv))
+            {
+                TzdValue *res = g_JitPool.next();
+                res->type = TzdValue::BIGINT;
+                res->sVal = bigint_sub(to_bigint_str(*v1), to_bigint_str(*v2));
+                return res;
+            }
+            TzdValue *res = g_JitPool.next();
+            res->type = TzdValue::LONG;
+            res->lVal = lv - rv;
             return res;
         }
         if (v1->type == TzdValue::DOUBLE && v2->type == TzdValue::DOUBLE)
@@ -2470,6 +2952,8 @@ extern "C"
             return make_bool(false);
         TzdValue *v1 = (TzdValue *)a;
         TzdValue *v2 = (TzdValue *)b;
+        if (v1->type == TzdValue::STRING && v2->type == TzdValue::STRING)
+            return make_bool(v1->sVal > v2->sVal);
         if (v1->type == TzdValue::RATIONAL || v2->type == TzdValue::RATIONAL)
             return make_bool(rational_compare(to_rational_str(*v1), to_rational_str(*v2)) > 0);
         if (v1->type == TzdValue::BIGINT || v2->type == TzdValue::BIGINT)
@@ -2483,6 +2967,8 @@ extern "C"
             return make_bool(false);
         TzdValue *v1 = (TzdValue *)a;
         TzdValue *v2 = (TzdValue *)b;
+        if (v1->type == TzdValue::STRING && v2->type == TzdValue::STRING)
+            return make_bool(v1->sVal < v2->sVal);
         if (v1->type == TzdValue::RATIONAL || v2->type == TzdValue::RATIONAL)
             return make_bool(rational_compare(to_rational_str(*v1), to_rational_str(*v2)) < 0);
         if (v1->type == TzdValue::BIGINT || v2->type == TzdValue::BIGINT)
@@ -2496,6 +2982,8 @@ extern "C"
             return make_bool(false);
         TzdValue *v1 = (TzdValue *)a;
         TzdValue *v2 = (TzdValue *)b;
+        if (v1->type == TzdValue::STRING && v2->type == TzdValue::STRING)
+            return make_bool(v1->sVal >= v2->sVal);
         if (v1->type == TzdValue::RATIONAL || v2->type == TzdValue::RATIONAL)
             return make_bool(rational_compare(to_rational_str(*v1), to_rational_str(*v2)) >= 0);
         if (v1->type == TzdValue::BIGINT || v2->type == TzdValue::BIGINT)
@@ -2509,6 +2997,8 @@ extern "C"
             return make_bool(false);
         TzdValue *v1 = (TzdValue *)a;
         TzdValue *v2 = (TzdValue *)b;
+        if (v1->type == TzdValue::STRING && v2->type == TzdValue::STRING)
+            return make_bool(v1->sVal <= v2->sVal);
         if (v1->type == TzdValue::RATIONAL || v2->type == TzdValue::RATIONAL)
             return make_bool(rational_compare(to_rational_str(*v1), to_rational_str(*v2)) <= 0);
         if (v1->type == TzdValue::BIGINT || v2->type == TzdValue::BIGINT)
@@ -2564,6 +3054,44 @@ extern "C"
         return make_bool(!eq->bVal);
     }
 
+    bool rt_op_eq_i1(void *a, void *b)
+    {
+        if (!a || !b)
+            return false;
+        TzdValue *v1 = (TzdValue *)a;
+        TzdValue *v2 = (TzdValue *)b;
+        if (a == b && v1->type != TzdValue::DOUBLE && v1->type != TzdValue::FLOAT)
+            return true;
+        if (v1->type == v2->type)
+        {
+            if (v1->type == TzdValue::STRING)
+            {
+                const size_t n = v1->sVal.size();
+                return n == v2->sVal.size() && (n == 0 || std::memcmp(v1->sVal.data(), v2->sVal.data(), n) == 0);
+            }
+            if (v1->type == TzdValue::NONE)
+                return true;
+            if (v1->type == TzdValue::BOOL)
+                return v1->bVal == v2->bVal;
+            if (v1->type == TzdValue::INSTANCE)
+                return v1->instanceVal == v2->instanceVal;
+            if (v1->type == TzdValue::CLASS_DEF)
+                return v1->classDefVal == v2->classDefVal;
+            if (v1->type == TzdValue::POINTER)
+                return v1->ptrVal == v2->ptrVal;
+            if (v1->type == TzdValue::DOUBLE || v1->type == TzdValue::FLOAT)
+                return v1->dVal == v2->dVal;
+            if (v1->type >= TzdValue::SBYTE && v1->type <= TzdValue::ULONG)
+                return v1->lVal == v2->lVal;
+        }
+        return ((TzdValue *)rt_op_eq(a, b))->bVal;
+    }
+
+    bool rt_op_ne_i1(void *a, void *b)
+    {
+        return !rt_op_eq_i1(a, b);
+    }
+
     void *rt_create_array()
     {
         TzdValue *v = g_JitPool.next();
@@ -2614,7 +3142,49 @@ extern "C"
     void rt_array_push(void *arr, void *val)
     {
         if (arr && val)
-            ((TzdValue *)arr)->arrVal.push_back(*(TzdValue *)val);
+        {
+            TzdValue *a = (TzdValue *)arr;
+            TzdValue *v = (TzdValue *)val;
+            if (a->type == TzdValue::ARRAY)
+            {
+                bool wasEmpty = a->arrVal.empty() && a->nativeArr.empty();
+                bool vIsNum = (v->type == TzdValue::DOUBLE || v->type == TzdValue::FLOAT ||
+                               v->type == TzdValue::INT || v->type == TzdValue::LONG);
+                if (wasEmpty && vIsNum)
+                {
+                    a->isNativeDoubleArr = true;
+                }
+                if (a->isNativeDoubleArr)
+                {
+                    if (vIsNum)
+                    {
+                        double d = (v->type == TzdValue::DOUBLE || v->type == TzdValue::FLOAT) ? v->dVal : (double)v->lVal;
+                        a->nativeArr.push_back(d);
+                        a->arrVal.push_back(*v);
+                        a->syncFastBuf();
+                        return;
+                    }
+                    else
+                    {
+                        a->nativeArr.clear();
+                        a->isNativeDoubleArr = false;
+                    }
+                }
+                a->arrVal.push_back(*v);
+                if ((wasEmpty || !a->fastInstArr.empty()) && v->type == TzdValue::INSTANCE && v->instanceVal)
+                {
+                    a->fastInstArr.push_back(v->instanceVal);
+                    a->soaDirtyMask = ~0ULL;
+                    a->syncFastBuf();
+                }
+                else if (!a->fastInstArr.empty())
+                {
+                    a->fastInstArr.clear();
+                    a->soaDirtyMask = ~0ULL;
+                    a->syncFastBuf();
+                }
+            }
+        }
     }
 
     void rt_copy_value(void *dest, void *src)
@@ -2623,7 +3193,7 @@ extern "C"
             return;
         TzdValue *d = (TzdValue *)dest;
         TzdValue *s = (TzdValue *)src;
-        if (s->isNativeDoubleArr && !s->nativeArr.empty())
+        if (s->isNativeDoubleArr && !s->nativeArr.empty() && g_JitPool.contains(s))
         {
             *d = std::move(*s);
             d->syncFastBuf();
@@ -2680,9 +3250,7 @@ extern "C"
 
             if (i >= 0 && i < (int)vArr->arrVal.size())
             {
-                TzdValue *res = g_JitPool.next();
-                *res = vArr->arrVal[i];
-                return res;
+                return &vArr->arrVal[i];
             }
             if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
             {
@@ -2946,20 +3514,27 @@ extern "C"
             return;
         }
 
-        int i = (int)TzdInterpreter::getAsDoubleInternal(*vIdx);
+        auto toSafeI64 = [](double d) -> long long {
+            if (d >= 9223372036854775808.0) return LLONG_MAX;
+            if (d <= -9223372036854775808.0) return LLONG_MIN;
+            return (long long)d;
+        };
+        long long i = (vIdx->type >= TzdValue::SBYTE && vIdx->type <= TzdValue::LONG)
+                          ? vIdx->lVal
+                          : toSafeI64(TzdInterpreter::getAsDoubleInternal(*vIdx));
         if (vArr->type == TzdValue::ARRAY)
         {
             if (vArr->isNativeDoubleArr)
             {
-                if (i >= 0 && i < (int)vArr->nativeArr.size())
+                if (i >= 0 && (size_t)i < vArr->nativeArr.size())
                 {
                     if (vVal->type == TzdValue::DOUBLE || vVal->type == TzdValue::FLOAT)
                     {
-                        vArr->nativeArr[i] = vVal->dVal;
+                        vArr->nativeArr[(size_t)i] = vVal->dVal;
                     }
                     else if (vVal->type == TzdValue::BOOL)
                     {
-                        vArr->nativeArr[i] = vVal->bVal ? 1.0 : 0.0;
+                        vArr->nativeArr[(size_t)i] = vVal->bVal ? 1.0 : 0.0;
                     }
                     else
                     {
@@ -2970,7 +3545,7 @@ extern "C"
                         vArr->nativeArr.clear();
                         vArr->isNativeDoubleArr = false;
                         vArr->syncFastBuf();
-                        vArr->arrVal[i] = *vVal;
+                        vArr->arrVal[(size_t)i] = *vVal;
                     }
                     return;
                 }
@@ -2981,9 +3556,21 @@ extern "C"
                 return;
             }
 
-            if (i >= 0 && i < (int)vArr->arrVal.size())
+            if (i >= 0 && (size_t)i < vArr->arrVal.size())
             {
-                vArr->arrVal[i] = *vVal;
+                vArr->arrVal[(size_t)i] = *vVal;
+                if (!vArr->fastInstArr.empty())
+                {
+                    if (vVal->type == TzdValue::INSTANCE && vVal->instanceVal && (size_t)i < vArr->fastInstArr.size())
+                    {
+                        vArr->fastInstArr[i] = vVal->instanceVal;
+                    }
+                    else
+                    {
+                        vArr->fastInstArr.clear();
+                        vArr->syncFastBuf();
+                    }
+                }
             }
             else
             {
@@ -3029,21 +3616,16 @@ extern "C"
         TzdValue *vArr = (TzdValue *)arr;
         if (!vArr)
             return rt_create_null();
-        int i = (int)idxD;
+        long long i = (idxD >= 9223372036854775808.0) ? LLONG_MAX : (idxD <= -9223372036854775808.0 ? LLONG_MIN : (long long)idxD);
         if (vArr->isNativeDoubleArr)
         {
-            if (i >= 0 && i < (int)vArr->nativeArr.size())
+            if (i >= 0 && (size_t)i < vArr->nativeArr.size())
             {
-                double d = vArr->nativeArr[i];
-                if (d == 1.0)
-                    return make_bool(true);
-                if (d == 0.0)
-                    return make_bool(false);
-                return make_double(d);
+                return make_double(vArr->nativeArr[(size_t)i]);
             }
             if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
             {
-                int len = (int)vArr->nativeArr.size();
+                size_t len = vArr->nativeArr.size();
                 g_CurrentInterpreter->reportJitError("数组索引越界: 尝试访问索引 " + std::to_string(i) +
                                                      ", 但数组长度为 " + std::to_string(len));
             }
@@ -3051,13 +3633,13 @@ extern "C"
         }
         if (vArr->type == TzdValue::ARRAY)
         {
-            if (i >= 0 && i < (int)vArr->arrVal.size())
+            if (i >= 0 && (size_t)i < vArr->arrVal.size())
             {
-                return &vArr->arrVal[i];
+                return &vArr->arrVal[(size_t)i];
             }
             if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
             {
-                int len = (int)vArr->arrVal.size();
+                size_t len = vArr->arrVal.size();
                 g_CurrentInterpreter->reportJitError("数组索引越界: 尝试访问索引 " + std::to_string(i) +
                                                      ", 但数组长度为 " + std::to_string(len));
             }
@@ -3065,9 +3647,9 @@ extern "C"
         }
         if (vArr->type == TzdValue::STRING)
         {
-            if (i >= 0 && i < (int)vArr->sVal.size())
+            if (i >= 0 && (size_t)i < vArr->sVal.size())
             {
-                return rt_create_str(std::string(1, vArr->sVal[i]).c_str());
+                return rt_create_str(std::string(1, vArr->sVal[(size_t)i]).c_str());
             }
         }
         TzdValue idxBox(idxD);
@@ -3138,12 +3720,14 @@ extern "C"
                 {
                     target.type = TzdValue::BOOL;
                     target.bVal = vVal->bVal;
+                    if (!vArr->fastInstArr.empty()) { vArr->fastInstArr.clear(); vArr->syncFastBuf(); }
                     return;
                 }
                 if (vVal->type == TzdValue::DOUBLE || vVal->type == TzdValue::FLOAT)
                 {
                     target.type = TzdValue::DOUBLE;
                     target.dVal = vVal->dVal;
+                    if (!vArr->fastInstArr.empty()) { vArr->fastInstArr.clear(); vArr->syncFastBuf(); }
                     return;
                 }
                 if (target.instanceVal)
@@ -3158,6 +3742,18 @@ extern "C"
                 }
                 target = *vVal;
                 target.syncFastBuf();
+                if (!vArr->fastInstArr.empty())
+                {
+                    if (vVal->type == TzdValue::INSTANCE && vVal->instanceVal && (size_t)i < vArr->fastInstArr.size())
+                    {
+                        vArr->fastInstArr[i] = vVal->instanceVal;
+                    }
+                    else
+                    {
+                        vArr->fastInstArr.clear();
+                        vArr->syncFastBuf();
+                    }
+                }
                 return;
             }
             if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
@@ -3280,10 +3876,12 @@ extern "C"
                 if (!TzdDebugger::g_DebugActive)
                 {
                     ++g_CurrentInterpreter->m_callDepth;
-                    ctor->jittedPtr(g_CurrentInterpreter, ignored);
+                    bool caughtThrow = tzdInvokeJitPtr(ctor->jittedPtr, g_CurrentInterpreter, ignored);
                     if (g_CurrentInterpreter->m_callDepth > 0)
                         --g_CurrentInterpreter->m_callDepth;
                     g_CurrentInterpreter->m_callFrameStack.pop_back();
+                    if (caughtThrow && g_tzdCatchJmp)
+                        longjmp(*g_tzdCatchJmp, 1);
                     return instVal;
                 }
 
@@ -3347,6 +3945,314 @@ extern "C"
             }
         }
         return instVal;
+    }
+
+    struct JitActiveClassGuard {
+        std::vector<const TzdClassDef *> *stk = nullptr;
+        bool pushed = false;
+        JitActiveClassGuard(const TzdClassDef *cls) {
+            if (g_CurrentInterpreter && cls) {
+                stk = &g_CurrentInterpreter->m_activeClassStack;
+                stk->push_back(cls);
+                pushed = true;
+            }
+        }
+        ~JitActiveClassGuard() {
+            if (pushed && stk && !stk->empty()) {
+                stk->pop_back();
+            }
+        }
+    };
+
+    void *rt_create_inst_args_ic(const char *name, int argCount, TzdValue *args, uint64_t *ic)
+    {
+        if (g_CurrentInterpreter && g_CurrentInterpreter->m_callDepth >= g_CurrentInterpreter->m_maxCallDepth)
+        {
+            if (!g_CurrentInterpreter->m_hasJitError)
+            {
+                g_CurrentInterpreter->reportJitError("运行错误：调用栈溢出 (超出最大调用深度 " + std::to_string(g_CurrentInterpreter->m_maxCallDepth) + ")");
+            }
+            g_CurrentInterpreter->m_hadRuntimeError = true;
+            return g_JitPool.next();
+        }
+        if (ic && ic[0] != 0)
+        {
+            TzdClassDef *def = (TzdClassDef *)(uintptr_t)ic[0];
+            TzdValue *instVal = g_JitPool.next();
+            instVal->type = TzdValue::INSTANCE;
+            instVal->setInstance(TzdInstance::create(def));
+            if (ic[1] == 1)
+            {
+                return instVal;
+            }
+            ClassConstructor *ctor = (ClassConstructor *)(uintptr_t)ic[1];
+            if (ctor && ctor->jittedPtr)
+            {
+                int endLine = (ctor->body && ctor->body->getStop()) ? (int)ctor->body->getStop()->getLine() : -1;
+                bool hasBp = TzdDebugger::g_DebugActive && (TzdDebugger::isStepping() || TzdDebugger::hasBreakpointsInFunction(ctor->sourceFile, ctor->line, endLine));
+                if (!hasBp)
+                {
+                    TzdValue *ignored = g_JitPool.next();
+                    g_CurrentInterpreter->m_callFrameStack.push_back({instVal, args, argCount});
+                    if (!TzdDebugger::g_DebugActive)
+                    {
+                        ++g_CurrentInterpreter->m_callDepth;
+                        JitActiveClassGuard clsGuard(def);
+                        ctor->jittedPtr(g_CurrentInterpreter, ignored);
+                        if (g_CurrentInterpreter->m_callDepth > 0)
+                            --g_CurrentInterpreter->m_callDepth;
+                        g_CurrentInterpreter->m_callFrameStack.pop_back();
+                        return instVal;
+                    }
+                }
+            }
+        }
+
+        TzdClassDef *def = TzdOopManager::getClass(name);
+        if (def && ic)
+        {
+            ClassConstructor *ctor = def->findConstructor((size_t)argCount);
+            if (!ctor && argCount == 0 && !def->constructors.empty())
+                ctor = def->findConstructor(0);
+            if (ctor)
+            {
+                ic[0] = (uint64_t)(uintptr_t)def;
+                ic[1] = (uint64_t)(uintptr_t)ctor;
+            }
+            else if (def->constructors.empty())
+            {
+                ic[0] = (uint64_t)(uintptr_t)def;
+                ic[1] = 1;
+            }
+        }
+        return rt_create_inst_args(name, argCount, args);
+    }
+
+    struct TzdJitTlsArena
+    {
+        char *cur = nullptr;
+        char *end = nullptr;
+        uint32_t ringIdx = 0;
+        TzdValue ring[4096];
+    };
+    static constexpr size_t TZD_JIT_ARENA_RESERVE_SIZE = 256ULL * 1024 * 1024;
+    struct TzdArenaRange
+    {
+        uintptr_t base = 0;
+        uintptr_t reserveEnd = 0;
+        uintptr_t committedEnd = 0;
+    };
+    static std::mutex s_tzdArenaMtx;
+    static std::vector<TzdArenaRange> s_tzdArenaRanges;
+    static std::once_flag s_tzdVehOnce;
+    static thread_local TzdJitTlsArena t_tzdJitTlsArena;
+
+    static LONG CALLBACK TzdArenaVehHandler(PEXCEPTION_POINTERS ep)
+    {
+        if (!ep || !ep->ExceptionRecord ||
+            ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+            ep->ExceptionRecord->NumberParameters < 2)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        uintptr_t faultAddr = (uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+        bool isWriteFault = (ep->ExceptionRecord->ExceptionInformation[0] == 1);
+        const TzdCpuProfile &cpu = TzdJitEngine::getCpuProfile();
+        const uintptr_t pageSz = (uintptr_t)cpu.osPageSize;
+        const uintptr_t pageMask = ~(pageSz - 1);
+
+        std::lock_guard<std::mutex> lk(s_tzdArenaMtx);
+        for (auto &rng : s_tzdArenaRanges)
+        {
+            if (faultAddr >= rng.base && faultAddr < rng.reserveEnd)
+            {
+                if (faultAddr >= rng.committedEnd)
+                {
+                    uintptr_t pageBase = faultAddr & pageMask;
+                    if (pageBase < rng.committedEnd)
+                        pageBase = rng.committedEnd;
+                    size_t commitSz = (std::min)(cpu.arenaCommitStep, (size_t)(rng.reserveEnd - pageBase));
+                    if (commitSz > 0 && VirtualAlloc((void *)pageBase, commitSz, MEM_COMMIT, PAGE_READWRITE))
+                    {
+                        if (pageBase + commitSz > rng.committedEnd)
+                            rng.committedEnd = pageBase + commitSz;
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                }
+                else if (isWriteFault)
+                {
+                    DWORD oldProt = 0;
+                    uintptr_t pageBase = faultAddr & pageMask;
+                    if (VirtualProtect((void *)pageBase, (SIZE_T)pageSz, PAGE_READWRITE, &oldProt))
+                    {
+                        return EXCEPTION_CONTINUE_EXECUTION;
+                    }
+                }
+            }
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    static void ensureTzdArenaVehInstalled()
+    {
+        std::call_once(s_tzdVehOnce, []() {
+            AddVectoredExceptionHandler(1, TzdArenaVehHandler);
+        });
+    }
+
+    void *rt_tzd_get_tls_arena()
+    {
+        static_assert(offsetof(TzdJitTlsArena, cur) == 0, "cur offset");
+        static_assert(offsetof(TzdJitTlsArena, end) == 8, "end offset");
+        static_assert(offsetof(TzdJitTlsArena, ringIdx) == 16, "ringIdx offset");
+        static_assert(offsetof(TzdJitTlsArena, ring) == 24, "ring offset");
+        ensureTzdArenaVehInstalled();
+        const TzdCpuProfile &cpu = TzdJitEngine::getCpuProfile();
+        if (!t_tzdJitTlsArena.cur || t_tzdJitTlsArena.cur + cpu.osPageSize > t_tzdJitTlsArena.end)
+        {
+            char *base = (char *)VirtualAlloc(nullptr, TZD_JIT_ARENA_RESERVE_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+            if (base && VirtualAlloc(base, cpu.arenaCommitStep, MEM_COMMIT, PAGE_READWRITE))
+            {
+                {
+                    std::lock_guard<std::mutex> lk(s_tzdArenaMtx);
+                    s_tzdArenaRanges.push_back({(uintptr_t)base,
+                                                (uintptr_t)base + TZD_JIT_ARENA_RESERVE_SIZE,
+                                                (uintptr_t)base + cpu.arenaCommitStep});
+                }
+                t_tzdJitTlsArena.cur = base;
+                t_tzdJitTlsArena.end = base + TZD_JIT_ARENA_RESERVE_SIZE;
+            }
+        }
+        return &t_tzdJitTlsArena;
+    }
+
+    void *rt_tzd_get_class_def(const char *className, void **defCache)
+    {
+        static std::atomic<uint32_t> s_nextClassTypeId{1};
+        TzdClassDef *def = defCache ? (TzdClassDef *)(*defCache) : nullptr;
+        if (!def)
+        {
+            def = TzdOopManager::getClass(className);
+            if (def && def->typeId == 0)
+            {
+                uint32_t cid = s_nextClassTypeId.fetch_add(1, std::memory_order_relaxed);
+                if (cid < 16384u)
+                    def->typeId = cid;
+            }
+            if (defCache)
+                *defCache = (void *)def;
+        }
+        return (void *)def;
+    }
+
+    void rt_tzd_freeze_arena_pages()
+    {
+        const TzdCpuProfile &cpu = TzdJitEngine::getCpuProfile();
+        uintptr_t pageMask = ~((uintptr_t)cpu.osPageSize - 1);
+        uintptr_t activePage = t_tzdJitTlsArena.cur ? ((uintptr_t)t_tzdJitTlsArena.cur & pageMask) : 0;
+        std::lock_guard<std::mutex> lk(s_tzdArenaMtx);
+        for (const auto &rng : s_tzdArenaRanges)
+        {
+            uintptr_t freezeEnd = rng.committedEnd;
+            if (activePage >= rng.base && activePage < rng.committedEnd)
+                freezeEnd = activePage;
+            if (freezeEnd > rng.base)
+            {
+                DWORD oldProt = 0;
+                VirtualProtect((LPVOID)rng.base, (SIZE_T)(freezeEnd - rng.base), PAGE_READONLY, &oldProt);
+            }
+        }
+    }
+
+    void *rt_tzd_arena_alloc_compact(const char *className, int allocBytes, void **defCache, int instanceFlags)
+    {
+        const TzdCpuProfile &cpu = TzdJitEngine::getCpuProfile();
+        TzdClassDef *def = (TzdClassDef *)rt_tzd_get_class_def(className, defCache);
+        rt_tzd_get_tls_arena();
+        size_t alignMask = (size_t)cpu.cacheLineBytes - 1;
+        size_t need = ((size_t)allocBytes + alignMask) & ~alignMask;
+        if (t_tzdJitTlsArena.cur + need > t_tzdJitTlsArena.end)
+        {
+            char *base = (char *)VirtualAlloc(nullptr, (std::max)(TZD_JIT_ARENA_RESERVE_SIZE, need), MEM_RESERVE, PAGE_NOACCESS);
+            size_t commitSz = (std::max)(cpu.arenaCommitStep, need);
+            if (base && VirtualAlloc(base, commitSz, MEM_COMMIT, PAGE_READWRITE))
+            {
+                std::lock_guard<std::mutex> lk(s_tzdArenaMtx);
+                s_tzdArenaRanges.push_back({(uintptr_t)base,
+                                            (uintptr_t)base + (std::max)(TZD_JIT_ARENA_RESERVE_SIZE, need),
+                                            (uintptr_t)base + commitSz});
+                t_tzdJitTlsArena.cur = base;
+                t_tzdJitTlsArena.end = base + (std::max)(TZD_JIT_ARENA_RESERVE_SIZE, need);
+            }
+        }
+        char *p = t_tzdJitTlsArena.cur;
+        t_tzdJitTlsArena.cur = p + need;
+        TzdInstance *inst = (TzdInstance *)p;
+        inst->definition = def;
+        inst->refCount.store(-1, std::memory_order_relaxed);
+        inst->instanceFlags = (uint32_t)instanceFlags;
+        return p;
+    }
+
+    void *rt_tzd_ensure_soa(void *arr, int fieldCount, uint64_t neededMask)
+    {
+        if (!arr || fieldCount <= 0 || fieldCount > 64)
+            return nullptr;
+        TzdValue *v = (TzdValue *)arr;
+        if (v->type != TzdValue::ARRAY || v->isNativeDoubleArr || v->fastInstArr.empty())
+            return nullptr;
+        const size_t n = v->fastInstArr.size();
+        if ((v->soaDirtyMask & neededMask) == 0 && (int)v->soaPtrs.size() == fieldCount &&
+            !v->soaCols.empty() && v->soaCols[0].size() == n)
+        {
+            return (void *)v->soaPtrs.data();
+        }
+        if ((int)v->soaCols.size() != fieldCount)
+        {
+            v->soaCols.resize(fieldCount);
+            v->soaPtrs.resize(fieldCount);
+            v->soaDirtyMask = ~0ULL;
+        }
+        for (int f = 0; f < fieldCount; ++f)
+        {
+            if (v->soaCols[f].size() != n)
+            {
+                v->soaCols[f].resize(n);
+                v->soaDirtyMask |= (1ULL << f);
+            }
+            v->soaPtrs[f] = v->soaCols[f].data();
+        }
+        uint64_t toPack = v->soaDirtyMask & neededMask;
+        if (toPack == 0)
+            return (void *)v->soaPtrs.data();
+
+        TzdInstance **insts = v->fastInstArr.data();
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (!insts[i] || !insts[i]->isCompactNumeric())
+                return nullptr;
+        }
+        for (int f = 0; f < fieldCount; ++f)
+        {
+            if (!(toPack & (1ULL << f)))
+                continue;
+            double *dst = v->soaCols[f].data();
+            for (size_t i = 0; i < n; ++i)
+            {
+                dst[i] = insts[i]->compactDoubles()[f];
+            }
+            v->soaDirtyMask &= ~(1ULL << f);
+        }
+        rt_tzd_freeze_arena_pages();
+        return (void *)v->soaPtrs.data();
+    }
+
+    void rt_tzd_mark_soa_dirty(void *arr, uint64_t dirtyMask)
+    {
+        if (!arr)
+            return;
+        TzdValue *v = (TzdValue *)arr;
+        v->soaDirtyMask |= dirtyMask;
     }
 
     void *rt_create_inst_sroa(const char *name, int count, const double *vals)
@@ -3418,34 +4324,110 @@ extern "C"
         if (funcObj->type == TzdValue::FUNCTION && funcObj->extra && funcObj->extra->jittedPtr && !hasBp)
         {
             TzdValue *result = g_JitPool.next();
-            std::string fileLoc = formatSourcePath(funcObj->extra ? funcObj->extra->sourceFile : "");
-            int line = funcObj->extra ? funcObj->extra->line : 0;
-            std::string frameName = funcObj->name.empty() ? "<anonymous>" : funcObj->name;
-            if (funcObj->instanceVal && funcObj->instanceVal->definition)
+            const bool trackFrames = jitTrackFrames();
+            if (trackFrames)
             {
-                frameName = funcObj->instanceVal->definition->fullName + "." + frameName;
+                std::string fileLoc = formatSourcePath(funcObj->extra ? funcObj->extra->sourceFile : "");
+                int line = funcObj->extra ? funcObj->extra->line : 0;
+                std::string frameName = funcObj->name.empty() ? "<anonymous>" : funcObj->name;
+                if (funcObj->instanceVal && funcObj->instanceVal->definition)
+                {
+                    frameName = funcObj->instanceVal->definition->fullName + "." + frameName;
+                }
+                frameName += " (" + fileLoc;
+                if (line > 0)
+                    frameName += ":" + std::to_string(line);
+                frameName += ") (JIT Compiled)";
+                g_CurrentInterpreter->m_callStackFrames.push_back(std::move(frameName));
             }
-            frameName += " (" + fileLoc;
-            if (line > 0)
-                frameName += ":" + std::to_string(line);
-            frameName += ") (JIT Compiled)";
 
-            TzdValue localThis;
-            if (funcObj->instanceVal)
-                localThis = TzdValue(funcObj->instanceVal);
+            bool caughtThrow = false;
+            {
+                static std::mutex s_valClosureMutexes[64];
+                struct ValClosureScopeGuard
+                {
+                    std::deque<std::unordered_map<std::string, TzdValue>> &scopes;
+                    std::shared_ptr<std::unordered_map<std::string, TzdValue>> closure;
+                    bool pushed = false;
+                    ValClosureScopeGuard(std::deque<std::unordered_map<std::string, TzdValue>> &sc,
+                                         const std::shared_ptr<std::unordered_map<std::string, TzdValue>> &cl)
+                        : scopes(sc), closure(cl)
+                    {
+                        if (closure)
+                        {
+                            std::lock_guard<std::mutex> lk(s_valClosureMutexes[((uintptr_t)closure.get() >> 4) & 63]);
+                            if (!closure->empty())
+                            {
+                                scopes.push_back(*closure);
+                                pushed = true;
+                            }
+                        }
+                    }
+                    ~ValClosureScopeGuard()
+                    {
+                        if (pushed && !scopes.empty())
+                        {
+                            auto modified = std::move(scopes.back());
+                            scopes.pop_back();
+                            if (closure)
+                            {
+                                std::lock_guard<std::mutex> lk(s_valClosureMutexes[((uintptr_t)closure.get() >> 4) & 63]);
+                                for (const auto &[k, v] : modified)
+                                {
+                                    (*closure)[k] = v;
+                                }
+                            }
+                        }
+                    }
+                } closureGuard(g_CurrentInterpreter->scopes, funcObj->extra->closureScope);
 
-            g_CurrentInterpreter->m_callStackFrames.push_back(frameName);
-            g_CurrentInterpreter->m_callFrameStack.push_back({funcObj->instanceVal ? &localThis : nullptr, (TzdValue *)args, argCount});
-            ++g_CurrentInterpreter->m_callDepth;
+                JitFrameMetaGuard fmGuard(funcObj->name.empty() ? "<lambda>" : funcObj->name.c_str(),
+                                          funcObj->extra ? funcObj->extra->declaringClass.c_str() : nullptr,
+                                          funcObj->extra ? funcObj->extra->sourceFile.c_str() : nullptr,
+                                          funcObj->extra ? funcObj->extra->line : 0);
 
-            funcObj->extra->jittedPtr(g_CurrentInterpreter, result);
+                TzdValue localThis;
+                if (funcObj->instanceVal)
+                    localThis = TzdValue(funcObj->instanceVal);
 
-            if (g_CurrentInterpreter->m_callDepth > 0)
-                --g_CurrentInterpreter->m_callDepth;
-            g_CurrentInterpreter->m_callFrameStack.pop_back();
-            g_CurrentInterpreter->m_callStackFrames.pop_back();
+                g_CurrentInterpreter->m_callFrameStack.push_back({funcObj->instanceVal ? &localThis : nullptr, (TzdValue *)args, argCount});
+                ++g_CurrentInterpreter->m_callDepth;
+
+                caughtThrow = tzdInvokeJitPtr(funcObj->extra->jittedPtr, g_CurrentInterpreter, result);
+
+                if (g_CurrentInterpreter->m_callDepth > 0)
+                    --g_CurrentInterpreter->m_callDepth;
+                g_CurrentInterpreter->m_callFrameStack.pop_back();
+                if (trackFrames)
+                    g_CurrentInterpreter->m_callStackFrames.pop_back();
+            }
+            if (caughtThrow && g_tzdCatchJmp)
+                longjmp(*g_tzdCatchJmp, 1);
 
             return result;
+        }
+
+        if (funcObj->type == TzdValue::NATIVE_FUNCTION && funcObj->extra && funcObj->extra->nativeFunc)
+        {
+            try
+            {
+                std::vector<TzdValue> callArgs;
+                callArgs.reserve(argCount);
+                for (int i = 0; i < argCount; ++i)
+                    callArgs.push_back(args[i]);
+                TzdValue res = funcObj->extra->nativeFunc(callArgs);
+                TzdValue *poolVal = g_JitPool.next();
+                *poolVal = res;
+                return poolVal;
+            }
+            catch (const std::exception &e)
+            {
+                if (g_CurrentInterpreter)
+                {
+                    g_CurrentInterpreter->reportJitError(e.what(), funcObj->extra ? funcObj->extra->line : 0, funcObj->extra ? funcObj->extra->column : 0);
+                }
+                return g_JitPool.next();
+            }
         }
 
         try
@@ -3470,6 +4452,29 @@ extern "C"
     }
 
     void *rt_tzd_get_member(void *inst, int32_t selector, const char *name);
+    void rt_throw(void *valPtr);
+
+    static bool rt_check_member_access(const TzdMemberSlot *slot, const char *name)
+    {
+        if (!slot || (!slot->isPrivate && !slot->isProtected))
+            return true;
+        const TzdClassDef *callerCls = (g_CurrentInterpreter && !g_CurrentInterpreter->m_activeClassStack.empty())
+                                           ? g_CurrentInterpreter->m_activeClassStack.back()
+                                           : nullptr;
+        if (TzdClassDef::canAccessMember(slot->isPrivate, slot->isProtected, slot->declaringCls, callerCls))
+            return true;
+        std::string msg = "访问权限错误: 无法在外部访问私有/受保护成员 '" + std::string(name ? name : "") + "'";
+        if (g_tzdCatchJmp)
+        {
+            TzdValue err(msg);
+            rt_throw(&err);
+        }
+        else if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
+        {
+            g_CurrentInterpreter->reportJitError(msg);
+        }
+        return false;
+    }
 
     void *rt_tzd_get_member_ic(void *inst, int32_t selector, const char *name, uint64_t *ic)
     {
@@ -3482,20 +4487,96 @@ extern "C"
             const uint64_t packed = *ic;
             if (packed != 0 && (packed & kMask) == defBits)
             {
-                if (TzdValue *p = in->getMemberPtrByIndex((int)(packed >> 48)))
+                int fIdx = (int)(packed >> 48);
+                if (TzdValue *p = in->getMemberPtrByIndex(fIdx))
                     return p;
+                if (in->isCompactLayout())
+                {
+                    if (fIdx >= 0 && (size_t)fIdx < in->definition->fieldIndices.size())
+                    {
+                        TzdValue *res = g_JitPool.next();
+                        *res = in->getCompactSlotAsValue(fIdx);
+                        return res;
+                    }
+                }
             }
             else if (const TzdMemberSlot *slot = in->definition->tzdDispatch.find((TzdSelector)selector))
             {
+                if (!rt_check_member_access(slot, name))
+                    return g_JitPool.next();
                 if (slot->fieldIndex >= 0 && slot->fieldIndex < 0xFFFF)
+                {
                     if (TzdValue *p = in->getMemberPtrByIndex(slot->fieldIndex))
                     {
                         *ic = ((uint64_t)slot->fieldIndex << 48) | defBits;
                         return p;
                     }
+                    if (in->isCompactLayout())
+                    {
+                        if ((size_t)slot->fieldIndex < in->definition->fieldIndices.size())
+                        {
+                            *ic = ((uint64_t)slot->fieldIndex << 48) | defBits;
+                            TzdValue *res = g_JitPool.next();
+                            *res = in->getCompactSlotAsValue(slot->fieldIndex);
+                            return res;
+                        }
+                    }
+                }
             }
         }
         return rt_tzd_get_member(inst, selector, name);
+    }
+
+    void rt_store_field_ptr(void *fieldPtr, void *val);
+
+    void rt_tzd_set_member_ic(void *inst, int32_t selector, const char *name, void *val, uint64_t *ic)
+    {
+        if (!inst || !val)
+            return;
+        TzdValue *v = (TzdValue *)inst;
+        TzdValue *src = (TzdValue *)val;
+        if (v->type == TzdValue::INSTANCE && v->instanceVal && v->instanceVal->definition)
+        {
+            constexpr uint64_t kMask = 0x0000FFFFFFFFFFFFull;
+            TzdInstance *in = v->instanceVal;
+            const uint64_t defBits = (uint64_t)(uintptr_t)in->definition & kMask;
+            const uint64_t packed = *ic;
+            if (packed != 0 && (packed & kMask) == defBits)
+            {
+                int fIdx = (int)(packed >> 48);
+                try
+                {
+                    in->setMemberByIndex(fIdx, *src);
+                }
+                catch (const std::exception &e)
+                {
+                    if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
+                        g_CurrentInterpreter->reportJitError(e.what());
+                }
+                return;
+            }
+            if (const TzdMemberSlot *slot = in->definition->tzdDispatch.find((TzdSelector)selector))
+            {
+                if (!rt_check_member_access(slot, name))
+                    return;
+                if (slot->fieldIndex >= 0 && slot->fieldIndex < 0xFFFF)
+                {
+                    *ic = ((uint64_t)slot->fieldIndex << 48) | defBits;
+                    try
+                    {
+                        in->setMemberByIndex(slot->fieldIndex, *src);
+                    }
+                    catch (const std::exception &e)
+                    {
+                        if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
+                            g_CurrentInterpreter->reportJitError(e.what());
+                    }
+                    return;
+                }
+            }
+        }
+        void *fieldPtr = rt_tzd_get_member(inst, selector, name);
+        rt_store_field_ptr(fieldPtr, val);
     }
 
     double rt_tzd_get_field_d(void *inst, int fieldIndex)
@@ -3504,6 +4585,21 @@ extern "C"
         if (v && v->type == TzdValue::INSTANCE && v->instanceVal)
         {
             TzdInstance *in = v->instanceVal;
+            if (in->isCompactLayout())
+            {
+                if (in->definition && fieldIndex >= 0 && (size_t)fieldIndex < in->definition->fieldIndices.size())
+                {
+                    if (in->isCompactNumeric())
+                        return in->compactDoubles()[fieldIndex];
+                    TzdValue fv = in->getCompactSlotAsValue(fieldIndex);
+                    if (fv.type == TzdValue::DOUBLE || fv.type == TzdValue::FLOAT)
+                        return fv.dVal;
+                    if (fv.type == TzdValue::ULONG || fv.type == TzdValue::UINT)
+                        return (double)fv.ulVal;
+                    return (double)fv.lVal;
+                }
+                return 0.0;
+            }
             if (in->isCompressed()) in->ensureDecompressed();
             if (fieldIndex >= 0 && (size_t)fieldIndex < in->fieldValues.size())
             {
@@ -3515,6 +4611,11 @@ extern "C"
                 return (double)fv.lVal;
             }
         }
+        if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
+        {
+            std::string tyName = (!v || v->type == TzdValue::NONE) ? "null" : "non-instance";
+            g_CurrentInterpreter->reportJitError("Cannot access member on value of type " + tyName);
+        }
         return 0.0;
     }
 
@@ -3524,6 +4625,21 @@ extern "C"
         if (v && v->type == TzdValue::INSTANCE && v->instanceVal)
         {
             TzdInstance *in = v->instanceVal;
+            if (in->isCompactLayout())
+            {
+                if (in->definition && fieldIndex >= 0 && (size_t)fieldIndex < in->definition->fieldIndices.size())
+                {
+                    if (in->isCompactNumeric())
+                        return (int64_t)in->compactDoubles()[fieldIndex];
+                    TzdValue fv = in->getCompactSlotAsValue(fieldIndex);
+                    if (fv.type == TzdValue::DOUBLE || fv.type == TzdValue::FLOAT)
+                        return (int64_t)fv.dVal;
+                    if (fv.type == TzdValue::ULONG || fv.type == TzdValue::UINT)
+                        return (int64_t)fv.ulVal;
+                    return fv.lVal;
+                }
+                return 0;
+            }
             if (in->isCompressed()) in->ensureDecompressed();
             if (fieldIndex >= 0 && (size_t)fieldIndex < in->fieldValues.size())
             {
@@ -3535,6 +4651,11 @@ extern "C"
                 return fv.lVal;
             }
         }
+        if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
+        {
+            std::string tyName = (!v || v->type == TzdValue::NONE) ? "null" : "non-instance";
+            g_CurrentInterpreter->reportJitError("Cannot access member on value of type " + tyName);
+        }
         return 0;
     }
 
@@ -3544,6 +4665,11 @@ extern "C"
         if (v && v->type == TzdValue::INSTANCE && v->instanceVal)
         {
             TzdInstance *in = v->instanceVal;
+            if (in->isCompactLayout())
+            {
+                in->setCompactSlotFromValue(fieldIndex, TzdValue((long long)val));
+                return;
+            }
             if (in->isCompressed()) in->ensureDecompressed();
             if (fieldIndex >= 0 && (size_t)fieldIndex < in->fieldValues.size())
             {
@@ -3560,10 +4686,19 @@ extern "C"
         if (v && v->type == TzdValue::INSTANCE && v->instanceVal)
         {
             TzdInstance *in = v->instanceVal;
-            if (in->isCompressed()) in->ensureDecompressed();
-            if (fieldIndex >= 0 && (size_t)fieldIndex < in->fieldValues.size())
+            if (TzdValue *direct = in->getMemberPtrByIndex(fieldIndex))
             {
-                return &in->fieldValues[fieldIndex];
+                return direct;
+            }
+            if (in->isCompactLayout())
+            {
+                if (in->definition && fieldIndex >= 0 && (size_t)fieldIndex < in->definition->fieldIndices.size())
+                {
+                    TzdValue *res = g_JitPool.next();
+                    *res = in->getCompactSlotAsValue(fieldIndex);
+                    return res;
+                }
+                return g_JitPool.next();
             }
         }
         return g_JitPool.next();
@@ -3575,6 +4710,11 @@ extern "C"
         if (v && v->type == TzdValue::INSTANCE && v->instanceVal)
         {
             TzdInstance *in = v->instanceVal;
+            if (in->isCompactLayout())
+            {
+                in->setCompactSlotFromValue(fieldIndex, TzdValue(val));
+                return;
+            }
             if (in->isCompressed()) in->ensureDecompressed();
             if (fieldIndex >= 0 && (size_t)fieldIndex < in->fieldValues.size())
             {
@@ -3604,6 +4744,9 @@ extern "C"
         }
     }
 
+    static TzdValue *tzd_make_class_method_value(ClassMethod *method);
+    static TzdValue *tzd_make_bound_method_value(TzdInstance *recv, ClassMethod *method);
+
     void *rt_tzd_call_method(void *objPtr, int32_t selector, const char *name, int argCount, TzdValue *args)
     {
         if (!objPtr || !g_CurrentInterpreter)
@@ -3622,34 +4765,55 @@ extern "C"
         }
 
         TzdValue *v = (TzdValue *)objPtr;
+        ClassMethod *resolvedFallbackMethod = nullptr;
         if (v->type == TzdValue::INSTANCE && v->instanceVal && v->instanceVal->definition)
         {
             TzdClassDef *cls = v->instanceVal->definition;
             if (const TzdMemberSlot *slot = cls->tzdDispatch.find((TzdSelector)selector))
             {
-                if (slot->method && slot->method->jittedPtr)
+                ClassMethod *targetMethod = slot->method;
+                if (targetMethod && !targetMethod->isVararg && (int)targetMethod->params.size() != argCount)
+                {
+                    if (ClassMethod *ov = cls->findMethod(name ? name : "", (size_t)argCount))
+                        targetMethod = ov;
+                }
+                resolvedFallbackMethod = targetMethod;
+                if (targetMethod && targetMethod->jittedPtr)
                 {
                     bool hasBp = false;
                     if (TzdDebugger::g_DebugActive)
                     {
-                        int endLine = (slot->method->body && slot->method->body->getStop()) ? (int)slot->method->body->getStop()->getLine() : -1;
-                        hasBp = TzdDebugger::isStepping() || TzdDebugger::hasBreakpointsInFunction(slot->method->sourceFile, slot->method->line, endLine);
+                        int endLine = (targetMethod->body && targetMethod->body->getStop()) ? (int)targetMethod->body->getStop()->getLine() : -1;
+                        hasBp = TzdDebugger::isStepping() || TzdDebugger::hasBreakpointsInFunction(targetMethod->sourceFile, targetMethod->line, endLine);
                     }
                     if (!hasBp)
                     {
                         TzdValue *result = g_JitPool.next();
-                        const std::string &declaringCls = slot->method ? slot->method->declaringClass : "";
-                        const std::string &frameName = getCachedMethodFrame(cls->fullName, name, declaringCls, slot->method->sourceFile, slot->method->line);
-                        g_CurrentInterpreter->pushCallStack(frameName, slot->method->sourceFile);
+                        const bool trackFrames = jitTrackFrames();
+                        if (trackFrames)
+                        {
+                            const std::string &declaringCls = targetMethod->declaringClass;
+                            const std::string &frameName = getCachedMethodFrame(cls->fullName, name, declaringCls, targetMethod->sourceFile, targetMethod->line);
+                            g_CurrentInterpreter->pushCallStack(frameName, targetMethod->sourceFile);
+                        }
                         g_CurrentInterpreter->m_callFrameStack.push_back({v, args, argCount});
                         ++g_CurrentInterpreter->m_callDepth;
+                        volatile bool caughtThrow = false;
+                        {
+                            const TzdClassDef *declCls = (!targetMethod->declaringClass.empty()) ? TzdOopManager::getClass(targetMethod->declaringClass) : slot->declaringCls;
+                            JitActiveClassGuard clsGuard(declCls ? declCls : cls);
+                            JitFrameMetaGuard fmGuard(name, cls->fullName.c_str(), targetMethod->sourceFile.c_str(), targetMethod->line);
 
-                        slot->method->jittedPtr(g_CurrentInterpreter, result);
+                            caughtThrow = tzdInvokeJitPtr(targetMethod->jittedPtr, g_CurrentInterpreter, result);
 
-                        if (g_CurrentInterpreter->m_callDepth > 0)
-                            --g_CurrentInterpreter->m_callDepth;
-                        g_CurrentInterpreter->m_callFrameStack.pop_back();
-                        g_CurrentInterpreter->popCallStack();
+                            if (g_CurrentInterpreter->m_callDepth > 0)
+                                --g_CurrentInterpreter->m_callDepth;
+                            g_CurrentInterpreter->m_callFrameStack.pop_back();
+                            if (trackFrames)
+                                g_CurrentInterpreter->popCallStack();
+                        }
+                        if (caughtThrow && g_tzdCatchJmp)
+                            longjmp(*g_tzdCatchJmp, 1);
                         return result;
                     }
                 }
@@ -3660,32 +4824,58 @@ extern "C"
             TzdClassDef *cls = v->classDefVal;
             if (const TzdMemberSlot *slot = cls->tzdDispatch.find((TzdSelector)selector))
             {
-                if (slot->method && slot->method->jittedPtr)
+                ClassMethod *targetMethod = slot->method;
+                if (targetMethod && !targetMethod->isVararg && (int)targetMethod->params.size() != argCount)
                 {
-                    int endLine = (slot->method->body && slot->method->body->getStop()) ? (int)slot->method->body->getStop()->getLine() : -1;
-                    bool hasBp = TzdDebugger::g_DebugActive && (TzdDebugger::isStepping() || TzdDebugger::hasBreakpointsInFunction(slot->method->sourceFile, slot->method->line, endLine));
+                    if (ClassMethod *ov = cls->findMethod(name ? name : "", (size_t)argCount))
+                    {
+                        if (ov->isStatic) targetMethod = ov;
+                    }
+                }
+                if (targetMethod && targetMethod->isStatic)
+                    resolvedFallbackMethod = targetMethod;
+                if (targetMethod && targetMethod->jittedPtr)
+                {
+                    int endLine = (targetMethod->body && targetMethod->body->getStop()) ? (int)targetMethod->body->getStop()->getLine() : -1;
+                    bool hasBp = TzdDebugger::g_DebugActive && (TzdDebugger::isStepping() || TzdDebugger::hasBreakpointsInFunction(targetMethod->sourceFile, targetMethod->line, endLine));
                     if (!hasBp)
                     {
                         TzdValue *result = g_JitPool.next();
-                        const std::string &declaringCls = slot->method ? slot->method->declaringClass : "";
-                        const std::string &frameName = getCachedMethodFrame(cls->fullName, name, declaringCls, slot->method->sourceFile, slot->method->line);
-
-                        g_CurrentInterpreter->pushCallStack(frameName, slot->method->sourceFile);
+                        const bool trackFrames = jitTrackFrames();
+                        if (trackFrames)
+                        {
+                            const std::string &declaringCls = targetMethod->declaringClass;
+                            const std::string &frameName = getCachedMethodFrame(cls->fullName, name, declaringCls, targetMethod->sourceFile, targetMethod->line);
+                            g_CurrentInterpreter->pushCallStack(frameName, targetMethod->sourceFile);
+                        }
                         g_CurrentInterpreter->m_callFrameStack.push_back({nullptr, args, argCount});
                         ++g_CurrentInterpreter->m_callDepth;
 
-                        slot->method->jittedPtr(g_CurrentInterpreter, result);
+                        bool caughtThrow = tzdInvokeJitPtr(targetMethod->jittedPtr, g_CurrentInterpreter, result);
 
                         if (g_CurrentInterpreter->m_callDepth > 0)
                             --g_CurrentInterpreter->m_callDepth;
                         g_CurrentInterpreter->m_callFrameStack.pop_back();
-                        g_CurrentInterpreter->popCallStack();
+                        if (trackFrames)
+                            g_CurrentInterpreter->popCallStack();
+                        if (caughtThrow && g_tzdCatchJmp)
+                            longjmp(*g_tzdCatchJmp, 1);
                         return result;
                     }
                 }
             }
         }
-        void *callee = rt_tzd_get_member(objPtr, selector, name);
+        void *callee = nullptr;
+        if (resolvedFallbackMethod)
+        {
+            callee = (v->type == TzdValue::INSTANCE && v->instanceVal)
+                ? (void *)tzd_make_bound_method_value(v->instanceVal, resolvedFallbackMethod)
+                : (void *)tzd_make_class_method_value(resolvedFallbackMethod);
+        }
+        else
+        {
+            callee = rt_tzd_get_member(objPtr, selector, name);
+        }
         TzdValue *calleeVal = (TzdValue *)callee;
         if (!calleeVal || (calleeVal->type != TzdValue::FUNCTION && calleeVal->type != TzdValue::NATIVE_FUNCTION))
         {
@@ -3714,6 +4904,103 @@ extern "C"
             return g_JitPool.next();
         }
         return rt_call_value_fast(callee, argCount, args);
+    }
+
+    void *rt_tzd_call_method_ic(void *objPtr, int32_t selector, const char *name, int argCount, TzdValue *args, uint64_t *ic)
+    {
+        if (!objPtr || !g_CurrentInterpreter)
+            return g_JitPool.next();
+        if (g_CurrentInterpreter->m_hasJitError)
+            return g_JitPool.next();
+        TzdValue *v = (TzdValue *)objPtr;
+        if (!TzdDebugger::g_DebugActive && ic &&
+            ((v->type == TzdValue::INSTANCE && v->instanceVal && v->instanceVal->definition) ||
+             (v->type == TzdValue::CLASS_DEF && v->classDefVal)))
+        {
+            TzdClassDef *cls = (v->type == TzdValue::INSTANCE) ? v->instanceVal->definition : v->classDefVal;
+            const uint64_t clsKey = (uint64_t)(uintptr_t)cls;
+            ClassMethod *m = nullptr;
+            // 4-way Polymorphic Inline Cache (PIC): [cls0, m0, cls1, m1, cls2, m2, cls3, m3]
+            // Lock-free atomic reads/writes: sentinel 1 reserves empty slot before publishing m then clsKey.
+            auto loadAcq = [](uint64_t &slot) -> uint64_t {
+                return std::atomic_ref<uint64_t>(slot).load(std::memory_order_acquire);
+            };
+            if (loadAcq(ic[0]) == clsKey) {
+                m = (ClassMethod *)(uintptr_t)loadAcq(ic[1]);
+            } else if (loadAcq(ic[2]) == clsKey) {
+                m = (ClassMethod *)(uintptr_t)loadAcq(ic[3]);
+            } else if (loadAcq(ic[4]) == clsKey) {
+                m = (ClassMethod *)(uintptr_t)loadAcq(ic[5]);
+            } else if (loadAcq(ic[6]) == clsKey) {
+                m = (ClassMethod *)(uintptr_t)loadAcq(ic[7]);
+            } else if (const TzdMemberSlot *slot = cls->tzdDispatch.find((TzdSelector)selector))
+            {
+                if (!rt_check_member_access(slot, name))
+                    return g_JitPool.next();
+                ClassMethod *candM = slot->method;
+                if (candM && !candM->isVararg && (int)candM->params.size() != argCount)
+                {
+                    if (ClassMethod *ov = cls->findMethod(name ? name : "", (size_t)argCount))
+                        candM = ov;
+                }
+                if (candM && candM->jittedPtr)
+                {
+                    m = candM;
+                    for (int cand = 0; cand < 8; cand += 2)
+                    {
+                        uint64_t expected = 0;
+                        if (std::atomic_ref<uint64_t>(ic[cand]).compare_exchange_strong(
+                                expected, 1ULL, std::memory_order_acq_rel, std::memory_order_relaxed))
+                        {
+                            std::atomic_ref<uint64_t>(ic[cand + 1]).store((uint64_t)(uintptr_t)m, std::memory_order_release);
+                            std::atomic_ref<uint64_t>(ic[cand]).store(clsKey, std::memory_order_release);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (m && m->jittedPtr)
+            {
+                if (g_CurrentInterpreter->m_callDepth >= g_CurrentInterpreter->m_maxCallDepth)
+                {
+                    if (!g_CurrentInterpreter->m_hasJitError)
+                    {
+                        g_CurrentInterpreter->reportJitError("运行错误：调用栈溢出 (超出最大调用深度 " + std::to_string(g_CurrentInterpreter->m_maxCallDepth) + ")");
+                    }
+                    g_CurrentInterpreter->m_hadRuntimeError = true;
+                    return g_JitPool.next();
+                }
+                TzdValue *result = g_JitPool.next();
+                const bool trackFrames = jitTrackFrames();
+                if (trackFrames)
+                {
+                    const std::string &frameName = getCachedMethodFrame(cls->fullName, name, m->declaringClass, m->sourceFile, m->line);
+                    g_CurrentInterpreter->pushCallStack(frameName, m->sourceFile);
+                }
+                g_CurrentInterpreter->m_callFrameStack.push_back({(v->type == TzdValue::INSTANCE) ? v : nullptr, args, argCount});
+                ++g_CurrentInterpreter->m_callDepth;
+                const TzdClassDef *declCls = (!m->declaringClass.empty()) ? TzdOopManager::getClass(m->declaringClass) : cls;
+                volatile bool caughtThrow = false;
+                {
+                    JitActiveClassGuard clsGuard(declCls ? declCls : cls);
+                    JitFrameMetaGuard fmGuard(name, cls->fullName.c_str(), m->sourceFile.c_str(), m->line);
+
+                    caughtThrow = tzdInvokeJitPtr(m->jittedPtr, g_CurrentInterpreter, result);
+
+                    if (g_CurrentInterpreter->m_callDepth > 0)
+                        --g_CurrentInterpreter->m_callDepth;
+                    g_CurrentInterpreter->m_callFrameStack.pop_back();
+                    if (trackFrames)
+                        g_CurrentInterpreter->popCallStack();
+                }
+                if (caughtThrow && g_tzdCatchJmp)
+                {
+                    longjmp(*g_tzdCatchJmp, 1);
+                }
+                return result;
+            }
+        }
+        return rt_tzd_call_method(objPtr, selector, name, argCount, args);
     }
 
     // ------------------------------------------------------------------
@@ -3797,6 +5084,16 @@ extern "C"
         }
         if (v->type == TzdValue::INSTANCE && v->instanceVal)
         {
+            if (v->instanceVal->isCompactLayout() && v->instanceVal->definition)
+            {
+                int fIdx = v->instanceVal->definition->getFieldIndex(name);
+                if (fIdx >= 0 && (size_t)fIdx < v->instanceVal->definition->fieldIndices.size())
+                {
+                    TzdValue *res = g_JitPool.next();
+                    *res = v->instanceVal->getCompactSlotAsValue(fIdx);
+                    return res;
+                }
+            }
             if (TzdValue *direct = v->instanceVal->getMemberPtr(name))
             {
                 return direct;
@@ -3845,11 +5142,22 @@ extern "C"
                 if (const TzdMemberSlot *slot =
                         v->instanceVal->definition->tzdDispatch.find((TzdSelector)selector))
                 {
+                    if (!rt_check_member_access(slot, name))
+                        return g_JitPool.next();
                     // 实例字段优先：返回活动槽指针（零拷贝）。
                     if (slot->fieldIndex >= 0)
                     {
                         if (TzdValue *direct = v->instanceVal->getMemberPtrByIndex(slot->fieldIndex))
                             return direct;
+                        if (v->instanceVal->isCompactLayout())
+                        {
+                            if ((size_t)slot->fieldIndex < v->instanceVal->definition->fieldIndices.size())
+                            {
+                                TzdValue *res = g_JitPool.next();
+                                *res = v->instanceVal->getCompactSlotAsValue(slot->fieldIndex);
+                                return res;
+                            }
+                        }
                     }
                     if (slot->method)
                     {
@@ -4018,7 +5326,19 @@ extern "C"
     {
         if (!fieldPtr || !val)
             return;
-        *(TzdValue *)fieldPtr = *(TzdValue *)val;
+        TzdValue *dst = (TzdValue *)fieldPtr;
+        TzdValue *src = (TzdValue *)val;
+        if (dst->type <= TzdValue::DOUBLE && src->type <= TzdValue::DOUBLE &&
+            !dst->instanceVal && !src->instanceVal && !dst->extra && !src->extra)
+        {
+            dst->type = src->type;
+            dst->dVal = src->dVal;
+            dst->lVal = src->lVal;
+            dst->ulVal = src->ulVal;
+            dst->bVal = src->bVal;
+            return;
+        }
+        *dst = *src;
     }
 
     // 兼容入口。
@@ -4036,10 +5356,19 @@ extern "C"
         v->type = TzdValue::FUNCTION;
         v->name = lambdaName;
         auto &ex = v->ensureExtra();
-        ex.closureScope = std::make_shared<std::unordered_map<std::string, TzdValue>>();
-        for (const auto &sc : g_CurrentInterpreter->scopes)
+        if (!g_CurrentInterpreter->m_callFrameStack.empty())
         {
-            for (const auto &[k, val] : sc)
+            if (!g_CurrentInterpreter->m_callFrameStack.back().sharedClosure)
+                g_CurrentInterpreter->m_callFrameStack.back().sharedClosure = std::make_shared<std::unordered_map<std::string, TzdValue>>();
+            ex.closureScope = g_CurrentInterpreter->m_callFrameStack.back().sharedClosure;
+        }
+        else
+        {
+            ex.closureScope = std::make_shared<std::unordered_map<std::string, TzdValue>>();
+        }
+        for (size_t si = 1; si < g_CurrentInterpreter->scopes.size(); ++si)
+        {
+            for (const auto &[k, val] : g_CurrentInterpreter->scopes[si])
             {
                 (*ex.closureScope)[k] = val;
             }
@@ -4047,6 +5376,27 @@ extern "C"
         if (g_CurrentInterpreter->m_jitEngine)
         {
             ex.jittedPtr = (void (*)(void *, void *))g_CurrentInterpreter->m_jitEngine->lookupSymbolAsPtr(lambdaName);
+        }
+        return v;
+    }
+
+    void *rt_create_lambda_value_caps(const char *lambdaName, int capCount, ...)
+    {
+        TzdValue *v = (TzdValue *)rt_create_lambda_value(lambdaName);
+        if (g_CurrentInterpreter && v && v->extra && v->extra->closureScope)
+        {
+            va_list ap;
+            va_start(ap, capCount);
+            for (int i = 0; i < capCount; ++i)
+            {
+                const char *k = va_arg(ap, const char *);
+                void *valPtr = va_arg(ap, void *);
+                if (k && valPtr)
+                {
+                    v->extra->closureScope->emplace(k, *(TzdValue *)valPtr);
+                }
+            }
+            va_end(ap);
         }
         return v;
     }
@@ -4211,40 +5561,32 @@ extern "C"
         return false;
     }
 
-    void rt_call_super(void *thisValPtr, int argCount, ...)
+    static bool rt_call_super_impl(void *thisValPtr, const char *explicitParentName, const std::vector<TzdValue> &args)
     {
         if (g_CurrentInterpreter && g_CurrentInterpreter->m_hasJitError)
-            return;
+            return false;
         TzdValue *thisVal = (TzdValue *)thisValPtr;
         TzdInstance *inst = thisVal ? thisVal->instanceVal : nullptr;
         if (!inst || !inst->definition)
         {
             if (g_CurrentInterpreter)
                 g_CurrentInterpreter->reportJitError("super() 调用失败: 无效的实例指针");
-            return;
+            return false;
         }
-        if (inst->definition->parentName.empty())
+        std::string targetParent = (explicitParentName != nullptr) ? std::string(explicitParentName) : inst->definition->parentName;
+        if (targetParent.empty())
         {
             if (g_CurrentInterpreter)
                 g_CurrentInterpreter->reportJitError("super() 调用失败: 类 '" + inst->definition->fullName + "' 没有父类");
-            return;
+            return false;
         }
-        TzdClassDef *parent = TzdOopManager::getClass(inst->definition->parentName);
+        TzdClassDef *parent = TzdOopManager::getClass(targetParent);
         if (!parent)
         {
             if (g_CurrentInterpreter)
-                g_CurrentInterpreter->reportJitError("super() 调用失败: 找不到基类/父类定义 '" + inst->definition->parentName + "'");
-            return;
+                g_CurrentInterpreter->reportJitError("super() 调用失败: 找不到基类/父类定义 '" + targetParent + "'");
+            return false;
         }
-
-        std::vector<TzdValue> args;
-        va_list ap;
-        va_start(ap, argCount);
-        for (int i = 0; i < argCount; i++)
-        {
-            args.push_back(*(TzdValue *)va_arg(ap, void *));
-        }
-        va_end(ap);
 
         const ClassConstructor *parentCtor = parent->findConstructor(args.size());
         if (!parentCtor)
@@ -4253,43 +5595,93 @@ extern "C"
             {
                 g_CurrentInterpreter->reportJitError("super() 调用失败: 父类 '" + parent->fullName + "' 未找到接受 " + std::to_string(args.size()) + " 个参数的构造函数");
             }
-            return;
+            return false;
         }
 
-        TzdValue ctorFunc(parent->simpleName, parentCtor->params, parentCtor->body);
-        ctorFunc.ensureExtra().declaringClass = parent->fullName;
-        ctorFunc.ensureExtra().jittedPtr = parentCtor->jittedPtr;
-        ctorFunc.setInstance(inst);
-
-        // 【修复】：复制源文件与行列元数据，确保继承链的 JIT 堆栈能够正常定位
-        ctorFunc.ensureExtra().sourceFile = parentCtor->sourceFile;
-        ctorFunc.ensureExtra().line = parentCtor->line;
-        ctorFunc.ensureExtra().column = parentCtor->column;
-
-        try
+        bool caughtThrow = false;
         {
-            g_CurrentInterpreter->callFunction(ctorFunc, args);
-        }
-        catch (const TzdRuntimeException &e)
-        {
-            if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
+            TzdValue ctorFunc(parent->simpleName, parentCtor->params, parentCtor->body);
+            ctorFunc.ensureExtra().declaringClass = parent->fullName;
+            ctorFunc.ensureExtra().jittedPtr = parentCtor->jittedPtr;
+            ctorFunc.setInstance(inst);
+
+            // 【修复】：复制源文件与行列元数据，确保继承链的 JIT 堆栈能够正常定位
+            ctorFunc.ensureExtra().sourceFile = parentCtor->sourceFile;
+            ctorFunc.ensureExtra().line = parentCtor->line;
+            ctorFunc.ensureExtra().column = parentCtor->column;
+
+            try
             {
-                auto trace = e.stackTrace;
-                if (trace.empty())
+                struct CallCtx { TzdValue *fn; const std::vector<TzdValue> *args; } cctx{&ctorFunc, &args};
+                caughtThrow = tzdInvokeJitCallback([](void *raw) {
+                    auto *c = static_cast<CallCtx *>(raw);
+                    g_CurrentInterpreter->callFunction(*c->fn, *c->args);
+                }, &cctx);
+            }
+            catch (const TzdRuntimeException &e)
+            {
+                if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
                 {
-                    trace = g_CurrentInterpreter->m_callStackFrames;
+                    auto trace = e.stackTrace;
+                    if (trace.empty())
+                    {
+                        trace = g_CurrentInterpreter->m_callStackFrames;
+                    }
+                    g_CurrentInterpreter->reportJitError(e.what(), e.line > 0 ? e.line : (size_t)parentCtor->line,
+                                                         e.column > 0 ? e.column : (size_t)parentCtor->column, trace);
                 }
-                g_CurrentInterpreter->reportJitError(e.what(), e.line > 0 ? e.line : (size_t)parentCtor->line,
-                                                     e.column > 0 ? e.column : (size_t)parentCtor->column, trace);
             }
-        }
-        catch (const std::exception &e)
-        {
-            if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
+            catch (const std::exception &e)
             {
-                g_CurrentInterpreter->reportJitError(e.what(), (size_t)parentCtor->line, (size_t)parentCtor->column);
+                if (g_CurrentInterpreter && !g_CurrentInterpreter->m_hasJitError)
+                {
+                    g_CurrentInterpreter->reportJitError(e.what(), (size_t)parentCtor->line, (size_t)parentCtor->column);
+                }
             }
         }
+        return caughtThrow;
+    }
+
+    void rt_call_super(void *thisValPtr, int argCount, ...)
+    {
+        bool caughtThrow = false;
+        {
+            std::vector<TzdValue> args;
+            args.reserve(argCount);
+            va_list ap;
+            va_start(ap, argCount);
+            for (int i = 0; i < argCount; i++)
+            {
+                void *argRaw = va_arg(ap, void *);
+                if (argRaw)
+                    args.push_back(*(TzdValue *)argRaw);
+            }
+            va_end(ap);
+            caughtThrow = rt_call_super_impl(thisValPtr, nullptr, args);
+        }
+        if (caughtThrow && g_tzdCatchJmp)
+            longjmp(*g_tzdCatchJmp, 1);
+    }
+
+    void rt_call_super_cls(void *thisValPtr, const char *parentClassName, int argCount, ...)
+    {
+        bool caughtThrow = false;
+        {
+            std::vector<TzdValue> args;
+            args.reserve(argCount);
+            va_list ap;
+            va_start(ap, argCount);
+            for (int i = 0; i < argCount; i++)
+            {
+                void *argRaw = va_arg(ap, void *);
+                if (argRaw)
+                    args.push_back(*(TzdValue *)argRaw);
+            }
+            va_end(ap);
+            caughtThrow = rt_call_super_impl(thisValPtr, parentClassName, args);
+        }
+        if (caughtThrow && g_tzdCatchJmp)
+            longjmp(*g_tzdCatchJmp, 1);
     }
 
     static thread_local TzdValue g_tzdThrownValue;
@@ -4333,17 +5725,17 @@ extern "C"
         else
             g_tzdThrownValue = TzdValue("Unknown error");
 
+        // 如果 JIT 环境或者外部设置了捕获点，在构造任何带非平凡析构的 C++ 对象之前直接跳转
+        if (g_tzdCatchJmp)
+        {
+            longjmp(*g_tzdCatchJmp, 1);
+        }
+
         std::vector<std::string> currentTrace;
         if (g_CurrentInterpreter)
         {
             currentTrace = g_CurrentInterpreter->m_callStackFrames;
             currentTrace.push_back("<throw> at line " + std::to_string(g_CurrentInterpreter->m_jitLine));
-        }
-
-        // 如果 JIT 环境或者外部设置了捕获点，执行跳转
-        if (g_tzdCatchJmp)
-        {
-            longjmp(*g_tzdCatchJmp, 1);
         }
 
         // 否则作为未捕获异常抛出给 C++ 外层解释器处理
@@ -4763,7 +6155,7 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
     // Phase B: Create native double worker for function specialization.
     // Only for functions with parameters — 0-param functions have no benefit.
     Function *nativeWorkerFunc = nullptr;
-    bool hasNonNumericParam = false;
+    std::vector<bool> paramIsPtr(argCount, false);
     if (ctx->paramList())
     {
         auto pList = ctx->paramList()->param();
@@ -4776,8 +6168,7 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
             }
             if (isNonNumericParam(pList[i]) || isParamNonDouble(ctx->block(), pName))
             {
-                hasNonNumericParam = true;
-                break;
+                paramIsPtr[i] = true;
             }
         }
     }
@@ -4787,12 +6178,36 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
                              ? isExplicitNumericType(explicitRetType)
                              : isBlockReturningDouble(ctx->block());
 
-    if (argCount > 0 && !hasNonNumericParam && returnsDouble)
+    bool hasArrOrNewInArr = false;
+    bool hasStringExpr = false;
+    {
+        std::function<void(antlr4::tree::ParseTree *)> scanArr = [&](antlr4::tree::ParseTree *node)
+        {
+            if (!node || hasArrOrNewInArr)
+                return;
+            if (dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(node))
+            {
+                hasArrOrNewInArr = true;
+                return;
+            }
+            if (dynamic_cast<TzdLangParser::StringExprContext *>(node))
+            {
+                hasStringExpr = true;
+            }
+            for (size_t i = 0; i < node->children.size(); ++i)
+                scanArr(node->children[i]);
+        };
+        scanArr(ctx->block());
+    }
+
+    if (argCount > 0 && returnsDouble && !hasArrOrNewInArr && !hasStringExpr)
     {
         std::vector<Type *> nativeWorkerArgs;
+        bool hasPtrParam = false;
         for (int i = 0; i < argCount; ++i)
         {
-            nativeWorkerArgs.push_back(m_doubleTy);
+            if (paramIsPtr[i]) hasPtrParam = true;
+            nativeWorkerArgs.push_back(paramIsPtr[i] ? m_ptrTy : m_doubleTy);
         }
         nativeWorkerFunc = Function::Create(
             FunctionType::get(m_doubleTy, nativeWorkerArgs, false),
@@ -4801,11 +6216,10 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
             m_module.get());
         nativeWorkerFunc->addFnAttr(llvm::Attribute::InlineHint);
         nativeWorkerFunc->setCallingConv(llvm::CallingConv::Fast);
-        if (isTreePureNumeric(ctx->block(), baseInternal))
+        if (!hasPtrParam && isPureNumericFunction(ctx->paramList(), ctx->block(), baseInternal))
         {
             nativeWorkerFunc->setDoesNotAccessMemory();
             nativeWorkerFunc->setDoesNotThrow();
-            nativeWorkerFunc->addFnAttr(llvm::Attribute::WillReturn);
         }
     }
 
@@ -4867,7 +6281,22 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
         for (int i = 0; i < argCount; ++i)
         {
             Value *argPtr = m_builder.CreateGEP(m_tzdValueTy, workerArgsArray, m_builder.getInt32(i));
-            nativeArgs.push_back(inlineToDoubleFast(argPtr));
+            if (ctx->paramList())
+            {
+                auto pList = ctx->paramList()->param();
+                if (i < (int)pList.size())
+                {
+                    std::string pType = getParamType(pList[i]);
+                    if (!pType.empty())
+                    {
+                        std::string pName = getParamName(pList[i]);
+                        Value *nameStr = m_builder.CreateGlobalStringPtr(pName);
+                        Value *typeStr = m_builder.CreateGlobalStringPtr(pType);
+                        m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, argPtr});
+                    }
+                }
+            }
+            nativeArgs.push_back((i < (int)paramIsPtr.size() && paramIsPtr[i]) ? (Value *)argPtr : inlineToDoubleFast(argPtr));
         }
         CallInst *res = m_builder.CreateCall(nativeWorkerFunc, nativeArgs);
         res->setCallingConv(llvm::CallingConv::Fast);
@@ -4882,6 +6311,16 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
         m_declaredLocals.clear();
         s_currentFuncParamNames.clear();
         m_varClassTypes.clear();
+    m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+    m_localCompactInsts.clear();
+    m_arrayElemClass.clear();
+    m_tlsArenaSlot = nullptr;
+        m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+        m_localCompactInsts.clear();
+        m_arrayElemClass.clear();
+        m_tlsArenaSlot = nullptr;
         m_varDeclaredTypes.clear();
 
         this->m_currentRetPtr = workerFunc->getArg(1);
@@ -4909,6 +6348,12 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
                 m_declaredLocals.insert(pName);
 
                 Value *argPtr = m_builder.CreateGEP(m_tzdValueTy, workerArgsArray, m_builder.getInt32(i));
+                if (!pType.empty())
+                {
+                    Value *nameStr = m_builder.CreateGlobalStringPtr(pName);
+                    Value *typeStr = m_builder.CreateGlobalStringPtr(pType);
+                    m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, argPtr});
+                }
                 AllocaInst *boxedAlloc = CreateEntryBlockAlloca(m_ptrTy, nullptr, pName);
                 m_builder.CreateStore(argPtr, boxedAlloc);
                 m_namedValues[pName] = boxedAlloc;
@@ -4952,8 +6397,13 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
                 Value *fastBuf = m_builder.CreateLoad(m_ptrTy, container, cName + "_fn_buf");
                 Value *fastLenPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, 8, cName + "_fn_lenPtr");
                 Value *fastLen = m_builder.CreateLoad(m_builder.getInt64Ty(), fastLenPtr, cName + "_fn_len");
-                Value *hasBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_fn_has_buf");
-                m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, "", nullptr, false};
+                Value *nonNullBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_fn_nn_buf");
+                Value *natFlagPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, (uint32_t)offsetof(TzdValue, isNativeDoubleArr), cName + "_fn_nat_p");
+                Value *natFlag = m_builder.CreateLoad(m_builder.getInt8Ty(), natFlagPtr, cName + "_fn_nat");
+                Value *isNatDbl = m_builder.CreateICmpNE(natFlag, m_builder.getInt8(0), cName + "_fn_isnat");
+                Value *hasBuf = m_builder.CreateAnd(nonNullBuf, isNatDbl, cName + "_fn_has_buf");
+                Value *hasInstBuf = m_builder.CreateAnd(nonNullBuf, m_builder.CreateNot(isNatDbl), cName + "_fn_has_inst");
+                m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, hasInstBuf, "", nullptr, false};
             }
         }
 
@@ -4966,8 +6416,16 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
         // 默认返回硬件级的 0.0
         if (!m_builder.GetInsertBlock()->getTerminator())
         {
-            m_builder.CreateCall(getRtFunc("rt_pop_call_depth"), {workerFunc->getArg(0)});
             Value *nullVal = m_builder.CreateCall(getRtFunc("rt_create_null"));
+            if (!m_currentReturnType.empty() && m_currentReturnType != "void" &&
+                m_currentReturnType != "var" && m_currentReturnType != "auto" &&
+                m_currentReturnType != "any" && m_currentReturnType != "object")
+            {
+                Value *nameStr = m_builder.CreateGlobalStringPtr(s_currentCompilingFuncName.empty() ? "<return>" : s_currentCompilingFuncName);
+                Value *typeStr = m_builder.CreateGlobalStringPtr(m_currentReturnType);
+                m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, nullVal});
+            }
+            m_builder.CreateCall(getRtFunc("rt_pop_call_depth"), {workerFunc->getArg(0)});
             m_builder.CreateCall(getRtFunc("rt_write_fast_ret"), {m_currentRetPtr, nullVal});
             m_builder.CreateRet(ConstantFP::get(m_doubleTy, 0.0));
         }
@@ -4988,6 +6446,16 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
         m_declaredLocals.clear();
         s_currentFuncParamNames.clear();
         m_varClassTypes.clear();
+    m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+    m_localCompactInsts.clear();
+    m_arrayElemClass.clear();
+    m_tlsArenaSlot = nullptr;
+        m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+        m_localCompactInsts.clear();
+        m_arrayElemClass.clear();
+        m_tlsArenaSlot = nullptr;
         m_currentClassDef = nullptr;
         m_varFieldAllocas.clear();
         m_lastNewFieldAllocas.clear();
@@ -5012,11 +6480,26 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
                 s_currentFuncParamNames.push_back(pName);
                 m_declaredLocals.insert(pName);
 
-                // Store double arg into alloca — mem2reg will promote to register.
-                // Using alloca so tail-recursion path (CreateStore) works correctly.
-                AllocaInst *nativeAlloc = CreateEntryBlockAlloca(m_doubleTy, nullptr, pName + "_native");
-                m_builder.CreateStore(nativeWorkerFunc->getArg(i), nativeAlloc);
-                m_nativeDoubleLocals[pName] = nativeAlloc;
+                if (i < (int)paramIsPtr.size() && paramIsPtr[i])
+                {
+                    AllocaInst *ptrAlloc = CreateEntryBlockAlloca(m_ptrTy, nullptr, pName);
+                    m_builder.CreateStore(nativeWorkerFunc->getArg(i), ptrAlloc);
+                    m_namedValues[pName] = ptrAlloc;
+                }
+                else
+                {
+                    // Store double arg into alloca — mem2reg will promote to register.
+                    // Using alloca so tail-recursion path (CreateStore) works correctly.
+                    AllocaInst *nativeAlloc = CreateEntryBlockAlloca(m_doubleTy, nullptr, pName + "_native");
+                    Value *paramVal = nativeWorkerFunc->getArg(i);
+                    if (isIntDeclaredType(pType))
+                    {
+                        Value *i64Val = m_builder.CreateFPToSI(paramVal, m_builder.getInt64Ty(), "param_trunc");
+                        paramVal = m_builder.CreateSIToFP(i64Val, m_doubleTy, "param_i2d");
+                    }
+                    m_builder.CreateStore(paramVal, nativeAlloc);
+                    m_nativeDoubleLocals[pName] = nativeAlloc;
+                }
             }
         }
 
@@ -5046,8 +6529,13 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
                 Value *fastBuf = m_builder.CreateLoad(m_ptrTy, container, cName + "_fn_buf");
                 Value *fastLenPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, 8, cName + "_fn_lenPtr");
                 Value *fastLen = m_builder.CreateLoad(m_builder.getInt64Ty(), fastLenPtr, cName + "_fn_len");
-                Value *hasBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_fn_has_buf");
-                m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, "", nullptr, false};
+                Value *nonNullBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_fn_nn_buf");
+                Value *natFlagPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, (uint32_t)offsetof(TzdValue, isNativeDoubleArr), cName + "_fn_nat_p");
+                Value *natFlag = m_builder.CreateLoad(m_builder.getInt8Ty(), natFlagPtr, cName + "_fn_nat");
+                Value *isNatDbl = m_builder.CreateICmpNE(natFlag, m_builder.getInt8(0), cName + "_fn_isnat");
+                Value *hasBuf = m_builder.CreateAnd(nonNullBuf, isNatDbl, cName + "_fn_has_buf");
+                Value *hasInstBuf = m_builder.CreateAnd(nonNullBuf, m_builder.CreateNot(isNatDbl), cName + "_fn_has_inst");
+                m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, hasInstBuf, "", nullptr, false};
             }
         }
 
@@ -5059,6 +6547,15 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::FunctionDeclarationContext
 
         if (!m_builder.GetInsertBlock()->getTerminator())
         {
+            if (!m_currentReturnType.empty() && m_currentReturnType != "void" &&
+                m_currentReturnType != "var" && m_currentReturnType != "auto" &&
+                m_currentReturnType != "any" && m_currentReturnType != "object")
+            {
+                Value *nullVal = m_builder.CreateCall(getRtFunc("rt_create_null"));
+                Value *nameStr = m_builder.CreateGlobalStringPtr(s_currentCompilingFuncName.empty() ? "<return>" : s_currentCompilingFuncName);
+                Value *typeStr = m_builder.CreateGlobalStringPtr(m_currentReturnType);
+                m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, nullVal});
+            }
             m_builder.CreateRet(ConstantFP::get(m_doubleTy, 0.0));
         }
         s_compilingNativeWorker = false;
@@ -5080,6 +6577,9 @@ void TzdCompiler::compileClassMethod(TzdLangParser::ClassDeclarationContext *cla
     std::string className = classCtx->qualifiedName(0)->getText();
     std::string methodName = methodCtx->IDENTIFIER()->getText();
     int argCount = methodCtx->paramList() ? (int)methodCtx->paramList()->param().size() : 0;
+    TzdClassDef *clsDefForStatic = TzdOopManager::getClass(className);
+    ClassMethod *cmForStatic = clsDefForStatic ? clsDefForStatic->findMethod(methodName, (size_t)argCount) : nullptr;
+    bool isStaticMethod = cmForStatic ? cmForStatic->isStatic : false;
 
     // Check if parameters are all numeric (for native worker specialization)
     Function *nativeWorkerFunc = nullptr;
@@ -5103,11 +6603,30 @@ void TzdCompiler::compileClassMethod(TzdLangParser::ClassDeclarationContext *cla
     }
 
     std::string explicitRetType = methodCtx->typeType() ? methodCtx->typeType()->getText() : "";
+    std::string savedRetType = m_currentReturnType;
+    m_currentReturnType = explicitRetType;
     bool returnsDouble = !explicitRetType.empty()
                              ? isExplicitNumericType(explicitRetType)
                              : isBlockReturningDouble(methodCtx->block());
 
-    if (argCount > 0 && !hasNonNumericParam && returnsDouble)
+    bool hasArrOrNewInArr = false;
+    {
+        std::function<void(antlr4::tree::ParseTree *)> scanArr = [&](antlr4::tree::ParseTree *node)
+        {
+            if (!node || hasArrOrNewInArr)
+                return;
+            if (dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(node))
+            {
+                hasArrOrNewInArr = true;
+                return;
+            }
+            for (size_t i = 0; i < node->children.size(); ++i)
+                scanArr(node->children[i]);
+        };
+        scanArr(methodCtx->block());
+    }
+
+    if (argCount > 0 && !hasNonNumericParam && returnsDouble && !hasArrOrNewInArr)
     {
         // Native worker: (interp, this, double arg0, double arg1, ...) -> double
         std::vector<Type *> nativeWorkerArgs = {m_ptrTy, m_ptrTy};
@@ -5142,6 +6661,16 @@ void TzdCompiler::compileClassMethod(TzdLangParser::ClassDeclarationContext *cla
         m_declaredLocals.clear();
         s_currentFuncParamNames.clear();
         m_varClassTypes.clear();
+    m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+    m_localCompactInsts.clear();
+    m_arrayElemClass.clear();
+    m_tlsArenaSlot = nullptr;
+        m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+        m_localCompactInsts.clear();
+        m_arrayElemClass.clear();
+        m_tlsArenaSlot = nullptr;
         m_varClassTypes["this"] = className;
         m_currentClassDef = TzdOopManager::getClass(className);
 
@@ -5194,6 +6723,11 @@ void TzdCompiler::compileClassMethod(TzdLangParser::ClassDeclarationContext *cla
     m_declaredLocals.clear();
     s_currentFuncParamNames.clear();
     m_varClassTypes.clear();
+    m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+    m_localCompactInsts.clear();
+    m_arrayElemClass.clear();
+    m_tlsArenaSlot = nullptr;
     m_varClassTypes["this"] = className;
     m_currentClassDef = TzdOopManager::getClass(className);
     m_declaredLocals.insert("this");
@@ -5202,11 +6736,13 @@ void TzdCompiler::compileClassMethod(TzdLangParser::ClassDeclarationContext *cla
     if (nativeWorkerFunc)
     {
         Value *interp = func->getArg(0);
-        Value *thisVal = m_builder.CreateCall(getRtFunc("rt_get_arg"), {m_builder.getInt32(0)});
+        Value *thisVal = isStaticMethod
+                             ? (Value *)m_builder.CreateCall(getRtFunc("rt_create_null"))
+                             : (Value *)m_builder.CreateCall(getRtFunc("rt_get_arg"), {m_builder.getInt32(0)});
         std::vector<Value *> callArgs = {interp, thisVal};
         for (int i = 0; i < argCount; ++i)
         {
-            Value *argVal = m_builder.CreateCall(getRtFunc("rt_get_arg"), {m_builder.getInt32(i + 1)});
+            Value *argVal = m_builder.CreateCall(getRtFunc("rt_get_param"), {m_builder.getInt32(i)});
             callArgs.push_back(inlineToDoubleFast(argVal));
         }
         CallInst *dRes = m_builder.CreateCall(nativeWorkerFunc, callArgs);
@@ -5226,7 +6762,9 @@ void TzdCompiler::compileClassMethod(TzdLangParser::ClassDeclarationContext *cla
 
         m_builder.SetInsertPoint(funcOkBB);
 
-        Value *thisVal = m_builder.CreateCall(getRtFunc("rt_get_arg"), {m_builder.getInt32(0)});
+        Value *thisVal = isStaticMethod
+                             ? (Value *)m_builder.CreateCall(getRtFunc("rt_create_null"))
+                             : (Value *)m_builder.CreateCall(getRtFunc("rt_get_arg"), {m_builder.getInt32(0)});
         AllocaInst *thisAlloc = m_builder.CreateAlloca(m_ptrTy, nullptr, "this");
         m_builder.CreateStore(thisVal, thisAlloc);
         m_namedValues["this"] = thisAlloc;
@@ -5244,7 +6782,7 @@ void TzdCompiler::compileClassMethod(TzdLangParser::ClassDeclarationContext *cla
                 }
                 s_currentFuncParamNames.push_back(pName);
                 m_declaredLocals.insert(pName);
-                Value *argVal = m_builder.CreateCall(getRtFunc("rt_get_arg"), {m_builder.getInt32(i + 1)});
+                Value *argVal = m_builder.CreateCall(getRtFunc("rt_get_param"), {m_builder.getInt32(i)});
                 AllocaInst *alloc = m_builder.CreateAlloca(m_ptrTy, nullptr, pName);
                 m_builder.CreateStore(argVal, alloc);
                 m_namedValues[pName] = alloc;
@@ -5277,6 +6815,7 @@ void TzdCompiler::compileClassMethod(TzdLangParser::ClassDeclarationContext *cla
     s_currentWorkerFunc = nullptr;
     s_tailRecurseBB = nullptr;
     s_inTailPosition = false;
+    m_currentReturnType = savedRetType;
 }
 
 void TzdCompiler::compileConstructor(TzdLangParser::ClassDeclarationContext *classCtx, TzdLangParser::ConstructorDeclContext *ctorCtx, const std::string &internalName)
@@ -5302,6 +6841,11 @@ void TzdCompiler::compileConstructor(TzdLangParser::ClassDeclarationContext *cla
     m_declaredLocals.clear();
     s_currentFuncParamNames.clear();
     m_varClassTypes.clear();
+    m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+    m_localCompactInsts.clear();
+    m_arrayElemClass.clear();
+    m_tlsArenaSlot = nullptr;
     std::string className = classCtx->qualifiedName(0)->getText();
     m_varClassTypes["this"] = className;
     m_currentClassDef = TzdOopManager::getClass(className);
@@ -5397,6 +6941,8 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
     workerFunc->addFnAttr(llvm::Attribute::NoInline);
     s_currentWorkerFunc = workerFunc;
 
+    std::string savedRetType = m_currentReturnType;
+    m_currentReturnType = explicitReturnType;
     bool returnsDouble = !explicitReturnType.empty()
                              ? isExplicitNumericType(explicitReturnType)
                              : isBlockReturningDouble(block);
@@ -5422,7 +6968,24 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
             }
         }
     }
-    if (argCount > 0 && !hasNonNumericParam && returnsDouble)
+    bool hasArrOrNewInArr = false;
+    {
+        std::function<void(antlr4::tree::ParseTree *)> scanArr = [&](antlr4::tree::ParseTree *node)
+        {
+            if (!node || hasArrOrNewInArr)
+                return;
+            if (dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(node))
+            {
+                hasArrOrNewInArr = true;
+                return;
+            }
+            for (size_t i = 0; i < node->children.size(); ++i)
+                scanArr(node->children[i]);
+        };
+        scanArr(block);
+    }
+
+    if (argCount > 0 && !hasNonNumericParam && returnsDouble && !hasArrOrNewInArr)
     {
         std::vector<Type *> nativeWorkerArgs;
         for (int i = 0; i < argCount; ++i)
@@ -5436,11 +6999,10 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
             m_module.get());
         nativeWorkerFunc->addFnAttr(llvm::Attribute::InlineHint);
         nativeWorkerFunc->setCallingConv(llvm::CallingConv::Fast);
-        if (isTreePureNumeric(block, baseInternal))
+        if (isPureNumericFunction(params, block, baseInternal))
         {
             nativeWorkerFunc->setDoesNotAccessMemory();
             nativeWorkerFunc->setDoesNotThrow();
-            nativeWorkerFunc->addFnAttr(llvm::Attribute::WillReturn);
         }
     }
 
@@ -5498,9 +7060,20 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
         Value *workerRetPtr = workerFunc->getArg(1);
         Value *workerArgsArray = workerFunc->getArg(2);
         std::vector<Value *> nativeArgs;
+        auto pList = params ? params->param() : std::vector<TzdLangParser::ParamContext *>{};
         for (int i = 0; i < argCount; ++i)
         {
             Value *argPtr = m_builder.CreateGEP(m_tzdValueTy, workerArgsArray, m_builder.getInt32(i));
+            if (i < (int)pList.size())
+            {
+                std::string pType = getParamType(pList[i]);
+                if (!pType.empty() && pType != "var" && pType != "auto" && pType != "any" && pType != "object")
+                {
+                    Value *pNameStr = m_builder.CreateGlobalStringPtr(getParamName(pList[i]));
+                    Value *pTypeStr = m_builder.CreateGlobalStringPtr(pType);
+                    m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {pNameStr, pTypeStr, argPtr});
+                }
+            }
             nativeArgs.push_back(inlineToDoubleFast(argPtr));
         }
         CallInst *res = m_builder.CreateCall(nativeWorkerFunc, nativeArgs);
@@ -5516,6 +7089,16 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
         m_declaredLocals.clear();
         s_currentFuncParamNames.clear();
         m_varClassTypes.clear();
+    m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+    m_localCompactInsts.clear();
+    m_arrayElemClass.clear();
+    m_tlsArenaSlot = nullptr;
+        m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+        m_localCompactInsts.clear();
+        m_arrayElemClass.clear();
+        m_tlsArenaSlot = nullptr;
         m_varDeclaredTypes.clear();
         m_currentClassDef = nullptr;
 
@@ -5588,8 +7171,13 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
                 Value *fastBuf = m_builder.CreateLoad(m_ptrTy, container, cName + "_fn_buf");
                 Value *fastLenPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, 8, cName + "_fn_lenPtr");
                 Value *fastLen = m_builder.CreateLoad(m_builder.getInt64Ty(), fastLenPtr, cName + "_fn_len");
-                Value *hasBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_fn_has_buf");
-                m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, "", nullptr, false};
+                Value *nonNullBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_fn_nn_buf");
+                Value *natFlagPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, (uint32_t)offsetof(TzdValue, isNativeDoubleArr), cName + "_fn_nat_p");
+                Value *natFlag = m_builder.CreateLoad(m_builder.getInt8Ty(), natFlagPtr, cName + "_fn_nat");
+                Value *isNatDbl = m_builder.CreateICmpNE(natFlag, m_builder.getInt8(0), cName + "_fn_isnat");
+                Value *hasBuf = m_builder.CreateAnd(nonNullBuf, isNatDbl, cName + "_fn_has_buf");
+                Value *hasInstBuf = m_builder.CreateAnd(nonNullBuf, m_builder.CreateNot(isNatDbl), cName + "_fn_has_inst");
+                m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, hasInstBuf, "", nullptr, false};
             }
         }
 
@@ -5602,8 +7190,16 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
         // 默认返回硬件级的 0.0
         if (!m_builder.GetInsertBlock()->getTerminator())
         {
-            m_builder.CreateCall(getRtFunc("rt_pop_call_depth"), {workerFunc->getArg(0)});
             Value *nullVal = m_builder.CreateCall(getRtFunc("rt_create_null"));
+            if (!m_currentReturnType.empty() && m_currentReturnType != "void" &&
+                m_currentReturnType != "var" && m_currentReturnType != "auto" &&
+                m_currentReturnType != "any" && m_currentReturnType != "object")
+            {
+                Value *nameStr = m_builder.CreateGlobalStringPtr(s_currentCompilingFuncName.empty() ? "<return>" : s_currentCompilingFuncName);
+                Value *typeStr = m_builder.CreateGlobalStringPtr(m_currentReturnType);
+                m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, nullVal});
+            }
+            m_builder.CreateCall(getRtFunc("rt_pop_call_depth"), {workerFunc->getArg(0)});
             m_builder.CreateCall(getRtFunc("rt_write_fast_ret"), {m_currentRetPtr, nullVal});
             m_builder.CreateRet(ConstantFP::get(m_doubleTy, 0.0));
         }
@@ -5624,6 +7220,16 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
         m_declaredLocals.clear();
         s_currentFuncParamNames.clear();
         m_varClassTypes.clear();
+    m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+    m_localCompactInsts.clear();
+    m_arrayElemClass.clear();
+    m_tlsArenaSlot = nullptr;
+        m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+        m_localCompactInsts.clear();
+        m_arrayElemClass.clear();
+        m_tlsArenaSlot = nullptr;
         m_currentClassDef = nullptr;
         m_varFieldAllocas.clear();
         m_lastNewFieldAllocas.clear();
@@ -5650,7 +7256,13 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
                 // Store double arg into alloca — mem2reg will promote to register.
                 // Using alloca so tail-recursion path (CreateStore) works correctly.
                 AllocaInst *nativeAlloc = CreateEntryBlockAlloca(m_doubleTy, nullptr, pName + "_native");
-                m_builder.CreateStore(nativeWorkerFunc->getArg(i), nativeAlloc);
+                Value *paramVal = nativeWorkerFunc->getArg(i);
+                if (isIntDeclaredType(pType))
+                {
+                    Value *i64Val = m_builder.CreateFPToSI(paramVal, m_builder.getInt64Ty(), "param_trunc");
+                    paramVal = m_builder.CreateSIToFP(i64Val, m_doubleTy, "param_i2d");
+                }
+                m_builder.CreateStore(paramVal, nativeAlloc);
                 m_nativeDoubleLocals[pName] = nativeAlloc;
             }
         }
@@ -5681,8 +7293,13 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
                 Value *fastBuf = m_builder.CreateLoad(m_ptrTy, container, cName + "_fn_buf");
                 Value *fastLenPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, 8, cName + "_fn_lenPtr");
                 Value *fastLen = m_builder.CreateLoad(m_builder.getInt64Ty(), fastLenPtr, cName + "_fn_len");
-                Value *hasBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_fn_has_buf");
-                m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, "", nullptr, false};
+                Value *nonNullBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_fn_nn_buf");
+                Value *natFlagPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, (uint32_t)offsetof(TzdValue, isNativeDoubleArr), cName + "_fn_nat_p");
+                Value *natFlag = m_builder.CreateLoad(m_builder.getInt8Ty(), natFlagPtr, cName + "_fn_nat");
+                Value *isNatDbl = m_builder.CreateICmpNE(natFlag, m_builder.getInt8(0), cName + "_fn_isnat");
+                Value *hasBuf = m_builder.CreateAnd(nonNullBuf, isNatDbl, cName + "_fn_has_buf");
+                Value *hasInstBuf = m_builder.CreateAnd(nonNullBuf, m_builder.CreateNot(isNatDbl), cName + "_fn_has_inst");
+                m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, hasInstBuf, "", nullptr, false};
             }
         }
 
@@ -5694,6 +7311,15 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
 
         if (!m_builder.GetInsertBlock()->getTerminator())
         {
+            if (!m_currentReturnType.empty() && m_currentReturnType != "void" &&
+                m_currentReturnType != "var" && m_currentReturnType != "auto" &&
+                m_currentReturnType != "any" && m_currentReturnType != "object")
+            {
+                Value *nullVal = m_builder.CreateCall(getRtFunc("rt_create_null"));
+                Value *nameStr = m_builder.CreateGlobalStringPtr(s_currentCompilingFuncName.empty() ? "<return>" : s_currentCompilingFuncName);
+                Value *typeStr = m_builder.CreateGlobalStringPtr(m_currentReturnType);
+                m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, nullVal});
+            }
             m_builder.CreateRet(ConstantFP::get(m_doubleTy, 0.0));
         }
         s_compilingNativeWorker = false;
@@ -5708,6 +7334,7 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block, TzdLa
     s_currentFunctionBlock = nullptr;
     s_currentFunctionParams.clear();
     s_currentCompilingFuncName = savedCompilingFunc;
+    m_currentReturnType = savedRetType;
 }
 
 // Overload for bytecode JIT bridge: takes param names as a vector<string>
@@ -5745,6 +7372,8 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block,
     workerFunc->addFnAttr(llvm::Attribute::NoInline);
     s_currentWorkerFunc = workerFunc;
 
+    std::string savedRetType = m_currentReturnType;
+    m_currentReturnType = explicitReturnType;
     bool returnsDouble = !explicitReturnType.empty()
                              ? isExplicitNumericType(explicitReturnType)
                              : isBlockReturningDouble(block);
@@ -5762,7 +7391,24 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block,
             break;
         }
     }
-    if (argCount > 0 && !hasNonNumericParam && returnsDouble)
+    bool hasArrOrNewInArr = false;
+    {
+        std::function<void(antlr4::tree::ParseTree *)> scanArr = [&](antlr4::tree::ParseTree *node)
+        {
+            if (!node || hasArrOrNewInArr)
+                return;
+            if (dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(node))
+            {
+                hasArrOrNewInArr = true;
+                return;
+            }
+            for (size_t i = 0; i < node->children.size(); ++i)
+                scanArr(node->children[i]);
+        };
+        scanArr(block);
+    }
+
+    if (argCount > 0 && !hasNonNumericParam && returnsDouble && !hasArrOrNewInArr)
     {
         std::vector<Type *> nativeWorkerArgs;
         for (int i = 0; i < argCount; ++i)
@@ -5776,11 +7422,10 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block,
             m_module.get());
         nativeWorkerFunc->addFnAttr(llvm::Attribute::InlineHint);
         nativeWorkerFunc->setCallingConv(llvm::CallingConv::Fast);
-        if (isTreePureNumeric(block, baseInternal))
+        if (isPureNumericFunction(paramNames, block, baseInternal))
         {
             nativeWorkerFunc->setDoesNotAccessMemory();
             nativeWorkerFunc->setDoesNotThrow();
-            nativeWorkerFunc->addFnAttr(llvm::Attribute::WillReturn);
         }
     }
 
@@ -5852,6 +7497,16 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block,
         m_declaredLocals.clear();
         s_currentFuncParamNames.clear();
         m_varClassTypes.clear();
+    m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+    m_localCompactInsts.clear();
+    m_arrayElemClass.clear();
+    m_tlsArenaSlot = nullptr;
+        m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+        m_localCompactInsts.clear();
+        m_arrayElemClass.clear();
+        m_tlsArenaSlot = nullptr;
         m_varDeclaredTypes.clear();
         m_currentClassDef = nullptr;
 
@@ -5912,6 +7567,16 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block,
         m_declaredLocals.clear();
         s_currentFuncParamNames.clear();
         m_varClassTypes.clear();
+    m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+    m_localCompactInsts.clear();
+    m_arrayElemClass.clear();
+    m_tlsArenaSlot = nullptr;
+        m_localInstancePtrs.clear();
+    m_localArrayElems.clear();
+        m_localCompactInsts.clear();
+        m_arrayElemClass.clear();
+        m_tlsArenaSlot = nullptr;
         m_currentClassDef = nullptr;
 
         m_currentRetPtr = ConstantPointerNull::get(cast<PointerType>(m_ptrTy));
@@ -5941,6 +7606,15 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block,
 
         if (!m_builder.GetInsertBlock()->getTerminator())
         {
+            if (!m_currentReturnType.empty() && m_currentReturnType != "void" &&
+                m_currentReturnType != "var" && m_currentReturnType != "auto" &&
+                m_currentReturnType != "any" && m_currentReturnType != "object")
+            {
+                Value *nullVal = m_builder.CreateCall(getRtFunc("rt_create_null"));
+                Value *nameStr = m_builder.CreateGlobalStringPtr(s_currentCompilingFuncName.empty() ? "<return>" : s_currentCompilingFuncName);
+                Value *typeStr = m_builder.CreateGlobalStringPtr(m_currentReturnType);
+                m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, nullVal});
+            }
             m_builder.CreateRet(ConstantFP::get(m_doubleTy, 0.0));
         }
         s_compilingNativeWorker = false;
@@ -5955,6 +7629,7 @@ void TzdCompiler::compileNamedFunction(TzdLangParser::BlockContext *block,
     s_currentFunctionBlock = nullptr;
     s_currentFunctionParams.clear();
     s_currentCompilingFuncName = savedCompilingFunc;
+    m_currentReturnType = savedRetType;
 }
 
 void TzdJitEngine::executeFunction(const std::string &name, void *interp, void *retVal)
@@ -5979,6 +7654,7 @@ TzdJitEngine::TzdJitEngine()
     InitializeNativeTarget();
     InitializeNativeTargetAsmPrinter();
     InitializeNativeTargetAsmParser();
+    (void)getCpuProfile(); // Analyze CPU topology, ISA, cache lines, and VA width at startup
     auto JTMB = llvm::orc::JITTargetMachineBuilder::detectHost();
     if (JTMB)
     {
@@ -6025,7 +7701,7 @@ void TzdJitEngine::initLLJIT() {}
 
 void TzdCompiler::setupExternalFunctions()
 {
-    auto addFunc = [&](std::string name, std::vector<Type *> args, Type *ret = nullptr)
+    auto addFunc = [&](std::string name, std::vector<Type *> args, Type *ret = nullptr, bool noUnwindWillReturn = false)
     {
         Function *existing = m_module->getFunction(name);
         if (existing)
@@ -6036,34 +7712,47 @@ void TzdCompiler::setupExternalFunctions()
             name,
             m_module.get());
 
-        F->addFnAttr(llvm::Attribute::NoUnwind);
-        F->addFnAttr(llvm::Attribute::WillReturn);
+        if (noUnwindWillReturn)
+        {
+            F->addFnAttr(llvm::Attribute::NoUnwind);
+            F->addFnAttr(llvm::Attribute::WillReturn);
+        }
 
         return F;
     };
 
-    addFunc("rt_create_num", {m_doubleTy});
-    addFunc("rt_create_str", {m_ptrTy});
-    addFunc("rt_to_string_num", {m_doubleTy}, m_ptrTy);
-    addFunc("rt_create_bigint", {m_ptrTy}, m_ptrTy);
-    addFunc("rt_create_bool", {m_boolTy});
-    addFunc("rt_create_null", {});
+    // Pure value/layout/metadata helpers (provably never longjmp, throw, or execute user code)
+    addFunc("rt_create_num", {m_doubleTy}, nullptr, true);
+    addFunc("rt_create_str", {m_ptrTy}, nullptr, true);
+    addFunc("rt_init_str_slot", {m_ptrTy, m_ptrTy}, m_builder.getVoidTy(), true);
+    addFunc("rt_init_selector_slot", {m_ptrTy, m_ptrTy}, m_builder.getVoidTy(), true);
+    addFunc("rt_to_string_num", {m_doubleTy}, m_ptrTy, true);
+    addFunc("rt_create_bigint", {m_ptrTy}, m_ptrTy, true);
+    addFunc("rt_create_bool", {m_boolTy}, nullptr, true);
+    addFunc("rt_create_null", {}, nullptr, true);
     addFunc("rt_create_inst", {m_ptrTy});
     addFunc("rt_create_inst_args", {m_ptrTy, m_int32Ty, m_ptrTy});
+    addFunc("rt_create_inst_args_ic", {m_ptrTy, m_int32Ty, m_ptrTy, m_ptrTy});
     addFunc("rt_create_inst_sroa", {m_ptrTy, m_int32Ty, m_ptrTy});
+    addFunc("rt_tzd_arena_alloc_compact", {m_ptrTy, m_int32Ty, m_ptrTy, m_int32Ty}, nullptr, true);
+    addFunc("rt_tzd_get_class_def", {m_ptrTy, m_ptrTy}, nullptr, true);
+    addFunc("rt_tzd_ensure_soa", {m_ptrTy, m_int32Ty, m_builder.getInt64Ty()}, nullptr, true);
+    addFunc("rt_tzd_mark_soa_dirty", {m_ptrTy, m_builder.getInt64Ty()}, m_voidTy, true);
+    addFunc("rt_tzd_get_tls_arena", {}, m_ptrTy, true);
     addFunc("rt_create_inst_2d", {m_ptrTy, m_doubleTy, m_doubleTy});
-    addFunc("rt_tzd_get_field_d", {m_ptrTy, m_int32Ty}, m_doubleTy);
-    addFunc("rt_tzd_get_field_i64", {m_ptrTy, m_int32Ty}, m_builder.getInt64Ty());
-    addFunc("rt_tzd_get_field_val", {m_ptrTy, m_int32Ty}, m_ptrTy);
-    addFunc("rt_tzd_set_field_d", {m_ptrTy, m_int32Ty, m_doubleTy}, m_voidTy);
-    addFunc("rt_tzd_set_field_i64", {m_ptrTy, m_int32Ty, m_builder.getInt64Ty()}, m_voidTy);
-    addFunc("rt_tzd_set_field_val", {m_ptrTy, m_int32Ty, m_ptrTy}, m_voidTy);
+    addFunc("rt_tzd_get_field_d", {m_ptrTy, m_int32Ty}, m_doubleTy, true);
+    addFunc("rt_tzd_get_field_i64", {m_ptrTy, m_int32Ty}, m_builder.getInt64Ty(), true);
+    addFunc("rt_tzd_get_field_val", {m_ptrTy, m_int32Ty}, m_ptrTy, true);
+    addFunc("rt_tzd_set_field_d", {m_ptrTy, m_int32Ty, m_doubleTy}, m_voidTy, true);
+    addFunc("rt_tzd_set_field_i64", {m_ptrTy, m_int32Ty, m_builder.getInt64Ty()}, m_voidTy, true);
+    addFunc("rt_tzd_set_field_val", {m_ptrTy, m_int32Ty, m_ptrTy}, m_voidTy, true);
     addFunc("rt_tzd_check_var_type", {m_ptrTy, m_ptrTy, m_ptrTy}, m_builder.getInt1Ty());
-    addFunc("rt_create_native_val", {m_ptrTy, m_ptrTy});
+    addFunc("rt_create_native_val", {m_ptrTy, m_ptrTy}, nullptr, true);
 
     addFunc("rt_resolve_var", {m_ptrTy});
     addFunc("rt_store_var", {m_ptrTy, m_ptrTy}, m_voidTy);
-    addFunc("rt_get_arg", {Type::getInt32Ty(m_context)});
+    addFunc("rt_get_arg", {Type::getInt32Ty(m_context)}, nullptr, true);
+    addFunc("rt_get_param", {Type::getInt32Ty(m_context)}, nullptr, true);
     addFunc("rt_op_add", {m_ptrTy, m_ptrTy});
     addFunc("rt_str_concat", {m_ptrTy, m_ptrTy});
     addFunc("rt_str_concat_num_str", {m_doubleTy, m_ptrTy});
@@ -6094,6 +7783,8 @@ void TzdCompiler::setupExternalFunctions()
     addFunc("rt_op_le", {m_ptrTy, m_ptrTy});
     addFunc("rt_op_eq", {m_ptrTy, m_ptrTy});
     addFunc("rt_op_ne", {m_ptrTy, m_ptrTy});
+    addFunc("rt_op_eq_i1", {m_ptrTy, m_ptrTy}, m_boolTy);
+    addFunc("rt_op_ne_i1", {m_ptrTy, m_ptrTy}, m_boolTy);
 
     addFunc("rt_to_bool", {m_ptrTy}, m_boolTy);
     addFunc("rt_cast", {m_ptrTy, m_ptrTy});
@@ -6113,21 +7804,17 @@ void TzdCompiler::setupExternalFunctions()
     addFunc("rt_tzd_get_member", {m_ptrTy, m_int32Ty, m_ptrTy});
     addFunc("rt_tzd_store_member", {m_ptrTy, m_int32Ty, m_ptrTy, m_ptrTy}, m_voidTy);
     addFunc("rt_tzd_call_method", {m_ptrTy, m_int32Ty, m_ptrTy, m_int32Ty, m_ptrTy});
+    addFunc("rt_tzd_call_method_ic", {m_ptrTy, m_int32Ty, m_ptrTy, m_int32Ty, m_ptrTy, m_ptrTy});
     addFunc("rt_gpu_launch", {m_ptrTy, m_doubleTy, m_doubleTy, m_int32Ty, m_ptrTy});
-    // F1: readonly on get_member enables LLVM CSE/LICM to eliminate
-    // redundant field reads in loops (same obj+selector = same result)
-    // Note: ReadOnly attr not supported on functions in this LLVM version;
-    // the AlwaysInlinerPass + mem2reg + EarlyCSE still optimize effectively.
-    // F3: help LLVM optimize method calls
-    m_module->getFunction("rt_tzd_call_method")->addFnAttr(llvm::Attribute::NoCallback);
-    m_module->getFunction("rt_tzd_call_method")->addFnAttr(llvm::Attribute::WillReturn);
     // F2: lightweight field store via cached pointer (split from store_member)
     addFunc("rt_store_field_ptr", {m_ptrTy, m_ptrTy}, m_voidTy);
 
     addFunc("rt_tzd_get_member_ic", {m_ptrTy, m_int32Ty, m_ptrTy, m_ptrTy});
+    addFunc("rt_tzd_set_member_ic", {m_ptrTy, m_int32Ty, m_ptrTy, m_ptrTy, m_ptrTy}, m_voidTy);
     addFunc("rt_cast", {m_ptrTy, m_ptrTy});
     addFunc("rt_type_check", {m_ptrTy, m_ptrTy}, m_boolTy);
     addFunc("rt_get_var_ptr", {m_ptrTy, m_int32Ty, m_int32Ty});
+    addFunc("rt_get_var_ptr_cached", {m_ptrTy, m_int32Ty, m_int32Ty, m_ptrTy});
     addFunc("rt_get_fast_buf", {m_ptrTy}, m_ptrTy);
     addFunc("rt_get_fast_len", {m_ptrTy}, m_doubleTy);
     addFunc("rt_print_newline", {}, m_voidTy);
@@ -6168,6 +7855,7 @@ void TzdCompiler::setupExternalFunctions()
     addFunc("rt_check_recursion", {m_ptrTy}, m_boolTy);
     addFunc("rt_pop_call_depth", {m_ptrTy}, m_voidTy);
     addFunc("rt_get_class_def", {m_ptrTy}, m_ptrTy);
+    addFunc("rt_get_class_def_raw", {m_ptrTy}, m_ptrTy);
 
     addFunc("rt_alloc_jmp_buf", {}, m_ptrTy);
     addFunc("rt_free_jmp_buf", {m_ptrTy}, m_voidTy);
@@ -6200,7 +7888,14 @@ void TzdCompiler::setupExternalFunctions()
     addFunc("rt_create_lambda_value", {m_ptrTy});
     Function::Create(
         FunctionType::get(m_ptrTy, {m_ptrTy, Type::getInt32Ty(m_context)}, true),
+        Function::ExternalLinkage, "rt_create_lambda_value_caps", m_module.get());
+    Function::Create(
+        FunctionType::get(m_ptrTy, {m_ptrTy, Type::getInt32Ty(m_context)}, true),
         Function::ExternalLinkage, "rt_call_super", m_module.get());
+
+    Function::Create(
+        FunctionType::get(m_ptrTy, {m_ptrTy, m_ptrTy, Type::getInt32Ty(m_context)}, true),
+        Function::ExternalLinkage, "rt_call_super_cls", m_module.get());
 
     Function::Create(
         FunctionType::get(m_ptrTy, {m_ptrTy, Type::getInt32Ty(m_context)}, true),
@@ -6242,7 +7937,7 @@ void TzdJitEngine::registerWorkerForSymbol(const std::string &internalName)
     }
 }
 
-void TzdJitEngine::addModule(ThreadSafeModule TSM)
+void TzdJitEngine::addModule(ThreadSafeModule TSM, std::vector<uint8_t>* outObjBytes)
 {
     if (!m_lljit)
     {
@@ -6421,6 +8116,12 @@ void TzdJitEngine::addModule(ThreadSafeModule TSM)
                 F.print(rso);
                 info.irDump = rso.str();
                 info.llvmIR = rso.str();
+                if (std::getenv("TZD_DUMP_IR") && (info.name == "main" || info.name == "runNBody"))
+                {
+                    std::ofstream ofs("nbody_ir.txt", std::ios::app);
+                    ofs << "\n; ==========================================\n; Function: " << sym << "\n; ==========================================\n";
+                    ofs << info.llvmIR << "\n";
+                }
                 if (info.name == "countPrimes" || info.internalName.find("countPrimes") != std::string::npos)
                 {
                     std::ofstream ofs("primes_ir.txt", std::ios::app);
@@ -6445,6 +8146,11 @@ void TzdJitEngine::addModule(ThreadSafeModule TSM)
         }
 
         objBuffer = std::move(*result);
+        if (outObjBytes && objBuffer)
+        {
+            const uint8_t* ptr = reinterpret_cast<const uint8_t*>(objBuffer->getBufferStart());
+            outObjBytes->assign(ptr, ptr + objBuffer->getBufferSize());
+        }
     }
     // Lock released here
 
@@ -6484,6 +8190,21 @@ void TzdJitEngine::addModule(ThreadSafeModule TSM)
     if (!s_leakedModules)
         s_leakedModules = new std::vector<ThreadSafeModule>();
     s_leakedModules->push_back(std::move(TSM));
+}
+
+bool TzdJitEngine::addCachedObjectFile(const void* data, size_t size)
+{
+    if (!m_lljit || !data || size == 0)
+        return false;
+    auto buf = MemoryBuffer::getMemBufferCopy(
+        StringRef(static_cast<const char*>(data), size), "cached_jit.o");
+    if (auto Err = m_lljit->addObjectFile(std::move(buf)))
+    {
+        errs() << "addCachedObjectFile failed: " << toString(std::move(Err)) << "\n";
+        consumeError(std::move(Err));
+        return false;
+    }
+    return true;
 }
 
 LLVMContext &TzdJitEngine::getContext()
@@ -6526,6 +8247,8 @@ void TzdJitEngine::registerRuntimeSymbols()
 
     bind("rt_create_num", (void *)&rt_create_num);
     bind("rt_create_str", (void *)&rt_create_str);
+    bind("rt_init_str_slot", (void *)&rt_init_str_slot);
+    bind("rt_init_selector_slot", (void *)&rt_init_selector_slot);
     bind("rt_to_string_num", (void *)&rt_to_string_num);
     bind("rt_create_bigint", (void *)&rt_create_bigint);
     bind("rt_create_bool", (void *)&rt_create_bool);
@@ -6541,7 +8264,13 @@ void TzdJitEngine::registerRuntimeSymbols()
     bind("rt_to_bool", (void *)&rt_to_bool);
     bind("rt_create_inst", (void *)&rt_create_inst);
     bind("rt_create_inst_args", (void *)&rt_create_inst_args);
+    bind("rt_create_inst_args_ic", (void *)&rt_create_inst_args_ic);
     bind("rt_create_inst_sroa", (void *)&rt_create_inst_sroa);
+    bind("rt_tzd_arena_alloc_compact", (void *)&rt_tzd_arena_alloc_compact);
+    bind("rt_tzd_get_class_def", (void *)&rt_tzd_get_class_def);
+    bind("rt_tzd_ensure_soa", (void *)&rt_tzd_ensure_soa);
+    bind("rt_tzd_mark_soa_dirty", (void *)&rt_tzd_mark_soa_dirty);
+    bind("rt_tzd_get_tls_arena", (void *)&rt_tzd_get_tls_arena);
     bind("rt_create_inst_2d", (void *)&rt_create_inst_2d);
     bind("rt_tzd_get_field_d", (void *)&rt_tzd_get_field_d);
     bind("rt_tzd_get_field_i64", (void *)&rt_tzd_get_field_i64);
@@ -6577,6 +8306,8 @@ void TzdJitEngine::registerRuntimeSymbols()
     bind("rt_op_le", (void *)&rt_op_le);
     bind("rt_op_eq", (void *)&rt_op_eq);
     bind("rt_op_ne", (void *)&rt_op_ne);
+    bind("rt_op_eq_i1", (void *)&rt_op_eq_i1);
+    bind("rt_op_ne_i1", (void *)&rt_op_ne_i1);
     bind("rt_array_push", (void *)&rt_array_push);
     bind("rt_get_index", (void *)&rt_get_index);
     bind("rt_create_array", (void *)&rt_create_array);
@@ -6586,6 +8317,7 @@ void TzdJitEngine::registerRuntimeSymbols()
     bind("rt_store_var", (void *)&rt_store_var);
     bind("rt_resolve_var", (void *)&rt_resolve_var);
     bind("rt_get_arg", (void *)&rt_get_arg);
+    bind("rt_get_param", (void *)&rt_get_param);
     bind("rt_get_fast_buf", (void *)&rt_get_fast_buf);
     bind("rt_get_fast_len", (void *)&rt_get_fast_len);
     bind("rt_set_last_ret", (void *)&rt_set_last_ret);
@@ -6593,12 +8325,15 @@ void TzdJitEngine::registerRuntimeSymbols()
     bind("rt_store_member", (void *)&rt_store_member);
     bind("rt_tzd_store_member", (void *)&rt_tzd_store_member);
     bind("rt_tzd_call_method", (void *)&rt_tzd_call_method);
+    bind("rt_tzd_call_method_ic", (void *)&rt_tzd_call_method_ic);
     bind("rt_gpu_launch", (void *)&rt_gpu_launch);
     bind("rt_store_field_ptr", (void *)&rt_store_field_ptr);
     bind("rt_cast", (void *)&rt_cast);
     bind("rt_type_check", (void *)&rt_type_check);
     bind("rt_call_super", (void *)&rt_call_super);
+    bind("rt_call_super_cls", (void *)&rt_call_super_cls);
     bind("rt_get_var_ptr", (void *)&rt_get_var_ptr);
+    bind("rt_get_var_ptr_cached", (void *)&rt_get_var_ptr_cached);
     bind("rt_print_newline", (void *)&rt_print_newline);
     bind("rt_to_double_fast", (void *)&rt_to_double_fast);
     bind("rt_stabilize_value", (void *)&rt_stabilize_value);
@@ -6631,7 +8366,9 @@ void TzdJitEngine::registerRuntimeSymbols()
     bind("rt_check_recursion", (void *)&rt_check_recursion);
     bind("rt_pop_call_depth", (void *)&rt_pop_call_depth);
     bind("rt_get_class_def", (void *)&rt_get_class_def);
+    bind("rt_get_class_def_raw", (void *)&rt_get_class_def_raw);
     bind("rt_tzd_get_member_ic", (void *)&rt_tzd_get_member_ic);
+    bind("rt_tzd_set_member_ic", (void *)&rt_tzd_set_member_ic);
 
     // ======= 修复 try/catch 机制的新绑定 =======
     bind("rt_alloc_jmp_buf", (void *)&rt_alloc_jmp_buf);
@@ -6678,6 +8415,7 @@ void TzdJitEngine::registerRuntimeSymbols()
     bind("rt_get_call_stack_depth", (void *)&rt_get_call_stack_depth);
     bind("rt_restore_call_stack_depth", (void *)&rt_restore_call_stack_depth);
     bind("rt_create_lambda_value", (void *)&rt_create_lambda_value);
+    bind("rt_create_lambda_value_caps", (void *)&rt_create_lambda_value_caps);
 
     cantFail(m_lljit->getMainJITDylib().define(absoluteSymbols(symbols)));
 }
@@ -6688,11 +8426,14 @@ TzdCompiler::TzdCompiler(TzdJitEngine &jit, const std::string &modName)
       m_context(*m_tsc.getContext()),
       m_builder(m_context)
 {
-    llvm::FastMathFlags fmf;
-    fmf.setAllowReassoc();
-    fmf.setNoSignedZeros();
-    fmf.setAllowContract();
-    m_builder.setFastMathFlags(fmf);
+    if (TzdJitEngine::getConfig().enableFastMath)
+    {
+        llvm::FastMathFlags fmf;
+        fmf.setAllowReassoc();
+        fmf.setNoSignedZeros();
+        fmf.setAllowContract();
+        m_builder.setFastMathFlags(fmf);
+    }
 
     s_currentFuncParamNames.clear();
     s_tailRecurseBB = nullptr;
@@ -6762,6 +8503,44 @@ llvm::orc::ThreadSafeModule TzdCompiler::extractThreadSafeModule()
         return llvm::orc::ThreadSafeModule(nullptr, m_tsc);
     }
 
+    if (!m_relocStringsOrder.empty() || !m_relocSelectorsOrder.empty())
+    {
+        static std::atomic<uint64_t> s_initSeq{0};
+        uint64_t uid = ((uint64_t)GetCurrentProcessId() << 32) ^
+                       ((uint64_t)GetTickCount64() * 1099511628211ULL) ^
+                       (s_initSeq.fetch_add(1, std::memory_order_relaxed) * 14695981039346656037ULL);
+        char hexUid[32];
+        std::snprintf(hexUid, sizeof(hexUid), "%016llx", (unsigned long long)uid);
+        m_initSymbolName = std::string("__tzd_jit_init_") + hexUid;
+        FunctionType *initFT = FunctionType::get(m_builder.getVoidTy(), false);
+        Function *initFn = Function::Create(initFT, Function::ExternalLinkage, m_initSymbolName, m_module.get());
+        BasicBlock *entryBB = BasicBlock::Create(m_context, "entry", initFn);
+        m_builder.SetInsertPoint(entryBB);
+        for (const std::string &str : m_relocStringsOrder)
+        {
+            auto it = m_relocStringSlots.find(str);
+            if (it != m_relocStringSlots.end() && it->second)
+            {
+                Value *strPtr = m_builder.CreateGlobalStringPtr(str);
+                m_builder.CreateCall(getRtFunc("rt_init_str_slot"), {it->second, strPtr});
+            }
+        }
+        for (const std::string &selName : m_relocSelectorsOrder)
+        {
+            auto it = m_relocSelectorSlots.find(selName);
+            if (it != m_relocSelectorSlots.end() && it->second)
+            {
+                Value *selPtr = m_builder.CreateGlobalStringPtr(selName);
+                m_builder.CreateCall(getRtFunc("rt_init_selector_slot"), {it->second, selPtr});
+            }
+        }
+        m_builder.CreateRetVoid();
+    }
+    else
+    {
+        m_initSymbolName.clear();
+    }
+
     // 1. Clean up dead code blocks
     for (auto &F : *m_module)
     {
@@ -6776,6 +8555,10 @@ llvm::orc::ThreadSafeModule TzdCompiler::extractThreadSafeModule()
                 llvm::BasicBlock &BB = *it++;
                 if (&BB != &F.getEntryBlock() && llvm::pred_empty(&BB))
                 {
+                    for (llvm::BasicBlock *Succ : llvm::successors(&BB))
+                    {
+                        Succ->removePredecessor(&BB, true);
+                    }
                     BB.dropAllReferences();
                     BB.eraseFromParent();
                     changed = true;
@@ -6804,6 +8587,7 @@ llvm::orc::ThreadSafeModule TzdCompiler::extractThreadSafeModule()
 
     m_builder.ClearInsertionPoint();
     m_namedValues.clear();
+    m_globalSlotCaches.clear();
     m_nativeDoubleLocals.clear();
     m_currentRetPtr = nullptr;
     s_currentWorkerFunc = nullptr;
@@ -6881,6 +8665,10 @@ std::unique_ptr<llvm::Module> TzdCompiler::getModule()
                 llvm::BasicBlock &BB = *it++;
                 if (&BB != &F.getEntryBlock() && llvm::pred_empty(&BB))
                 {
+                    for (llvm::BasicBlock *Succ : llvm::successors(&BB))
+                    {
+                        Succ->removePredecessor(&BB, true);
+                    }
                     BB.dropAllReferences();
                     BB.eraseFromParent();
                     changed = true;
@@ -6984,6 +8772,119 @@ std::any TzdCompiler::visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext
     return std::any();
 }
 
+static bool canEliminateLocalNewAlloc(antlr4::tree::ParseTree *scopeBlock, const std::string &varName)
+{
+    if (!scopeBlock || varName.empty())
+        return false;
+    bool escaped = false;
+    std::function<void(antlr4::tree::ParseTree *)> scan = [&](antlr4::tree::ParseTree *node)
+    {
+        if (!node || escaped)
+            return;
+        if (auto idCtx = dynamic_cast<TzdLangParser::IdExprContext *>(node))
+        {
+            if (idCtx->getText() == varName)
+            {
+                auto *p = idCtx->parent;
+                // Safe: `v.field` where MemberAccessExpr is NOT the callee of a CallExpr (i.e. not `v.method()`)
+                if (auto *mem = dynamic_cast<TzdLangParser::MemberAccessExprContext *>(p))
+                {
+                    if (mem->atom() == idCtx && !dynamic_cast<TzdLangParser::CallExprContext *>(mem->parent))
+                        return;
+                }
+                // Safe: `v = new ...`
+                if (auto *atomExpr = dynamic_cast<TzdLangParser::AtomExprContext *>(p))
+                {
+                    if (auto *assign = dynamic_cast<TzdLangParser::AssignmentExprContext *>(atomExpr->parent))
+                    {
+                        if (assign->expression(0) == atomExpr && assign->ASSIGN())
+                        {
+                            // Check if RHS is NewExpr (possibly wrapped in AtomExpr)
+                            auto *rhs = assign->expression(1);
+                            if (dynamic_cast<TzdLangParser::NewExprContext *>(rhs))
+                                return;
+                            if (auto *rhsAtom = dynamic_cast<TzdLangParser::AtomExprContext *>(rhs))
+                            {
+                                if (dynamic_cast<TzdLangParser::NewExprContext *>(rhsAtom->atom()))
+                                    return;
+                            }
+                        }
+                    }
+                }
+                escaped = true;
+                return;
+            }
+        }
+        // Any nested function/lambda capture marks variable as escaping
+        if (dynamic_cast<TzdLangParser::FunctionDeclarationContext *>(node) ||
+            dynamic_cast<TzdLangParser::LambdaExprContext *>(node))
+        {
+            escaped = true;
+            return;
+        }
+        for (size_t i = 0; i < node->children.size(); ++i)
+        {
+            scan(node->children[i]);
+            if (escaped)
+                return;
+        }
+    };
+    scan(scopeBlock);
+    return !escaped;
+}
+
+static bool isClassAllNumericFields(const std::string &className)
+{
+    if (className.empty() || className == "__MIXED__")
+        return false;
+    TzdClassDef *def = TzdOopManager::getClass(className);
+    if (!def || def->fields.empty())
+        return false;
+    for (const auto &[fName, fld] : def->fields)
+    {
+        if (fld.type != "float" && fld.type != "double" && fld.type != "int" &&
+            fld.type != "long" && fld.type != "i64" && fld.type != "i32" &&
+            fld.type != "short" && fld.type != "byte")
+            return false;
+    }
+    return true;
+}
+
+static bool canEliminateLocalTzdValueWrap(antlr4::tree::ParseTree *scopeBlock, const std::string &varName)
+{
+    if (!scopeBlock || varName.empty())
+        return false;
+    bool escaped = false;
+    std::function<void(antlr4::tree::ParseTree *)> scan = [&](antlr4::tree::ParseTree *node)
+    {
+        if (!node || escaped)
+            return;
+        if (auto idCtx = dynamic_cast<TzdLangParser::IdExprContext *>(node))
+        {
+            if (idCtx->getText() == varName)
+            {
+                auto *p = idCtx->parent;
+                if (auto *mem = dynamic_cast<TzdLangParser::MemberAccessExprContext *>(p))
+                {
+                    if (mem->atom() == idCtx && !dynamic_cast<TzdLangParser::CallExprContext *>(mem->parent))
+                        return;
+                }
+                if (auto *vDecl = dynamic_cast<TzdLangParser::VariableDeclarationContext *>(p))
+                {
+                    if (vDecl->IDENTIFIER() && vDecl->IDENTIFIER()->getText() == varName)
+                        return;
+                }
+                escaped = true;
+                return;
+            }
+        }
+        for (size_t i = 0; i < node->children.size(); ++i)
+            scan(node->children[i]);
+    };
+    scan(scopeBlock);
+    return !escaped;
+}
+
 std::any TzdCompiler::visitVariableDeclaration(TzdLangParser::VariableDeclarationContext *decl)
 {
     std::string name = decl->IDENTIFIER()->getText();
@@ -7001,7 +8902,7 @@ std::any TzdCompiler::visitVariableDeclaration(TzdLangParser::VariableDeclaratio
     }
     if (decl->expression())
     {
-        std::string newClass = deduceExprClassName(decl->expression(), m_varClassTypes, m_currentClassDef);
+        std::string newClass = deduceExprClassName(decl->expression(), m_varClassTypes, m_currentClassDef, &m_arrayElemClass);
         if (newClass.empty() && decl->typeType())
         {
             newClass = decl->typeType()->getText();
@@ -7009,6 +8910,35 @@ std::any TzdCompiler::visitVariableDeclaration(TzdLangParser::VariableDeclaratio
         if (!newClass.empty())
         {
             m_varClassTypes[name] = newClass;
+        }
+        TzdLangParser::ArrayLiteralExprContext *arrLit = dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(decl->expression());
+        if (!arrLit)
+        {
+            if (auto *ae = dynamic_cast<TzdLangParser::AtomExprContext *>(decl->expression()))
+                arrLit = dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(ae->atom());
+        }
+        if (arrLit && arrLit->exprList() && !arrLit->exprList()->expression().empty())
+        {
+            std::string commonElemCls;
+            bool ok = true;
+            for (auto *elemExpr : arrLit->exprList()->expression())
+            {
+                std::string ec = deduceExprClassName(elemExpr, m_varClassTypes, m_currentClassDef, &m_arrayElemClass);
+                if (ec.empty())
+                {
+                    ok = false;
+                    break;
+                }
+                if (commonElemCls.empty())
+                    commonElemCls = ec;
+                else if (commonElemCls != ec)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && !commonElemCls.empty())
+                m_arrayElemClass[name] = commonElemCls;
         }
     }
     else if (decl->typeType())
@@ -7021,9 +8951,116 @@ std::any TzdCompiler::visitVariableDeclaration(TzdLangParser::VariableDeclaratio
     }
 
     Value *initVal = nullptr;
+    Value *compactInstFromRhs = nullptr;
+    bool suppressedAlloc = false;
     if (decl->expression())
     {
+        TzdLangParser::IndexExprContext *idxInit = dynamic_cast<TzdLangParser::IndexExprContext *>(decl->expression());
+        if (!idxInit)
+        {
+            if (auto *ae = dynamic_cast<TzdLangParser::AtomExprContext *>(decl->expression()))
+                idxInit = dynamic_cast<TzdLangParser::IndexExprContext *>(ae->atom());
+        }
+        if (idxInit && idxInit->expression(0) && idxInit->expression(1) && s_currentFunctionBlock &&
+            !s_compilingNativeWorker && m_namedValues.count(name) == 0 &&
+            (declaredType.empty() || declaredType == "var" || declaredType == "any" || declaredType == "auto") &&
+            canEliminateLocalTzdValueWrap(s_currentFunctionBlock, name))
+        {
+            std::string cName = idxInit->expression(0)->getText();
+            auto elemIt = m_arrayElemClass.find(cName);
+            if (elemIt != m_arrayElemClass.end() && isClassAllNumericFields(elemIt->second))
+            {
+                Value *container = nullptr;
+                auto hIt = m_hoistedArrays.find(cName);
+                if (hIt != m_hoistedArrays.end())
+                    container = hIt->second.container;
+                else if (m_namedValues.count(cName))
+                    container = m_builder.CreateLoad(m_ptrTy, m_namedValues[cName]);
+                else
+                    container = boxToTzdValue(std::any_cast<Value *>(visit(idxInit->expression(0))));
+
+                Value *idxRaw = std::any_cast<Value *>(visit(idxInit->expression(1)));
+                if (idxRaw && (idxRaw->getType()->isDoubleTy() || idxRaw->getType()->isIntegerTy()))
+                {
+                    std::string idxExprText = idxInit->expression(1)->getText();
+                    Value *idxI64 = nullptr;
+                    auto sIt = m_shadowI64IndVars.find(idxExprText);
+                    if (sIt != m_shadowI64IndVars.end())
+                        idxI64 = m_builder.CreateLoad(m_builder.getInt64Ty(), sIt->second, idxExprText + "_idx_i64");
+                    else if (idxRaw->getType()->isIntegerTy())
+                        idxI64 = idxRaw;
+                    else
+                        idxI64 = m_builder.CreateFPToSI(idxRaw, m_builder.getInt64Ty(), "idx_i64");
+
+                    bool useSoaReadOnly = false;
+                    if (hIt != m_hoistedArrays.end() && hIt->second.inFastLoop && !hIt->second.soaFieldPtrs.empty() &&
+                        (hIt->second.safeIndexVar.empty() || hIt->second.safeIndexVar == idxExprText))
+                    {
+                        m_localArrayElems[name] = {cName, idxI64, elemIt->second};
+                        bool hasWrite = false;
+                        std::function<void(antlr4::tree::ParseTree *)> chkW = [&](antlr4::tree::ParseTree *nd)
+                        {
+                            if (!nd || hasWrite)
+                                return;
+                            if (auto *asg = dynamic_cast<TzdLangParser::AssignmentExprContext *>(nd))
+                            {
+                                if (asg->expression(0))
+                                {
+                                    std::string lhsT = asg->expression(0)->getText();
+                                    if (lhsT.rfind(name + ".", 0) == 0)
+                                    {
+                                        hasWrite = true;
+                                        return;
+                                    }
+                                }
+                            }
+                            for (size_t ci = 0; ci < nd->children.size(); ++ci)
+                                chkW(nd->children[ci]);
+                        };
+                        chkW(s_currentFunctionBlock);
+                        useSoaReadOnly = !hasWrite;
+                    }
+                    if (!useSoaReadOnly)
+                    {
+                        Value *instPtr = emitFastLoadInstFromArray(cName, container, idxI64, idxRaw, idxExprText);
+                        AllocaInst *instAlloca = CreateEntryBlockAlloca(m_ptrTy, nullptr, name + "_inst");
+                        m_builder.CreateStore(instPtr, instAlloca);
+                        m_localInstancePtrs[name] = instAlloca;
+                        m_localCompactInsts.insert(name);
+                    }
+                    m_varClassTypes[name] = elemIt->second;
+                    return std::any();
+                }
+            }
+        }
+
+        bool isNewRhs = (dynamic_cast<TzdLangParser::NewExprContext *>(decl->expression()) != nullptr);
+        if (!isNewRhs)
+        {
+            if (auto *ae = dynamic_cast<TzdLangParser::AtomExprContext *>(decl->expression()))
+                isNewRhs = (dynamic_cast<TzdLangParser::NewExprContext *>(ae->atom()) != nullptr);
+        }
+        Function *curFn = m_builder.GetInsertBlock()->getParent();
+        if (isNewRhs && s_currentFunctionBlock && curFn && curFn->getName() != "main_module_entry" &&
+            (declaredType.empty() || declaredType == "var" || declaredType == "any" || declaredType == "auto") &&
+            canEliminateLocalNewAlloc(s_currentFunctionBlock, name))
+        {
+            suppressedAlloc = true;
+        }
+        bool prevSuppress = s_suppressNextNewAlloc;
+        if (suppressedAlloc)
+            s_suppressNextNewAlloc = true;
+        m_lastCompactInstPtr = nullptr;
         initVal = std::any_cast<Value *>(visit(decl->expression()));
+        bool isDirectNew = (dynamic_cast<TzdLangParser::NewExprContext *>(decl->expression()) != nullptr);
+        if (!isDirectNew)
+        {
+            if (auto *ae = dynamic_cast<TzdLangParser::AtomExprContext *>(decl->expression()))
+                isDirectNew = (dynamic_cast<TzdLangParser::NewExprContext *>(ae->atom()) != nullptr);
+        }
+        compactInstFromRhs = isDirectNew ? m_lastCompactInstPtr : nullptr;
+        m_lastCompactInstPtr = nullptr;
+        s_suppressNextNewAlloc = prevSuppress;
         if (!declaredType.empty() && declaredType != "var" && declaredType != "any" && declaredType != "auto")
         {
             Value *boxedVal = boxToTzdValue(initVal);
@@ -7059,7 +9096,7 @@ std::any TzdCompiler::visitVariableDeclaration(TzdLangParser::VariableDeclaratio
                 if (!cls.empty())
                     m_varClassTypes[name] = cls;
             }
-            if (s_compilingNativeWorker)
+            if (suppressedAlloc)
             {
                 Value *nullPtr = ConstantPointerNull::get(cast<PointerType>(m_ptrTy));
                 Value *slot = CreateEntryBlockAlloca(m_ptrTy, nullptr, name);
@@ -7077,7 +9114,7 @@ std::any TzdCompiler::visitVariableDeclaration(TzdLangParser::VariableDeclaratio
     Function *curF = m_builder.GetInsertBlock()->getParent();
     bool isTopLevel = (curF && curF->getName() == "main_module_entry");
 
-    if (initVal->getType()->isDoubleTy() || initVal->getType()->isIntegerTy())
+    if (!isTopLevel && (initVal->getType()->isDoubleTy() || initVal->getType()->isIntegerTy()))
     {
         Value *dVal = castToNativeDouble(initVal);
         Value *alloc = nullptr;
@@ -7106,11 +9143,36 @@ std::any TzdCompiler::visitVariableDeclaration(TzdLangParser::VariableDeclaratio
     Value *alloca = nullptr;
     auto it = m_namedValues.find(name);
     Value *destPtr = nullptr;
+    bool preferFastInstCopy = (m_varClassTypes.count(name) > 0);
+    if (!preferFastInstCopy && decl->expression())
+    {
+        if (!isTopLevel && decl->expression()->getText() == "null")
+            preferFastInstCopy = true;
+        else if (dynamic_cast<TzdLangParser::IndexExprContext *>(decl->expression()))
+            preferFastInstCopy = true;
+        else if (auto *ae = dynamic_cast<TzdLangParser::AtomExprContext *>(decl->expression()))
+            preferFastInstCopy = (dynamic_cast<TzdLangParser::IndexExprContext *>(ae->atom()) != nullptr);
+    }
     if (it != m_namedValues.end())
     {
         alloca = it->second;
         destPtr = m_builder.CreateLoad(m_ptrTy, alloca, name + "_ptr");
-        m_builder.CreateCall(getRtFunc("rt_copy_value"), {destPtr, boxedVal});
+        if (compactInstFromRhs)
+        {
+            Value *dBytes = m_builder.CreateBitCast(destPtr, PointerType::get(m_builder.getInt8Ty(), 0));
+            m_builder.CreateStore(m_builder.getInt32((uint32_t)TzdValue::INSTANCE),
+                                  m_builder.CreateBitCast(
+                                      m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dBytes, (uint32_t)offsetof(TzdValue, type)),
+                                      PointerType::get(m_int32Ty, 0)));
+            m_builder.CreateStore(compactInstFromRhs,
+                                  m_builder.CreateBitCast(
+                                      m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dBytes, (uint32_t)offsetof(TzdValue, instanceVal)),
+                                      PointerType::get(m_ptrTy, 0)));
+        }
+        else if (preferFastInstCopy)
+            emitFastCopyInstanceValue(destPtr, boxedVal);
+        else
+            m_builder.CreateCall(getRtFunc("rt_copy_value"), {destPtr, boxedVal});
     }
     else
     {
@@ -7131,13 +9193,66 @@ std::any TzdCompiler::visitVariableDeclaration(TzdLangParser::VariableDeclaratio
         m_builder.SetInsertPoint(curBB);
 
         destPtr = m_builder.CreateLoad(m_ptrTy, alloca, name + "_ptr");
-        m_builder.CreateCall(getRtFunc("rt_copy_value"), {destPtr, boxedVal});
+        if (compactInstFromRhs)
+        {
+            Value *dBytes = m_builder.CreateBitCast(destPtr, PointerType::get(m_builder.getInt8Ty(), 0));
+            m_builder.CreateStore(m_builder.getInt32((uint32_t)TzdValue::INSTANCE),
+                                  m_builder.CreateBitCast(
+                                      m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dBytes, (uint32_t)offsetof(TzdValue, type)),
+                                      PointerType::get(m_int32Ty, 0)));
+            m_builder.CreateStore(compactInstFromRhs,
+                                  m_builder.CreateBitCast(
+                                      m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dBytes, (uint32_t)offsetof(TzdValue, instanceVal)),
+                                      PointerType::get(m_ptrTy, 0)));
+        }
+        else if (preferFastInstCopy)
+            emitFastCopyInstanceValue(destPtr, boxedVal);
+        else
+            m_builder.CreateCall(getRtFunc("rt_copy_value"), {destPtr, boxedVal});
     }
 
     if (isTopLevel)
     {
         Value *nameStr = m_builder.CreateGlobalStringPtr(name);
         m_builder.CreateCall(getRtFunc("rt_store_var"), {nameStr, destPtr});
+    }
+    if (preferFastInstCopy)
+    {
+        AllocaInst *instAlloca = m_localInstancePtrs.count(name)
+                                     ? m_localInstancePtrs[name]
+                                     : CreateEntryBlockAlloca(m_ptrTy, nullptr, name + "_inst");
+        m_localInstancePtrs[name] = instAlloca;
+        if (compactInstFromRhs)
+        {
+            m_builder.CreateStore(compactInstFromRhs, instAlloca);
+            m_localCompactInsts.insert(name);
+        }
+        else
+        {
+            Function *curFn = m_builder.GetInsertBlock()->getParent();
+            BasicBlock *chkBB = BasicBlock::Create(m_context, "ext_inst_chk", curFn);
+            BasicBlock *hitBB = BasicBlock::Create(m_context, "ext_inst_hit", curFn);
+            BasicBlock *missBB = BasicBlock::Create(m_context, "ext_inst_miss", curFn);
+            BasicBlock *doneBB = BasicBlock::Create(m_context, "ext_inst_done", curFn);
+            Value *nn = m_builder.CreateICmpNE(boxedVal, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)));
+            m_builder.CreateCondBr(nn, chkBB, missBB);
+            m_builder.SetInsertPoint(chkBB);
+            Value *bBytes = m_builder.CreateBitCast(boxedVal, PointerType::get(m_builder.getInt8Ty(), 0));
+            Value *bTy = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(
+                m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), bBytes, (uint32_t)offsetof(TzdValue, type)),
+                PointerType::get(m_int32Ty, 0)));
+            m_builder.CreateCondBr(m_builder.CreateICmpEQ(bTy, m_builder.getInt32((uint32_t)TzdValue::INSTANCE)), hitBB, missBB);
+            m_builder.SetInsertPoint(hitBB);
+            Value *bInst = m_builder.CreateLoad(m_ptrTy, m_builder.CreateBitCast(
+                m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), bBytes, (uint32_t)offsetof(TzdValue, instanceVal)),
+                PointerType::get(m_ptrTy, 0)));
+            m_builder.CreateStore(bInst, instAlloca);
+            m_builder.CreateBr(doneBB);
+            m_builder.SetInsertPoint(missBB);
+            m_builder.CreateStore(ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), instAlloca);
+            m_builder.CreateBr(doneBB);
+            m_builder.SetInsertPoint(doneBB);
+        }
     }
     return std::any();
 }
@@ -7157,7 +9272,10 @@ std::any TzdCompiler::visitLambdaExpr(TzdLangParser::LambdaExprContext *ctx)
     static int s_lambdaCount = 0;
     std::string lambdaInternalName = "lambda_fun_" + std::to_string(s_lambdaCount++);
 
+    bool savedCompilingLambda = s_compilingLambda;
+    s_compilingLambda = true;
     compileNamedFunction(ctx->block(), ctx->paramList(), lambdaInternalName);
+    s_compilingLambda = savedCompilingLambda;
 
     if (g_CurrentInterpreter)
     {
@@ -7175,6 +9293,32 @@ std::any TzdCompiler::visitLambdaExpr(TzdLangParser::LambdaExprContext *ctx)
     m_currentRetPtr = savedRetPtr;
 
     Value *nameStr = m_builder.CreateGlobalStringPtr(lambdaInternalName);
+    std::vector<std::pair<std::string, Value *>> caps;
+    for (const auto &kv : m_nativeDoubleLocals)
+    {
+        Value *dVal = m_builder.CreateLoad(m_doubleTy, kv.second, kv.first + "_cap_d");
+        caps.push_back({kv.first, boxToTzdValue(dVal)});
+    }
+    for (const auto &kv : m_namedValues)
+    {
+        if (kv.first == "this" || m_nativeDoubleLocals.count(kv.first))
+            continue;
+        Value *ptrVal = m_builder.CreateLoad(m_ptrTy, kv.second, kv.first + "_cap_p");
+        caps.push_back({kv.first, ptrVal});
+    }
+    if (!caps.empty())
+    {
+        std::vector<Value *> capArgs;
+        capArgs.push_back(nameStr);
+        capArgs.push_back(m_builder.getInt32((unsigned int)caps.size()));
+        for (const auto &c : caps)
+        {
+            capArgs.push_back(m_builder.CreateGlobalStringPtr(c.first));
+            capArgs.push_back(c.second);
+        }
+        Value *lambdaVal = m_builder.CreateCall(getRtFunc("rt_create_lambda_value_caps"), capArgs);
+        return std::any(lambdaVal);
+    }
     Value *lambdaVal = m_builder.CreateCall(getRtFunc("rt_create_lambda_value"), {nameStr});
 
     return std::any(lambdaVal);
@@ -7191,7 +9335,7 @@ Value *TzdCompiler::emitTruthyCond(TzdLangParser::ExpressionContext *exprCtx)
         Value *hasBuf = nullptr;
 
         auto hIt = m_hoistedArrays.find(containerName);
-        if (hIt != m_hoistedArrays.end())
+        if (hIt != m_hoistedArrays.end() && !hIt->second.isInstArray)
         {
             container = hIt->second.container;
             fastBuf = hIt->second.fastBuf;
@@ -8298,6 +10442,10 @@ std::any TzdCompiler::visitWhileStmt(TzdLangParser::WhileStmtContext *ctx)
     auto savedVarClassTypes = m_varClassTypes;
     auto savedVarDeclaredTypes = m_varDeclaredTypes;
     auto savedVarFieldAllocas = m_varFieldAllocas;
+    auto savedLocalInstancePtrs = m_localInstancePtrs;
+    auto savedLocalArrayElems = m_localArrayElems;
+    auto savedLocalCompactInsts = m_localCompactInsts;
+    auto savedArrayElemClass = m_arrayElemClass;
 
     bool hasNestedLoop = treeContainsNestedLoop(ctx->statement());
 
@@ -8372,6 +10520,7 @@ std::any TzdCompiler::visitWhileStmt(TzdLangParser::WhileStmtContext *ctx)
         }
     }
 
+    std::unordered_map<std::string, Value *> soaBases;
     for (const std::string &cName : indexedContainers)
     {
         // 【核心修复】：移除 m_namedValues.count(cName) 的限制，允许全局数组 G 提速！
@@ -8382,12 +10531,14 @@ std::any TzdCompiler::visitWhileStmt(TzdLangParser::WhileStmtContext *ctx)
             Value *fastBuf = nullptr;
             Value *fastLen = nullptr;
             Value *hasBuf = nullptr;
+            Value *hasInstBuf = nullptr;
             if (outerHIt != savedHoistedArrays.end())
             {
                 container = outerHIt->second.container;
                 fastBuf = outerHIt->second.fastBuf;
                 fastLen = outerHIt->second.fastLen;
                 hasBuf = outerHIt->second.hasBuf;
+                hasInstBuf = outerHIt->second.hasInstBuf;
             }
             else
             {
@@ -8397,28 +10548,156 @@ std::any TzdCompiler::visitWhileStmt(TzdLangParser::WhileStmtContext *ctx)
                 }
                 else
                 {
-                    Value *nameStr = m_builder.CreateGlobalStringPtr(cName);
                     int line = ctx->getStart() ? (int)ctx->getStart()->getLine() : 0;
                     int col = ctx->getStart() ? (int)ctx->getStart()->getCharPositionInLine() : 0;
-                    container = m_builder.CreateCall(getRtFunc("rt_get_var_ptr"), {nameStr, m_builder.getInt32(line), m_builder.getInt32(col)});
+                    container = emitCachedGlobalVarPtr(cName, line, col);
                 }
 
                 fastBuf = m_builder.CreateLoad(m_ptrTy, container, cName + "_licm_buf");
                 Value *fastLenPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, 8, cName + "_licm_lenPtr");
                 fastLen = m_builder.CreateLoad(m_builder.getInt64Ty(), fastLenPtr, cName + "_licm_len");
-                hasBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_licm_has_buf");
+                Value *nonNullBuf = m_builder.CreateICmpNE(fastBuf, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_licm_nn_buf");
+                Value *natFlagPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, (uint32_t)offsetof(TzdValue, isNativeDoubleArr), cName + "_licm_nat_p");
+                Value *natFlag = m_builder.CreateLoad(m_builder.getInt8Ty(), natFlagPtr, cName + "_licm_nat");
+                Value *isNatDbl = m_builder.CreateICmpNE(natFlag, m_builder.getInt8(0), cName + "_licm_isnat");
+                hasBuf = m_builder.CreateAnd(nonNullBuf, isNatDbl, cName + "_licm_has_buf");
+                hasInstBuf = m_builder.CreateAnd(nonNullBuf, m_builder.CreateNot(isNatDbl), cName + "_licm_has_inst");
             }
 
             Value *safeFastCond = nullptr;
+            uint64_t soaMask = 0;
+            int soaFieldCount = 0;
+            std::string soaElemClass;
+            std::unordered_map<int, Value *> inheritedSoaPtrs;
+            Value *soaPtrsBase = nullptr;
+
             if (safeBoundI64 && !loopIdxVar.empty())
             {
-                Value *isPositive = m_builder.CreateICmpSGT(safeBoundI64, m_builder.getInt64(0), cName + "_bound_pos");
-                Value *boundOk = m_builder.CreateICmpSLE(safeBoundI64, fastLen, cName + "_bound_ok");
-                Value *validBound = m_builder.CreateAnd(isPositive, boundOk, cName + "_bound_valid");
-                safeFastCond = m_builder.CreateAnd(hasBuf, validBound, cName + "_safe_fast");
+                bool indexedByLoopVar = false;
+                std::function<void(antlr4::tree::ParseTree *)> chkIdx = [&](antlr4::tree::ParseTree *n)
+                {
+                    if (!n || indexedByLoopVar)
+                        return;
+                    if (auto *ix = dynamic_cast<TzdLangParser::IndexExprContext *>(n))
+                    {
+                        if (ix->expression(0) && ix->expression(1) &&
+                            ix->expression(0)->getText() == cName &&
+                            ix->expression(1)->getText() == loopIdxVar)
+                        {
+                            indexedByLoopVar = true;
+                            return;
+                        }
+                    }
+                    for (size_t ci = 0; ci < n->children.size(); ++ci)
+                        chkIdx(n->children[ci]);
+                };
+                chkIdx(ctx->statement());
+
+                if (indexedByLoopVar)
+                {
+                    Value *isPositive = m_builder.CreateICmpSGT(safeBoundI64, m_builder.getInt64(0), cName + "_bound_pos");
+                    Value *boundOk = isLT
+                                         ? m_builder.CreateICmpSLE(safeBoundI64, fastLen, cName + "_bound_ok")
+                                         : m_builder.CreateICmpSLT(safeBoundI64, fastLen, cName + "_bound_ok");
+                    Value *validBound = m_builder.CreateAnd(isPositive, boundOk, cName + "_bound_valid");
+                    auto elemClsIt = m_arrayElemClass.find(cName);
+                    bool isKnownInstArr = (elemClsIt != m_arrayElemClass.end() && elemClsIt->second != "__MIXED__");
+                    Value *bufGuard = isKnownInstArr ? hasInstBuf : hasBuf;
+                    safeFastCond = m_builder.CreateAnd(bufGuard, validBound, cName + "_safe_fast");
+
+                    if (isKnownInstArr && isClassAllNumericFields(elemClsIt->second))
+                    {
+                        TzdClassDef *def = TzdOopManager::getClass(elemClsIt->second);
+                        if (def && !def->fieldIndices.empty() && def->fieldIndices.size() <= 64)
+                        {
+                            uint64_t readMask = 0;
+                            uint64_t writeMask = 0;
+                            bool hasUnsafeCall = false;
+                            static const std::unordered_set<std::string> s_safeMath = {
+                                "sqrt", "abs", "sin", "cos", "tan", "floor", "ceil", "round",
+                                "trunc", "exp", "log", "log10", "log2", "min", "max", "pow", "hypot", "fmod"
+                            };
+                            std::function<void(antlr4::tree::ParseTree *)> scanSoa = [&](antlr4::tree::ParseTree *nd)
+                            {
+                                if (!nd || hasUnsafeCall)
+                                    return;
+                                if (auto *call = dynamic_cast<TzdLangParser::CallExprContext *>(nd))
+                                {
+                                    std::string fn = call->atom() ? call->atom()->getText() : "";
+                                    if (s_safeMath.find(fn) == s_safeMath.end())
+                                    {
+                                        hasUnsafeCall = true;
+                                        return;
+                                    }
+                                }
+                                if (auto *asg = dynamic_cast<TzdLangParser::AssignmentExprContext *>(nd))
+                                {
+                                    if (asg->expression(0))
+                                    {
+                                        if (auto *lhsMem = dynamic_cast<TzdLangParser::MemberAccessExprContext *>(asg->expression(0)))
+                                        {
+                                            int fIdx = def->getFieldIndex(lhsMem->IDENTIFIER()->getText());
+                                            if (fIdx >= 0 && fIdx < 64)
+                                                writeMask |= (1ULL << fIdx);
+                                        }
+                                        else if (auto *ae = dynamic_cast<TzdLangParser::AtomExprContext *>(asg->expression(0)))
+                                        {
+                                            if (auto *lhsMem = dynamic_cast<TzdLangParser::MemberAccessExprContext *>(ae->atom()))
+                                            {
+                                                int fIdx = def->getFieldIndex(lhsMem->IDENTIFIER()->getText());
+                                                if (fIdx >= 0 && fIdx < 64)
+                                                    writeMask |= (1ULL << fIdx);
+                                            }
+                                        }
+                                    }
+                                }
+                                if (auto *mem = dynamic_cast<TzdLangParser::MemberAccessExprContext *>(nd))
+                                {
+                                    int fIdx = def->getFieldIndex(mem->IDENTIFIER()->getText());
+                                    if (fIdx >= 0 && fIdx < 64)
+                                        readMask |= (1ULL << fIdx);
+                                }
+                                for (size_t ci = 0; ci < nd->children.size(); ++ci)
+                                    scanSoa(nd->children[ci]);
+                            };
+                            scanSoa(ctx->statement());
+
+                            uint64_t candMask = readMask & ~writeMask;
+                            if (!hasUnsafeCall && candMask != 0)
+                            {
+                                soaMask = candMask;
+                                soaFieldCount = (int)def->fieldIndices.size();
+                                soaElemClass = elemClsIt->second;
+                                if (outerHIt != savedHoistedArrays.end() &&
+                                    outerHIt->second.soaElemClass == soaElemClass &&
+                                    (outerHIt->second.soaNeededMask & soaMask) == soaMask &&
+                                    !outerHIt->second.soaFieldPtrs.empty())
+                                {
+                                    inheritedSoaPtrs = outerHIt->second.soaFieldPtrs;
+                                }
+                                else
+                                {
+                                    soaPtrsBase = m_builder.CreateCall(
+                                        getRtFunc("rt_tzd_ensure_soa"),
+                                        {container, m_builder.getInt32(soaFieldCount), m_builder.getInt64((int64_t)soaMask)},
+                                        cName + "_soa_base");
+                                    Value *soaOk = m_builder.CreateICmpNE(
+                                        soaPtrsBase, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), cName + "_soa_ok");
+                                    safeFastCond = m_builder.CreateAnd(safeFastCond, soaOk, cName + "_safe_soa");
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
-            m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, loopIdxVar, safeFastCond, false};
+            bool isInstArrFlag = (m_arrayElemClass.count(cName) && m_arrayElemClass[cName] != "__MIXED__");
+            m_hoistedArrays[cName] = {container, fastBuf, fastLen, hasBuf, hasInstBuf, loopIdxVar, safeFastCond, false, isInstArrFlag,
+                                      soaMask, soaFieldCount, soaElemClass, inheritedSoaPtrs};
+            if (soaPtrsBase && soaMask != 0)
+            {
+                soaBases[cName] = soaPtrsBase;
+            }
         }
     }
 
@@ -8439,7 +10718,28 @@ std::any TzdCompiler::visitWhileStmt(TzdLangParser::WhileStmtContext *ctx)
         for (auto &[cName, info] : m_hoistedArrays)
         {
             if (info.safeFastCond)
+            {
                 info.inFastLoop = isFast;
+                if (isFast && info.soaNeededMask != 0 && info.soaFieldPtrs.empty())
+                {
+                    auto sbIt = soaBases.find(cName);
+                    if (sbIt != soaBases.end() && sbIt->second)
+                    {
+                        for (int f = 0; f < info.soaFieldCount; ++f)
+                        {
+                            if (info.soaNeededMask & (1ULL << f))
+                            {
+                                Value *chSlot = m_builder.CreateConstGEP1_32(m_ptrTy, sbIt->second, (uint32_t)f, cName + "_soa_ch_p");
+                                info.soaFieldPtrs[f] = m_builder.CreateLoad(m_ptrTy, chSlot, cName + "_soa_col_" + std::to_string(f));
+                            }
+                        }
+                    }
+                }
+                else if (!isFast)
+                {
+                    info.soaFieldPtrs.clear();
+                }
+            }
         }
 
         BasicBlock *condBB = BasicBlock::Create(m_context, isFast ? "fast_loop_cond" : "slow_loop_cond", func);
@@ -8522,6 +10822,154 @@ std::any TzdCompiler::visitWhileStmt(TzdLangParser::WhileStmtContext *ctx)
                 }
             }
             size_t visitCount = bodyStmts.empty() ? 0 : (bodyStmts.size() - 1);
+
+            TzdLangParser::IfStmtContext *splitIfStmt = nullptr;
+            std::string splitOtherVar;
+            double stepC = 0.0;
+            bool isStepOne = (!indStepExpr || (getExprConstantNumber(indStepExpr, stepC) && stepC == 1.0));
+            if (isLT && !isSquareCondition && ctx->expression() == relCtx &&
+                isStepOne && indStepPositive && bodyStmts.size() == 2)
+            {
+                if (auto *ifs = dynamic_cast<TzdLangParser::IfStmtContext *>(bodyStmts[0]))
+                {
+                    if (!ifs->KW_ELSE() && ifs->statement(0))
+                    {
+                        if (auto *eq = dynamic_cast<TzdLangParser::EqualityExprContext *>(ifs->expression()))
+                        {
+                            if (!eq->EEQ())
+                            {
+                                std::string lhsId = getExprIdentifier(eq->expression(0));
+                                std::string rhsId = getExprIdentifier(eq->expression(1));
+                                std::string cand;
+                                if (lhsId == loopIdxVar && !rhsId.empty())
+                                    cand = rhsId;
+                                else if (rhsId == loopIdxVar && !lhsId.empty())
+                                    cand = lhsId;
+                                if (!cand.empty() && assignedVars.count(cand) == 0 &&
+                                    (m_shadowI64IndVars.count(cand) > 0 || m_nativeDoubleLocals.count(cand) > 0))
+                                {
+                                    splitIfStmt = ifs;
+                                    splitOtherVar = cand;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (splitIfStmt)
+            {
+                Value *splitI64 = nullptr;
+                Value *isExactInt = nullptr;
+                auto sIt = m_shadowI64IndVars.find(splitOtherVar);
+                if (sIt != m_shadowI64IndVars.end())
+                {
+                    splitI64 = m_builder.CreateLoad(m_builder.getInt64Ty(), sIt->second, splitOtherVar + "_split_i64");
+                    isExactInt = m_builder.getTrue();
+                }
+                else
+                {
+                    Value *splitD = m_builder.CreateLoad(m_doubleTy, m_nativeDoubleLocals[splitOtherVar], splitOtherVar + "_split_d");
+                    splitI64 = m_builder.CreateFPToSI(splitD, m_builder.getInt64Ty(), splitOtherVar + "_split_i64");
+                    isExactInt = m_builder.CreateFCmpOEQ(m_builder.CreateSIToFP(splitI64, m_doubleTy), splitD, "split_exact");
+                }
+                Value *geInit = m_builder.CreateICmpSGE(splitI64, initI64, "split_ge_init");
+                Value *ltBound = m_builder.CreateICmpSLT(splitI64, safeBoundI64, "split_lt_bound");
+                Value *needSplit = m_builder.CreateAnd(isExactInt, m_builder.CreateAnd(geInit, ltBound), "need_split");
+                Value *midBound = m_builder.CreateSelect(needSplit, splitI64, safeBoundI64, "mid_bound");
+
+                auto savedPreSplitNamed = m_namedValues;
+                auto savedPreSplitDoubles = m_nativeDoubleLocals;
+                auto savedPreSplitDeclared = m_declaredLocals;
+                auto savedPreSplitCls = m_varClassTypes;
+                auto savedPreSplitDeclTy = m_varDeclaredTypes;
+                auto savedPreSplitFieldAllocas = m_varFieldAllocas;
+                auto savedPreSplitInstPtrs = m_localInstancePtrs;
+                auto savedPreSplitArrElems = m_localArrayElems;
+                auto savedPreSplitCompact = m_localCompactInsts;
+                auto savedPreSplitArrCls = m_arrayElemClass;
+
+                auto emitCountedSubLoop = [&](BasicBlock *cBB, BasicBlock *bBB, BasicBlock *eBB, Value *upperBound)
+                {
+                    m_loopStack.push_back({cBB, eBB});
+                    m_builder.CreateBr(cBB);
+
+                    m_builder.SetInsertPoint(cBB);
+                    Value *curI64 = m_builder.CreateLoad(m_builder.getInt64Ty(), shadowAlloc, loopIdxVar + "_cur_i64");
+                    Value *cond = m_builder.CreateICmpSLT(curI64, upperBound, loopIdxVar + "_cond_slt");
+                    m_builder.CreateCondBr(cond, bBB, eBB);
+
+                    m_builder.SetInsertPoint(bBB);
+                    m_shadowI64IndVars[loopIdxVar] = shadowAlloc;
+                    s_loopLevel++;
+                    visit(splitIfStmt->statement(0));
+                    s_loopLevel--;
+
+                    if (!m_builder.GetInsertBlock()->getTerminator())
+                    {
+                        Value *curI64Latch = m_builder.CreateLoad(m_builder.getInt64Ty(), shadowAlloc, loopIdxVar + "_latch_i64");
+                        Value *nextI64 = m_builder.CreateNSWAdd(curI64Latch, stepValI64, loopIdxVar + "_nextI64");
+                        m_builder.CreateStore(nextI64, shadowAlloc);
+                        BranchInst *latchBr = m_builder.CreateBr(cBB);
+
+                        SmallVector<Metadata *, 3> loopMD;
+                        loopMD.push_back(nullptr);
+                        if (hasNestedLoop)
+                        {
+                            loopMD.push_back(MDNode::get(m_context, {MDString::get(m_context, "llvm.loop.unroll.disable")}));
+                        }
+                        else
+                        {
+                            loopMD.push_back(MDNode::get(m_context, {MDString::get(m_context, "llvm.loop.unroll.enable")}));
+                            loopMD.push_back(MDNode::get(m_context, {MDString::get(m_context, "llvm.loop.unroll.count"),
+                                                                     ConstantAsMetadata::get(m_builder.getInt32(2))}));
+                        }
+                        MDNode *loopID = MDNode::getDistinct(m_context, loopMD);
+                        loopID->replaceOperandWith(0, loopID);
+                        latchBr->setMetadata("llvm.loop", loopID);
+                    }
+                    m_loopStack.pop_back();
+                };
+
+                BasicBlock *midEndBB = BasicBlock::Create(m_context, "split_mid_end", func);
+                BasicBlock *stepOverBB = BasicBlock::Create(m_context, "split_step_over", func);
+                BasicBlock *cond2BB = BasicBlock::Create(m_context, "split_cond2", func);
+                BasicBlock *body2BB = BasicBlock::Create(m_context, "split_body2", func);
+
+                emitCountedSubLoop(condBB, bodyBB, midEndBB, midBound);
+
+                m_builder.SetInsertPoint(midEndBB);
+                m_builder.CreateCondBr(needSplit, stepOverBB, endBB);
+
+                m_builder.SetInsertPoint(stepOverBB);
+                Value *afterSplit = m_builder.CreateNSWAdd(splitI64, m_builder.getInt64(1), loopIdxVar + "_after_split");
+                m_builder.CreateStore(afterSplit, shadowAlloc);
+
+                m_namedValues = savedPreSplitNamed;
+                m_nativeDoubleLocals = savedPreSplitDoubles;
+                m_declaredLocals = savedPreSplitDeclared;
+                m_varClassTypes = savedPreSplitCls;
+                m_varDeclaredTypes = savedPreSplitDeclTy;
+                m_varFieldAllocas = savedPreSplitFieldAllocas;
+                m_localInstancePtrs = savedPreSplitInstPtrs;
+                m_localArrayElems = savedPreSplitArrElems;
+                m_localCompactInsts = savedPreSplitCompact;
+                m_arrayElemClass = savedPreSplitArrCls;
+
+                emitCountedSubLoop(cond2BB, body2BB, endBB, safeBoundI64);
+
+                m_builder.SetInsertPoint(endBB);
+                Value *exitI64 = m_builder.CreateLoad(m_builder.getInt64Ty(), shadowAlloc, loopIdxVar + "_exit_i64");
+                Value *exitD = m_builder.CreateSIToFP(exitI64, m_doubleTy, loopIdxVar + "_exitD");
+                m_builder.CreateStore(exitD, varIAlloc);
+                if (!m_declaredLocals.count(loopIdxVar))
+                {
+                    Value *nameStr = m_builder.CreateGlobalStringPtr(loopIdxVar);
+                    Value *boxedVal = boxToTzdValue(exitD);
+                    m_builder.CreateCall(getRtFunc("rt_store_var"), {nameStr, boxedVal});
+                }
+                return;
+            }
 
             m_loopStack.push_back({condBB, endBB});
             m_builder.CreateBr(condBB);
@@ -8623,7 +11071,7 @@ std::any TzdCompiler::visitWhileStmt(TzdLangParser::WhileStmtContext *ctx)
                 {
                     loopMD.push_back(MDNode::get(m_context, {MDString::get(m_context, "llvm.loop.unroll.enable")}));
                     loopMD.push_back(MDNode::get(m_context, {MDString::get(m_context, "llvm.loop.unroll.count"),
-                                                             ConstantAsMetadata::get(m_builder.getInt32(8))}));
+                                                             ConstantAsMetadata::get(m_builder.getInt32(2))}));
                 }
                 MDNode *loopID = MDNode::getDistinct(m_context, loopMD);
                 loopID->replaceOperandWith(0, loopID);
@@ -8670,7 +11118,7 @@ std::any TzdCompiler::visitWhileStmt(TzdLangParser::WhileStmtContext *ctx)
                 {
                     loopMD.push_back(MDNode::get(m_context, {MDString::get(m_context, "llvm.loop.unroll.enable")}));
                     loopMD.push_back(MDNode::get(m_context, {MDString::get(m_context, "llvm.loop.unroll.count"),
-                                                             ConstantAsMetadata::get(m_builder.getInt32(8))}));
+                                                             ConstantAsMetadata::get(m_builder.getInt32(2))}));
                 }
                 MDNode *loopID = MDNode::getDistinct(m_context, loopMD);
                 loopID->replaceOperandWith(0, loopID);
@@ -8707,6 +11155,10 @@ std::any TzdCompiler::visitWhileStmt(TzdLangParser::WhileStmtContext *ctx)
         m_varClassTypes = savedVarClassTypes;
         m_varDeclaredTypes = savedVarDeclaredTypes;
         m_varFieldAllocas = savedVarFieldAllocas;
+        m_localInstancePtrs = savedLocalInstancePtrs;
+        m_localArrayElems = savedLocalArrayElems;
+        m_localCompactInsts = savedLocalCompactInsts;
+        m_arrayElemClass = savedArrayElemClass;
 
         // 2. 发射带兼容性的安全版本循环
         m_builder.SetInsertPoint(slowLoopBB);
@@ -9217,8 +11669,13 @@ std::any TzdCompiler::visitIdExpr(TzdLangParser::IdExprContext *ctx)
                 bool isInt = f && (f->type == "int" || f->type == "i64" || f->type == "long");
                 if (isFloat)
                 {
-                    return std::any((Value *)m_builder.CreateCall(getRtFunc("rt_tzd_get_field_d"),
-                                                                  {thisPtr, m_builder.getInt32(it->second)}));
+                    if (m_localInstancePtrs.count("this"))
+                    {
+                        Value *instPtr = m_builder.CreateLoad(m_ptrTy, m_localInstancePtrs["this"], "this_inst");
+                        bool knownCompact = (m_localCompactInsts.count("this") > 0);
+                        return std::any((Value *)emitFastGetFieldDoubleFromInst(instPtr, thisPtr, it->second, knownCompact));
+                    }
+                    return std::any((Value *)emitFastGetFieldDouble(thisPtr, it->second));
                 }
                 else if (isInt)
                 {
@@ -9227,20 +11684,16 @@ std::any TzdCompiler::visitIdExpr(TzdLangParser::IdExprContext *ctx)
                 }
             }
             Value *nameStr2 = m_builder.CreateGlobalStringPtr(name);
-            TzdSelector sel = internSelectorConstant(name);
+            Value *selVal = emitSelectorValue(name);
             GlobalVariable *ic = new GlobalVariable(*m_module, m_builder.getInt64Ty(), false,
                                                     GlobalValue::InternalLinkage, m_builder.getInt64(0), "ic");
             return std::any((Value *)m_builder.CreateCall(getRtFunc("rt_tzd_get_member_ic"),
-                                                          {thisPtr, m_builder.getInt32((int32_t)sel), nameStr2, ic}));
+                                                          {thisPtr, selVal, nameStr2, ic}));
         }
     }
-    Value *nameStr = m_builder.CreateGlobalStringPtr(name);
     int line = ctx->getStart() ? (int)ctx->getStart()->getLine() : 0;
     int col = ctx->getStart() ? (int)ctx->getStart()->getCharPositionInLine() : 0;
-    Value *addr = m_builder.CreateCall(getRtFunc("rt_get_var_ptr"), {nameStr,
-                                                                     m_builder.getInt32(line),
-                                                                     m_builder.getInt32(col)});
-    return std::any((Value *)addr);
+    return std::any((Value *)emitCachedGlobalVarPtr(name, line, col));
 }
 
 std::any TzdCompiler::visitIntExpr(TzdLangParser::IntExprContext *ctx)
@@ -9275,15 +11728,50 @@ std::any TzdCompiler::visitFloatExpr(TzdLangParser::FloatExprContext *ctx)
     return std::any((Value *)ConstantFP::get(m_doubleTy, val));
 }
 
+Value *TzdCompiler::emitStringLiteralSlot(const std::string &str)
+{
+    auto it = m_relocStringSlots.find(str);
+    GlobalVariable *gv = nullptr;
+    if (it != m_relocStringSlots.end())
+    {
+        gv = it->second;
+    }
+    else
+    {
+        std::string slotName = "__tzd_str_slot_" + std::to_string(m_relocStringsOrder.size());
+        gv = new GlobalVariable(*m_module, m_ptrTy, false, GlobalValue::InternalLinkage,
+                                ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), slotName);
+        m_relocStringSlots[str] = gv;
+        m_relocStringsOrder.push_back(str);
+    }
+    return m_builder.CreateLoad(m_ptrTy, gv, "str_lit");
+}
+
+Value *TzdCompiler::emitSelectorValue(const std::string &name)
+{
+    auto it = m_relocSelectorSlots.find(name);
+    GlobalVariable *gv = nullptr;
+    if (it != m_relocSelectorSlots.end())
+    {
+        gv = it->second;
+    }
+    else
+    {
+        std::string slotName = "__tzd_sel_slot_" + std::to_string(m_relocSelectorsOrder.size());
+        gv = new GlobalVariable(*m_module, m_builder.getInt32Ty(), false, GlobalValue::InternalLinkage,
+                                m_builder.getInt32(0), slotName);
+        m_relocSelectorSlots[name] = gv;
+        m_relocSelectorsOrder.push_back(name);
+    }
+    return m_builder.CreateLoad(m_builder.getInt32Ty(), gv, "sel_id");
+}
+
 std::any TzdCompiler::visitStringExpr(TzdLangParser::StringExprContext *ctx)
 {
     std::string s = ctx->getText();
     s = s.substr(1, s.size() - 2);
     s = unescapeString(s);
-    TzdValue *litVal = internStringLiteral(s);
-    Value *addrInt = ConstantInt::get(m_builder.getInt64Ty(), (uint64_t)(uintptr_t)litVal);
-    Value *ptrVal = m_builder.CreateIntToPtr(addrInt, m_ptrTy);
-    return (Value *)ptrVal;
+    return (Value *)emitStringLiteralSlot(s);
 }
 
 std::any TzdCompiler::visitAdditiveExpr(TzdLangParser::AdditiveExprContext *ctx)
@@ -9299,8 +11787,8 @@ std::any TzdCompiler::visitAdditiveExpr(TzdLangParser::AdditiveExprContext *ctx)
                 Value *B = castAnyToValue(visit(leftAdd->expression(1)), "visitAdditiveExpr.B");
                 Value *C = castAnyToValue(visit(ctx->expression(1)), "visitAdditiveExpr.C");
 
-                // Check if A is pointer, B is numeric, C is pointer ("prefix_" + i + "_suffix")
-                if (A->getType()->isPointerTy() && (B->getType()->isDoubleTy() || B->getType()->isIntegerTy()) && C->getType()->isPointerTy())
+                // Check if A is pointer, B is numeric (not i1 bool), C is pointer ("prefix_" + i + "_suffix")
+                if (A->getType()->isPointerTy() && (B->getType()->isDoubleTy() || (B->getType()->isIntegerTy() && !B->getType()->isIntegerTy(1))) && C->getType()->isPointerTy())
                 {
                     Value *dB = castToNativeDouble(B);
                     return std::any((Value *)m_builder.CreateCall(getRtFunc("rt_str_concat_str_num_str"), {A, dB, C}));
@@ -9327,7 +11815,7 @@ std::any TzdCompiler::visitAdditiveExpr(TzdLangParser::AdditiveExprContext *ctx)
                         Value *dY = castToNativeDouble(Y);
                         return m_builder.CreateFAdd(dX, dY, "addtmp");
                     }
-                    if (X->getType()->isPointerTy() && (Y->getType()->isDoubleTy() || Y->getType()->isIntegerTy()))
+                    if (X->getType()->isPointerTy() && (Y->getType()->isDoubleTy() || (Y->getType()->isIntegerTy() && !Y->getType()->isIntegerTy(1))))
                     {
                         Value *dY = castToNativeDouble(Y);
                         if (s_compilingNativeWorker)
@@ -9336,7 +11824,7 @@ std::any TzdCompiler::visitAdditiveExpr(TzdLangParser::AdditiveExprContext *ctx)
                         }
                         return m_builder.CreateCall(getRtFunc("rt_str_concat_str_num"), {X, dY});
                     }
-                    if ((X->getType()->isDoubleTy() || X->getType()->isIntegerTy()) && Y->getType()->isPointerTy())
+                    if ((X->getType()->isDoubleTy() || (X->getType()->isIntegerTy() && !X->getType()->isIntegerTy(1))) && Y->getType()->isPointerTy())
                     {
                         Value *dX = castToNativeDouble(X);
                         if (s_compilingNativeWorker)
@@ -9398,7 +11886,7 @@ std::any TzdCompiler::visitAdditiveExpr(TzdLangParser::AdditiveExprContext *ctx)
 
     if (ctx->PLUS())
     {
-        if (L->getType()->isPointerTy() && (R->getType()->isDoubleTy() || R->getType()->isIntegerTy()))
+        if (L->getType()->isPointerTy() && (R->getType()->isDoubleTy() || (R->getType()->isIntegerTy() && !R->getType()->isIntegerTy(1))))
         {
             Value *dR = castToNativeDouble(R);
             if (s_compilingNativeWorker)
@@ -9407,7 +11895,7 @@ std::any TzdCompiler::visitAdditiveExpr(TzdLangParser::AdditiveExprContext *ctx)
             }
             return std::any((Value *)m_builder.CreateCall(getRtFunc("rt_str_concat_str_num"), {L, dR}));
         }
-        if ((L->getType()->isDoubleTy() || L->getType()->isIntegerTy()) && R->getType()->isPointerTy())
+        if ((L->getType()->isDoubleTy() || (L->getType()->isIntegerTy() && !L->getType()->isIntegerTy(1))) && R->getType()->isPointerTy())
         {
             Value *dL = castToNativeDouble(L);
             if (s_compilingNativeWorker)
@@ -9423,6 +11911,14 @@ std::any TzdCompiler::visitAdditiveExpr(TzdLangParser::AdditiveExprContext *ctx)
         Value *boxedL = boxToTzdValue(L);
         Value *boxedR = boxToTzdValue(R);
         return std::any((Value *)m_builder.CreateCall(getRtFunc("rt_op_add"), {boxedL, boxedR}));
+    }
+
+    if (L->getType()->isDoubleTy() || (L->getType()->isIntegerTy() && !L->getType()->isIntegerTy(1)) ||
+        R->getType()->isDoubleTy() || (R->getType()->isIntegerTy() && !R->getType()->isIntegerTy(1)))
+    {
+        Value *dL = L->getType()->isPointerTy() ? inlineToDoubleFast(L) : castToNativeDouble(L);
+        Value *dR = R->getType()->isPointerTy() ? inlineToDoubleFast(R) : castToNativeDouble(R);
+        return std::any((Value *)m_builder.CreateFSub(dL, dR, "subtmp"));
     }
 
     Value *boxedL = boxToTzdValue(L);
@@ -9588,7 +12084,7 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
         std::string containerName = indexCtx->expression(0)->getText();
         Value *container = nullptr;
         auto hIt = m_hoistedArrays.find(containerName);
-        if (hIt != m_hoistedArrays.end())
+        if (hIt != m_hoistedArrays.end() && !hIt->second.isInstArray)
         {
             container = hIt->second.container;
         }
@@ -9843,7 +12339,7 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
                 idxI64 = m_builder.CreateFPToSI(index_raw, m_builder.getInt64Ty(), "idx_i64");
             }
 
-            if (hIt != m_hoistedArrays.end() && (hIt->second.inFastLoop || s_compilingNativeWorker) &&
+            if (hIt != m_hoistedArrays.end() && !hIt->second.isInstArray && (hIt->second.inFastLoop || s_compilingNativeWorker) &&
                 (hIt->second.safeIndexVar.empty() || hIt->second.safeIndexVar == idxExprText || s_compilingNativeWorker))
             {
                 Value *slot = m_builder.CreateGEP(m_doubleTy, fastBuf, idxI64, "elemSlot");
@@ -9857,7 +12353,7 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
             BasicBlock *mergeStoreBB = BasicBlock::Create(m_context, "merge_arr_store_d", curFunc);
 
             Value *canFast = nullptr;
-            if (hIt != m_hoistedArrays.end() && !hIt->second.safeIndexVar.empty() &&
+            if (hIt != m_hoistedArrays.end() && !hIt->second.isInstArray && !hIt->second.safeIndexVar.empty() &&
                 hIt->second.safeIndexVar == idxExprText && hIt->second.safeFastCond)
             {
                 canFast = hIt->second.safeFastCond;
@@ -9865,7 +12361,7 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
             else
             {
                 Value *inBounds = m_builder.CreateICmpULT(idxI64, fastLen, "inBounds");
-                canFast = (hIt != m_hoistedArrays.end() && hIt->second.inFastLoop) ? inBounds : m_builder.CreateAnd(hasBuf, inBounds, "canFast");
+                canFast = (hIt != m_hoistedArrays.end() && !hIt->second.isInstArray && hIt->second.inFastLoop) ? inBounds : m_builder.CreateAnd(hasBuf, inBounds, "canFast");
             }
 
             m_builder.CreateCondBr(canFast, fastStoreBB, slowStoreBB);
@@ -9951,6 +12447,10 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
         {
             obj = m_builder.CreateLoad(m_ptrTy, m_namedValues[objName]);
         }
+        else if (m_localArrayElems.count(objName) || (m_localCompactInsts.count(objName) && m_localInstancePtrs.count(objName)))
+        {
+            obj = ConstantPointerNull::get(cast<PointerType>(m_ptrTy));
+        }
         else
         {
             obj = castAnyToValue(visit(memberCtx->atom()), "visitAssignmentExpr.memberObj");
@@ -9981,17 +12481,53 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
                 if (it != cls->fieldNameToIndex.end())
                 {
                     ClassField *f = cls->findField(memberName);
+                    const TzdClassDef *declCls = (f && !f->declaringClass.empty()) ? TzdOopManager::getClass(f->declaringClass) : cls;
+                    bool canAccess = !f || TzdClassDef::canAccessMember(f->isPrivate, f->isProtected, declCls, m_currentClassDef);
+                    if (canAccess)
+                    {
                     bool isFloat = f && (f->type == "float" || f->type == "double" || (f->type.empty() && rhs && rhs->getType()->isDoubleTy()));
                     bool isInt = f && (f->type == "int" || f->type == "i64" || f->type == "long");
                     if (isFloat)
                     {
                         Value *nativeRhs = castToNativeDouble(rhs);
+                        if (m_localInstancePtrs.count(objName))
+                        {
+                            Value *instPtr = m_builder.CreateLoad(m_ptrTy, m_localInstancePtrs[objName], objName + "_inst");
+                            bool knownCompact = (m_localCompactInsts.count(objName) > 0);
+                            if (isCompound)
+                            {
+                                Value *oldVal = emitFastGetFieldDoubleFromInst(instPtr, obj, it->second, knownCompact);
+                                nativeRhs = emitCompoundNative(oldVal, nativeRhs);
+                            }
+                            emitFastSetFieldDoubleFromInst(instPtr, obj, it->second, nativeRhs, knownCompact);
+                            auto elemRefIt = m_localArrayElems.find(objName);
+                            if (elemRefIt != m_localArrayElems.end() && it->second >= 0 && it->second < 64)
+                            {
+                                Value *arrCont = nullptr;
+                                auto hIt = m_hoistedArrays.find(elemRefIt->second.arrName);
+                                if (hIt != m_hoistedArrays.end())
+                                    arrCont = hIt->second.container;
+                                else if (m_namedValues.count(elemRefIt->second.arrName))
+                                    arrCont = m_builder.CreateLoad(m_ptrTy, m_namedValues[elemRefIt->second.arrName]);
+                                if (arrCont)
+                                {
+                                    Value *contBytes = m_builder.CreateBitCast(arrCont, PointerType::get(m_builder.getInt8Ty(), 0));
+                                    Value *maskPtr = m_builder.CreateBitCast(
+                                        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), contBytes, (uint32_t)offsetof(TzdValue, soaDirtyMask)),
+                                        PointerType::get(m_builder.getInt64Ty(), 0));
+                                    Value *oldMask = m_builder.CreateLoad(m_builder.getInt64Ty(), maskPtr, "soa_dmask");
+                                    Value *newMask = m_builder.CreateOr(oldMask, m_builder.getInt64(1ULL << it->second), "soa_dmask_n");
+                                    m_builder.CreateStore(newMask, maskPtr);
+                                }
+                            }
+                            return nativeRhs;
+                        }
                         if (isCompound)
                         {
-                            Value *oldVal = m_builder.CreateCall(getRtFunc("rt_tzd_get_field_d"), {obj, m_builder.getInt32(it->second)});
+                            Value *oldVal = emitFastGetFieldDouble(obj, it->second);
                             nativeRhs = emitCompoundNative(oldVal, nativeRhs);
                         }
-                        m_builder.CreateCall(getRtFunc("rt_tzd_set_field_d"), {obj, m_builder.getInt32(it->second), nativeRhs});
+                        emitFastSetFieldDouble(obj, it->second, nativeRhs);
                         return nativeRhs;
                     }
                     else if (isInt)
@@ -10038,21 +12574,25 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
                         m_builder.CreateCall(getRtFunc("rt_tzd_set_field_val"), {obj, m_builder.getInt32(it->second), boxedRhs});
                         return boxedRhs;
                     }
+                    }
                 }
             }
         }
 
         Value *nameStr = m_builder.CreateGlobalStringPtr(memberName);
-        TzdSelector sel = internSelectorConstant(memberName);
+        Value *selVal = emitSelectorValue(memberName);
         Value *boxedRhs = boxToTzdValue(rhs);
-        Value *fieldPtr = m_builder.CreateCall(getRtFunc("rt_tzd_get_member"),
-                                               {obj, m_builder.getInt32((int32_t)sel), nameStr});
+        GlobalVariable *ic = new GlobalVariable(*m_module, m_builder.getInt64Ty(), false,
+                                                GlobalValue::InternalLinkage, m_builder.getInt64(0), "store_ic");
         if (isCompound)
         {
+            Value *fieldPtr = m_builder.CreateCall(getRtFunc("rt_tzd_get_member_ic"),
+                                                   {obj, selVal, nameStr, ic});
             const char *opFn = getCompoundRtFn(opText);
             boxedRhs = m_builder.CreateCall(getRtFunc(opFn), {fieldPtr, boxedRhs});
         }
-        m_builder.CreateCall(getRtFunc("rt_store_field_ptr"), {fieldPtr, boxedRhs});
+        m_builder.CreateCall(getRtFunc("rt_tzd_set_member_ic"),
+                             {obj, selVal, nameStr, boxedRhs, ic});
         return boxedRhs;
     }
 
@@ -10062,7 +12602,7 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
     {
         m_varFieldAllocas[name] = m_lastNewFieldAllocas;
         m_lastNewFieldAllocas.clear();
-        std::string newClass = deduceExprClassName(ctx->expression(1), m_varClassTypes, m_currentClassDef);
+        std::string newClass = deduceExprClassName(ctx->expression(1), m_varClassTypes, m_currentClassDef, &m_arrayElemClass);
         if (!newClass.empty())
         {
             m_varClassTypes[name] = newClass;
@@ -10072,8 +12612,46 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
             return rhs;
         }
     }
+    else if (!isCompound && m_varFieldAllocas.count(name))
+    {
+        std::string rhsId = getExprIdentifier(ctx->expression(1));
+        auto rhsFIt = !rhsId.empty() ? m_varFieldAllocas.find(rhsId) : m_varFieldAllocas.end();
+        if (rhsFIt != m_varFieldAllocas.end() && !rhsFIt->second.empty())
+        {
+            auto &dstSlots = m_varFieldAllocas[name];
+            for (const auto &kv : rhsFIt->second)
+            {
+                auto dIt = dstSlots.find(kv.first);
+                if (dIt != dstSlots.end() && dIt->second && kv.second)
+                {
+                    Value *fv = m_builder.CreateLoad(m_doubleTy, kv.second, rhsId + "_" + kv.first);
+                    m_builder.CreateStore(fv, dIt->second);
+                }
+            }
+        }
+        else
+        {
+            m_varFieldAllocas.erase(name);
+        }
+    }
+    if (!isCompound && m_localInstancePtrs.count(name))
+    {
+        std::string rhsId = getExprIdentifier(ctx->expression(1));
+        if (!rhsId.empty() && m_localInstancePtrs.count(rhsId))
+        {
+            Value *rInst = m_builder.CreateLoad(m_ptrTy, m_localInstancePtrs[rhsId], rhsId + "_inst_cp");
+            m_builder.CreateStore(rInst, m_localInstancePtrs[name]);
+            if (!m_localCompactInsts.count(rhsId))
+                m_localCompactInsts.erase(name);
+        }
+        else
+        {
+            m_localInstancePtrs.erase(name);
+            m_localCompactInsts.erase(name);
+        }
+    }
 
-    std::string newClass = deduceExprClassName(ctx->expression(1), m_varClassTypes, m_currentClassDef);
+    std::string newClass = deduceExprClassName(ctx->expression(1), m_varClassTypes, m_currentClassDef, &m_arrayElemClass);
     if (!newClass.empty())
     {
         m_varClassTypes[name] = newClass;
@@ -10096,7 +12674,15 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
             }
         }
     }
-    if (!expectedType.empty() && expectedType != "var" && expectedType != "any" && expectedType != "auto")
+    auto isNumericTypeName = [](const std::string &t) -> bool {
+        return t == "double" || t == "float" || t == "int" || t == "long" ||
+               t == "i64" || t == "i32" || t == "short" || t == "byte" ||
+               t == "u8" || t == "sbyte" || t == "uint" || t == "ulong" || t == "ushort";
+    };
+    bool rhsIsNativeNum = rhs && (rhs->getType()->isDoubleTy() ||
+                                  (rhs->getType()->isIntegerTy() && !rhs->getType()->isIntegerTy(1)));
+    if (!expectedType.empty() && expectedType != "var" && expectedType != "any" && expectedType != "auto" &&
+        !(rhsIsNativeNum && isNumericTypeName(expectedType)))
     {
         Value *boxedRhs = boxToTzdValue(rhs);
         Value *nameStr = m_builder.CreateGlobalStringPtr(name);
@@ -10176,12 +12762,24 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
                 if (isFloat)
                 {
                     Value *nativeRhs = castToNativeDouble(rhs);
+                    if (m_localInstancePtrs.count("this"))
+                    {
+                        Value *instPtr = m_builder.CreateLoad(m_ptrTy, m_localInstancePtrs["this"], "this_inst");
+                        bool knownCompact = (m_localCompactInsts.count("this") > 0);
+                        if (isCompound)
+                        {
+                            Value *oldVal = emitFastGetFieldDoubleFromInst(instPtr, thisPtr, it->second, knownCompact);
+                            nativeRhs = emitCompoundNative(oldVal, nativeRhs);
+                        }
+                        emitFastSetFieldDoubleFromInst(instPtr, thisPtr, it->second, nativeRhs, knownCompact);
+                        return nativeRhs;
+                    }
                     if (isCompound)
                     {
-                        Value *oldVal = m_builder.CreateCall(getRtFunc("rt_tzd_get_field_d"), {thisPtr, m_builder.getInt32(it->second)});
+                        Value *oldVal = emitFastGetFieldDouble(thisPtr, it->second);
                         nativeRhs = emitCompoundNative(oldVal, nativeRhs);
                     }
-                    m_builder.CreateCall(getRtFunc("rt_tzd_set_field_d"), {thisPtr, m_builder.getInt32(it->second), nativeRhs});
+                    emitFastSetFieldDouble(thisPtr, it->second, nativeRhs);
                     return nativeRhs;
                 }
                 else if (isInt)
@@ -10222,7 +12820,8 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
 
     if ((rhs->getType()->isDoubleTy() || rhs->getType()->isIntegerTy()) &&
         !m_namedValues.count(name) &&
-        !m_namedValues.count("this"))
+        !m_namedValues.count("this") &&
+        m_declaredLocals.count(name))
     {
         Value *dVal = castToNativeDouble(rhs);
         AllocaInst *alloc = CreateEntryBlockAlloca(m_doubleTy, nullptr, name + "_native");
@@ -10291,17 +12890,29 @@ std::any TzdCompiler::visitAssignmentExpr(TzdLangParser::AssignmentExprContext *
     {
         // 【核心修复：复用已分配的稳定指针，原地修改】
         Value *destPtr = m_builder.CreateLoad(m_ptrTy, m_namedValues[name]);
-        m_builder.CreateCall(getRtFunc("rt_copy_value"), {destPtr, boxedRhs});
-        Value *nameStr = m_builder.CreateGlobalStringPtr(name);
-        m_builder.CreateCall(getRtFunc("rt_store_var"), {nameStr, destPtr});
+        std::string rhsId = !isCompound ? getExprIdentifier(ctx->expression(1)) : "";
+        bool fastInst = !isCompound && (m_localInstancePtrs.count(name) > 0 || (!rhsId.empty() && m_localInstancePtrs.count(rhsId) > 0));
+        if (fastInst)
+            emitFastCopyInstanceValue(destPtr, boxedRhs);
+        else
+            m_builder.CreateCall(getRtFunc("rt_copy_value"), {destPtr, boxedRhs});
+        if (!isCompound && !rhsId.empty() && m_varClassTypes.count(rhsId) && !m_varClassTypes.count(name))
+            m_varClassTypes[name] = m_varClassTypes[rhsId];
+        if (!isCompound && !rhsId.empty() && m_localCompactInsts.count(rhsId) && m_localInstancePtrs.count(name))
+            m_localCompactInsts.insert(name);
+        if (!m_declaredLocals.count(name))
+        {
+            Value *nameStr = m_builder.CreateGlobalStringPtr(name);
+            m_builder.CreateCall(getRtFunc("rt_store_var"), {nameStr, destPtr});
+        }
     }
     else if (m_namedValues.count("this"))
     {
         Value *thisPtr = m_builder.CreateLoad(m_ptrTy, m_namedValues["this"]);
         Value *nameStr = m_builder.CreateGlobalStringPtr(name);
-        TzdSelector sel = internSelectorConstant(name);
+        Value *selVal = emitSelectorValue(name);
         m_builder.CreateCall(getRtFunc("rt_tzd_store_member"),
-                             {thisPtr, m_builder.getInt32((int32_t)sel), nameStr, boxedRhs});
+                             {thisPtr, selVal, nameStr, boxedRhs});
     }
     else
     {
@@ -10461,28 +13072,145 @@ std::any TzdCompiler::visitNewExpr(TzdLangParser::NewExprContext *ctx)
 
         m_lastNewFieldAllocas = newSlots;
 
-        if (s_compilingNativeWorker)
+            if (s_suppressNextNewAlloc)
         {
-            // Inside specialized native worker: pure stack scalar replacement without heap allocation!
+            // Pure stack scalar replacement without heap/pool allocation!
             return (Value *)ConstantPointerNull::get(cast<PointerType>(m_ptrTy));
         }
 
-        // Outside native worker (or escaped to interpreter): construct instance fast if all fields are numeric
-        if (allArgsAreDoubles && argCount > 0)
+        // Outside native worker (or escaped to interpreter): inline bump-pointer arena CompactNumeric allocation!
+        if (allArgsAreDoubles && (argCount > 0 || def->constructors.empty()))
         {
-            Value *valsArray = CreateEntryBlockAlloca(m_doubleTy, m_builder.getInt32(argCount), "sroa_vals");
+            std::unordered_map<int, Value *> idxToVal;
+            for (const auto &fPair : def->fieldNameToIndex)
+            {
+                int fIdx = fPair.second;
+                double d = 0.0;
+                if (fIdx >= 0 && fIdx < (int)def->defaultFieldValues.size())
+                {
+                    const auto &defVal = def->defaultFieldValues[fIdx];
+                    if (defVal.type == TzdValue::DOUBLE || defVal.type == TzdValue::FLOAT)
+                        d = defVal.dVal;
+                    else if (defVal.type == TzdValue::INT || defVal.type == TzdValue::LONG)
+                        d = (double)defVal.lVal;
+                }
+                idxToVal[fIdx] = ConstantFP::get(m_doubleTy, d);
+            }
             for (int i = 0; i < argCount; ++i)
             {
-                Value *ptr = m_builder.CreateGEP(m_doubleTy, valsArray, m_builder.getInt32(i));
-                m_builder.CreateStore(evaluatedDoubles[i], ptr);
+                if (i < (int)fieldNames.size())
+                {
+                    int fIdx = def->getFieldIndex(fieldNames[i]);
+                    if (fIdx >= 0)
+                        idxToVal[fIdx] = evaluatedDoubles[i];
+                }
             }
-            return (Value *)m_builder.CreateCall(getRtFunc("rt_create_inst_sroa"), {name, m_builder.getInt32(argCount), valsArray});
+            std::vector<std::pair<int, Value *>> fieldStores;
+            fieldStores.reserve(idxToVal.size());
+            for (const auto &kv : idxToVal)
+                fieldStores.push_back(kv);
+            return (Value *)emitArenaAllocCompact(className, (int)def->fieldIndices.size(), fieldStores);
+        }
+    }
+    else if (def && !def->fields.empty() && !def->fieldIndices.empty() &&
+             !s_compilingNativeWorker && !s_suppressNextNewAlloc)
+    {
+        std::vector<std::string> mixedFieldNames = resolveConstructorFields(def, argCount);
+        bool canMixedCompact = (!mixedFieldNames.empty() || (argCount == 0 && def->constructors.empty()));
+        if (canMixedCompact)
+        {
+            std::unordered_map<int, Value *> idxToVal;
+            for (const auto &fPair : def->fieldNameToIndex)
+            {
+                int fIdx = fPair.second;
+                if (fIdx < 0 || fIdx >= (int)def->fieldIndices.size())
+                    continue;
+                uint8_t kind = (fIdx < (int)def->compactSlotKinds.size())
+                                   ? def->compactSlotKinds[fIdx]
+                                   : (uint8_t)TzdClassDef::CompactSlotKind::VAL_PTR;
+                TzdValue defVal;
+                if (fIdx < (int)def->defaultFieldValues.size())
+                    defVal = def->defaultFieldValues[fIdx];
+
+                if (kind == (uint8_t)TzdClassDef::CompactSlotKind::DOUBLE)
+                {
+                    double d = (defVal.type == TzdValue::DOUBLE || defVal.type == TzdValue::FLOAT) ? defVal.dVal
+                             : (defVal.type == TzdValue::INT || defVal.type == TzdValue::LONG) ? (double)defVal.lVal
+                             : 0.0;
+                    idxToVal[fIdx] = ConstantFP::get(m_doubleTy, d);
+                }
+                else if (kind == (uint8_t)TzdClassDef::CompactSlotKind::INT64)
+                {
+                    int64_t iv = (defVal.type == TzdValue::INT || defVal.type == TzdValue::LONG) ? (int64_t)defVal.lVal
+                               : (defVal.type == TzdValue::DOUBLE || defVal.type == TzdValue::FLOAT) ? (int64_t)defVal.dVal
+                               : 0;
+                    idxToVal[fIdx] = m_builder.getInt64(iv);
+                }
+                else if (kind == (uint8_t)TzdClassDef::CompactSlotKind::BOOL)
+                {
+                    int64_t bv = (defVal.type == TzdValue::BOOL && defVal.bVal) ? 1 : 0;
+                    idxToVal[fIdx] = m_builder.getInt64(bv);
+                }
+                else
+                {
+                    idxToVal[fIdx] = ConstantPointerNull::get(cast<PointerType>(m_ptrTy));
+                }
+            }
+
+            for (int i = 0; i < argCount; ++i)
+            {
+                Value *argRaw = std::any_cast<Value *>(visit(exprs[i]));
+                if (i < (int)mixedFieldNames.size())
+                {
+                    int fIdx = def->getFieldIndex(mixedFieldNames[i]);
+                    if (fIdx >= 0 && fIdx < (int)def->fieldIndices.size())
+                    {
+                        uint8_t kind = (fIdx < (int)def->compactSlotKinds.size())
+                                           ? def->compactSlotKinds[fIdx]
+                                           : (uint8_t)TzdClassDef::CompactSlotKind::VAL_PTR;
+                        if (kind == (uint8_t)TzdClassDef::CompactSlotKind::DOUBLE)
+                        {
+                            idxToVal[fIdx] = castToNativeDouble(argRaw);
+                        }
+                        else if (kind == (uint8_t)TzdClassDef::CompactSlotKind::INT64)
+                        {
+                            Value *dArg = castToNativeDouble(argRaw);
+                            idxToVal[fIdx] = m_builder.CreateFPToSI(dArg, m_builder.getInt64Ty(), "ctor_i64");
+                        }
+                        else if (kind == (uint8_t)TzdClassDef::CompactSlotKind::BOOL)
+                        {
+                            if (argRaw->getType()->isIntegerTy(1))
+                                idxToVal[fIdx] = m_builder.CreateZExt(argRaw, m_builder.getInt64Ty(), "ctor_b64");
+                            else
+                            {
+                                Value *dArg = castToNativeDouble(argRaw);
+                                Value *nz = m_builder.CreateFCmpONE(dArg, ConstantFP::get(m_doubleTy, 0.0), "ctor_b1");
+                                idxToVal[fIdx] = m_builder.CreateZExt(nz, m_builder.getInt64Ty(), "ctor_b64");
+                            }
+                        }
+                        else
+                        {
+                            Value *boxed = boxToTzdValue(argRaw);
+                            idxToVal[fIdx] = m_builder.CreateCall(getRtFunc("rt_stabilize_value"), {boxed});
+                        }
+                    }
+                }
+            }
+
+            std::vector<std::pair<int, Value *>> fieldStores;
+            fieldStores.reserve(idxToVal.size());
+            for (const auto &kv : idxToVal)
+                fieldStores.push_back(kv);
+            return (Value *)emitArenaAllocCompact(className, (int)def->fieldIndices.size(), fieldStores, TzdInstance::FLAG_COMPACT_MIXED);
         }
     }
 
     int slotCount = argCount > 0 ? argCount : 1;
     Value *argsArray = CreateEntryBlockAlloca(m_tzdValueTy, m_builder.getInt32(slotCount), "ctor_args");
-    m_builder.CreateCall(getRtFunc("rt_init_tzd_value"), {argsArray, m_builder.getInt32(slotCount)});
+    if (argCount > 0)
+    {
+        m_builder.CreateCall(getRtFunc("rt_init_tzd_value"), {argsArray, m_builder.getInt32(argCount)});
+    }
 
     for (int i = 0; i < argCount; ++i)
     {
@@ -10498,7 +13226,11 @@ std::any TzdCompiler::visitNewExpr(TzdLangParser::NewExprContext *ctx)
         }
     }
 
-    Value *instRes = (Value *)m_builder.CreateCall(getRtFunc("rt_create_inst_args"), {name, m_builder.getInt32(argCount), argsArray});
+    ArrayType *newIcArrTy = ArrayType::get(m_builder.getInt64Ty(), 2);
+    GlobalVariable *newIc = new GlobalVariable(*m_module, newIcArrTy, false,
+                                               GlobalValue::InternalLinkage,
+                                               ConstantAggregateZero::get(newIcArrTy), "new_ic");
+    Value *instRes = (Value *)m_builder.CreateCall(getRtFunc("rt_create_inst_args_ic"), {name, m_builder.getInt32(argCount), argsArray, newIc});
     if (argCount > 0)
     {
         m_builder.CreateCall(getRtFunc("rt_destruct_values"), {argsArray, m_builder.getInt32(argCount)});
@@ -10570,6 +13302,10 @@ std::any TzdCompiler::visitMemberAccessExpr(TzdLangParser::MemberAccessExprConte
     {
         obj = m_builder.CreateLoad(m_ptrTy, m_namedValues[objName]);
     }
+    else if (m_localArrayElems.count(objName) || (m_localCompactInsts.count(objName) && m_localInstancePtrs.count(objName)))
+    {
+        obj = ConstantPointerNull::get(cast<PointerType>(m_ptrTy));
+    }
     else
     {
         obj = std::any_cast<Value *>(visit(ctx->atom()));
@@ -10592,6 +13328,10 @@ std::any TzdCompiler::visitMemberAccessExpr(TzdLangParser::MemberAccessExprConte
     {
         targetClass = m_varClassTypes[objName];
     }
+    else
+    {
+        targetClass = deduceExprClassName(ctx->atom(), m_varClassTypes, m_currentClassDef, &m_arrayElemClass);
+    }
     if (!targetClass.empty())
     {
         TzdClassDef *cls = TzdOopManager::getClass(targetClass);
@@ -10601,12 +13341,37 @@ std::any TzdCompiler::visitMemberAccessExpr(TzdLangParser::MemberAccessExprConte
             if (it != cls->fieldNameToIndex.end())
             {
                 ClassField *f = cls->findField(memberName);
+                const TzdClassDef *declCls = (f && !f->declaringClass.empty()) ? TzdOopManager::getClass(f->declaringClass) : cls;
+                bool canAccess = !f || TzdClassDef::canAccessMember(f->isPrivate, f->isProtected, declCls, m_currentClassDef);
+                if (canAccess)
+                {
                 bool isFloat = f && (f->type == "float" || f->type == "double");
                 bool isInt = f && (f->type == "int" || f->type == "i64" || f->type == "long");
                 if (isFloat)
                 {
-                    return (Value *)m_builder.CreateCall(getRtFunc("rt_tzd_get_field_d"),
-                                                         {obj, m_builder.getInt32(it->second)});
+                    auto elemRefIt = m_localArrayElems.find(objName);
+                    if (elemRefIt != m_localArrayElems.end() && elemRefIt->second.idxI64)
+                    {
+                        auto hIt = m_hoistedArrays.find(elemRefIt->second.arrName);
+                        if (hIt != m_hoistedArrays.end() && hIt->second.inFastLoop)
+                        {
+                            auto chIt = hIt->second.soaFieldPtrs.find(it->second);
+                            if (chIt != hIt->second.soaFieldPtrs.end() && chIt->second)
+                            {
+                                Value *slot = m_builder.CreateGEP(m_doubleTy, chIt->second, elemRefIt->second.idxI64, objName + "_soa_" + memberName);
+                                llvm::LoadInst *soaLd = m_builder.CreateLoad(m_doubleTy, slot, objName + "_soa_val");
+                                soaLd->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(m_context, {}));
+                                return (Value *)soaLd;
+                            }
+                        }
+                    }
+                    if (m_localInstancePtrs.count(objName))
+                    {
+                        Value *instPtr = m_builder.CreateLoad(m_ptrTy, m_localInstancePtrs[objName], objName + "_inst");
+                        bool knownCompact = (m_localCompactInsts.count(objName) > 0);
+                        return (Value *)emitFastGetFieldDoubleFromInst(instPtr, obj, it->second, knownCompact);
+                    }
+                    return (Value *)emitFastGetFieldDouble(obj, it->second);
                 }
                 else if (isInt)
                 {
@@ -10618,16 +13383,17 @@ std::any TzdCompiler::visitMemberAccessExpr(TzdLangParser::MemberAccessExprConte
                     return (Value *)m_builder.CreateCall(getRtFunc("rt_tzd_get_field_val"),
                                                          {obj, m_builder.getInt32(it->second)});
                 }
+                }
             }
         }
     }
 
     Value *name = m_builder.CreateGlobalStringPtr(memberName);
-    TzdSelector sel = internSelectorConstant(memberName);
+    Value *selVal = emitSelectorValue(memberName);
     GlobalVariable *ic = new GlobalVariable(*m_module, m_builder.getInt64Ty(), false,
                                             GlobalValue::InternalLinkage, m_builder.getInt64(0), "ic");
     return (Value *)m_builder.CreateCall(getRtFunc("rt_tzd_get_member_ic"),
-                                         {obj, m_builder.getInt32((int32_t)sel), name, ic});
+                                         {obj, selVal, name, ic});
 }
 
 std::any TzdCompiler::visitReturnStmt(TzdLangParser::ReturnStmtContext *ctx)
@@ -10635,6 +13401,23 @@ std::any TzdCompiler::visitReturnStmt(TzdLangParser::ReturnStmtContext *ctx)
     Value *retValRaw = nullptr;
     if (ctx->expression())
     {
+        if (!s_currentCompilingFuncName.empty() && s_inlineReturnStack.empty())
+        {
+            std::string retCls = deduceExprClassName(ctx->expression(), m_varClassTypes, m_currentClassDef, &m_arrayElemClass);
+            std::lock_guard<std::mutex> lk(s_funcReturnClassMtx);
+            if (!retCls.empty())
+            {
+                auto rIt = s_funcReturnClass.find(s_currentCompilingFuncName);
+                if (rIt == s_funcReturnClass.end())
+                    s_funcReturnClass[s_currentCompilingFuncName] = retCls;
+                else if (rIt->second != retCls)
+                    rIt->second = "__MIXED__";
+            }
+            else
+            {
+                s_funcReturnClass[s_currentCompilingFuncName] = "__MIXED__";
+            }
+        }
         bool isCall = (getAsCallExpr(ctx->expression()) != nullptr) && s_inlineReturnStack.empty();
         bool oldTailState = s_inTailPosition;
         s_inTailPosition = isCall;
@@ -10661,11 +13444,13 @@ std::any TzdCompiler::visitReturnStmt(TzdLangParser::ReturnStmtContext *ctx)
         return std::any();
     }
 
-    // ======= 强制展开回收动作 (防止 try 块内 return 导致 jmp_buf 泄露) =======
-    for (auto it = s_tryJmpBufStack.rbegin(); it != s_tryJmpBufStack.rend(); ++it)
+    // ======= 强制展开回收动作 (防止 try 块内 return 导致 jmp_buf 泄露；内联返回仅展开内联体自身的 try 块) =======
+    size_t tryStackBase = s_inlineReturnStack.empty() ? 0 : s_inlineReturnStack.back().tryStackBase;
+    for (size_t idx = s_tryJmpBufStack.size(); idx > tryStackBase; --idx)
     {
-        m_builder.CreateCall(getRtFunc("rt_set_catch_jmp"), {std::get<1>(*it)});
-        m_builder.CreateCall(getRtFunc("rt_free_jmp_buf"), {std::get<0>(*it)});
+        const auto &entry = s_tryJmpBufStack[idx - 1];
+        m_builder.CreateCall(getRtFunc("rt_set_catch_jmp"), {std::get<1>(entry)});
+        m_builder.CreateCall(getRtFunc("rt_free_jmp_buf"), {std::get<0>(entry)});
     }
     // =========================================================================
 
@@ -10692,11 +13477,49 @@ std::any TzdCompiler::visitReturnStmt(TzdLangParser::ReturnStmtContext *ctx)
         return std::any((Value *)nullptr);
     }
 
+    if (!m_currentReturnType.empty() && m_currentReturnType != "void" &&
+        m_currentReturnType != "var" && m_currentReturnType != "auto" &&
+        m_currentReturnType != "any" && m_currentReturnType != "object")
+    {
+        if (retValRaw && (retValRaw->getType()->isDoubleTy() || retValRaw->getType()->isIntegerTy()))
+        {
+            if (isExplicitNumericType(m_currentReturnType))
+            {
+                if (isIntDeclaredType(m_currentReturnType) && retValRaw->getType()->isDoubleTy())
+                {
+                    Value *i64Val = m_builder.CreateFPToSI(retValRaw, m_builder.getInt64Ty(), "ret_trunc");
+                    retValRaw = m_builder.CreateSIToFP(i64Val, m_doubleTy, "ret_i2d");
+                }
+            }
+            else
+            {
+                Value *boxed = boxToTzdValue(retValRaw);
+                Value *nameStr = m_builder.CreateGlobalStringPtr("<return>");
+                Value *typeStr = m_builder.CreateGlobalStringPtr(m_currentReturnType);
+                m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, boxed});
+                retValRaw = boxed;
+            }
+        }
+        else if (retValRaw)
+        {
+            Value *boxed = boxToTzdValue(retValRaw);
+            Value *nameStr = m_builder.CreateGlobalStringPtr("<return>");
+            Value *typeStr = m_builder.CreateGlobalStringPtr(m_currentReturnType);
+            m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, boxed});
+            retValRaw = boxed;
+        }
+    }
+
     if (m_currentRetPtr && !isa<ConstantPointerNull>(m_currentRetPtr))
     {
         if (retValRaw && retValRaw->getType()->isDoubleTy())
         {
             m_builder.CreateCall(getRtFunc("rt_store_native_to_ptr"), {m_currentRetPtr, retValRaw});
+        }
+        else if (retValRaw && retValRaw->getType()->isIntegerTy(1))
+        {
+            Value *boxed = boxToTzdValue(retValRaw);
+            m_builder.CreateCall(getRtFunc("rt_write_fast_ret"), {m_currentRetPtr, boxed});
         }
         else if (retValRaw && retValRaw->getType()->isIntegerTy())
         {
@@ -10760,7 +13583,23 @@ std::any TzdCompiler::visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmtCon
         }
     }
 
-    std::string dllPath = attrs["dll"];
+    std::string dllPath;
+#ifdef _WIN32
+    for (const char *k : {"dll_win", "win", "windows", "dll"}) {
+        auto it = attrs.find(k);
+        if (it != attrs.end() && !it->second.empty()) { dllPath = it->second; break; }
+    }
+#elif defined(__APPLE__)
+    for (const char *k : {"dll_macos", "macos", "dylib", "dll"}) {
+        auto it = attrs.find(k);
+        if (it != attrs.end() && !it->second.empty()) { dllPath = it->second; break; }
+    }
+#else
+    for (const char *k : {"dll_linux", "linux", "so", "dll"}) {
+        auto it = attrs.find(k);
+        if (it != attrs.end() && !it->second.empty()) { dllPath = it->second; break; }
+    }
+#endif
     std::string realFuncName = attrs.count("fun") ? attrs["fun"] : funcName;
     void *procAddr = nullptr;
 
@@ -10768,12 +13607,14 @@ std::any TzdCompiler::visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmtCon
     HMODULE hLib = LoadLibraryA(dllPath.c_str());
     if (hLib)
     {
+        tzd_invoke_native_onload((void *)hLib, g_CurrentInterpreter);
         procAddr = (void *)GetProcAddress(hLib, realFuncName.c_str());
     }
 #else
     void *hLib = dlopen(dllPath.c_str(), RTLD_LAZY);
     if (hLib)
     {
+        tzd_invoke_native_onload(hLib, g_CurrentInterpreter);
         procAddr = dlsym(hLib, realFuncName.c_str());
     }
 #endif
@@ -10800,6 +13641,15 @@ std::any TzdCompiler::visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmtCon
 
     return std::any();
 }
+std::any TzdCompiler::visitModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext *ctx)
+{
+    if (ctx && ctx->moduleDeclaration() && ctx->moduleDeclaration()->block())
+    {
+        return visit(ctx->moduleDeclaration()->block());
+    }
+    return std::any((Value *)nullptr);
+}
+
 std::any TzdCompiler::visitClassDeclStmt(TzdLangParser::ClassDeclStmtContext *ctx)
 {
     return visit(ctx->classDeclaration());
@@ -10900,9 +13750,7 @@ std::any TzdCompiler::visitMapLiteralExpr(TzdLangParser::MapLiteralExprContext *
 
             if (isStaticStr)
             {
-                const char *internedKey = internStringLiteral(staticKey)->sVal.c_str();
-                Value *keyPtrVal = m_builder.getInt64((uint64_t)internedKey);
-                Value *keyPtr = m_builder.CreateIntToPtr(keyPtrVal, m_ptrTy);
+                Value *keyPtr = m_builder.CreateGlobalStringPtr(staticKey);
                 m_builder.CreateCall(getRtFunc("rt_map_set_str"), {mapVal, keyPtr, boxedVal});
             }
             else if (keyCtx->expression())
@@ -10957,10 +13805,15 @@ std::any TzdCompiler::visitIndexExpr(TzdLangParser::IndexExprContext *ctx)
         }
         else
         {
-            idxI64 = m_builder.CreateFPToSI(index_raw, m_builder.getInt64Ty(), "idx_i64");
+            Value *inFiniteRange = m_builder.CreateAnd(
+                m_builder.CreateFCmpOGE(index_raw, ConstantFP::get(m_doubleTy, 0.0)),
+                m_builder.CreateFCmpOLT(index_raw, ConstantFP::get(m_doubleTy, 4294967296.0)),
+                "idx_finite_ok");
+            Value *safeIdx = m_builder.CreateSelect(inFiniteRange, index_raw, ConstantFP::get(m_doubleTy, -1.0), "idx_safe_f");
+            idxI64 = m_builder.CreateFPToSI(safeIdx, m_builder.getInt64Ty(), "idx_i64");
         }
 
-        if (hIt != m_hoistedArrays.end())
+        if (hIt != m_hoistedArrays.end() && !hIt->second.isInstArray)
         {
             if ((hIt->second.inFastLoop || s_compilingNativeWorker) &&
                 (hIt->second.safeIndexVar.empty() || hIt->second.safeIndexVar == idxExprText || s_compilingNativeWorker))
@@ -11003,7 +13856,7 @@ std::any TzdCompiler::visitIndexExpr(TzdLangParser::IndexExprContext *ctx)
             m_builder.SetInsertPoint(mergeLoadBB);
             return (Value *)m_builder.CreateLoad(m_ptrTy, resSlot, "final_elem_val");
         }
-        return (Value *)m_builder.CreateCall(getRtFunc("rt_get_index_fast"), {container, index_raw});
+        return (Value *)emitFastArrayIndexPtr(container, idxI64, index_raw);
     }
     if (auto *constFP = llvm::dyn_cast<llvm::ConstantFP>(index_raw))
     {
@@ -11031,8 +13884,18 @@ std::any TzdCompiler::visitMultiplicativeExpr(TzdLangParser::MultiplicativeExprC
 
     // If either operand is a pointer (BIGINT/RATIONAL/string/etc.), use
     // runtime functions which handle all TzdValue types correctly.
+    // Fast-path: in native worker, '/' and (numeric * TzdValue*) unbox inline without boxing!
     if (L->getType()->isPointerTy() || R->getType()->isPointerTy())
     {
+        bool lNum = L->getType()->isDoubleTy() || (L->getType()->isIntegerTy() && !L->getType()->isIntegerTy(1));
+        bool rNum = R->getType()->isDoubleTy() || (R->getType()->isIntegerTy() && !R->getType()->isIntegerTy(1));
+        if ((ctx->DIV() && (lNum || rNum)) || (ctx->MUL() && lNum))
+        {
+            Value *dL = L->getType()->isPointerTy() ? inlineToDoubleFast(L) : castToNativeDouble(L);
+            Value *dR = R->getType()->isPointerTy() ? inlineToDoubleFast(R) : castToNativeDouble(R);
+            return std::any(ctx->MUL() ? (Value *)m_builder.CreateFMul(dL, dR, "multmp")
+                                       : (Value *)m_builder.CreateFDiv(dL, dR, "divtmp"));
+        }
         Value *boxedL = boxToTzdValue(L);
         Value *boxedR = boxToTzdValue(R);
         const char *fnName = ctx->MUL() ? "rt_op_mul" : (ctx->DIV() ? "rt_op_div" : "rt_op_mod");
@@ -11067,7 +13930,11 @@ std::any TzdCompiler::visitMultiplicativeExpr(TzdLangParser::MultiplicativeExprC
     {
         if (isIntegerValuedExpr(ctx->expression(0)) && isIntegerValuedExpr(ctx->expression(1)))
         {
-            Value *i64L = m_builder.CreateFPToSI(L, m_builder.getInt64Ty(), "rem_lhs_i64");
+            std::string lhsText = ctx->expression(0)->getText();
+            auto sIt = m_shadowI64IndVars.find(lhsText);
+            Value *i64L = (sIt != m_shadowI64IndVars.end())
+                              ? (Value *)m_builder.CreateLoad(m_builder.getInt64Ty(), sIt->second, lhsText + "_rem_i64")
+                              : (Value *)m_builder.CreateFPToSI(L, m_builder.getInt64Ty(), "rem_lhs_i64");
             Value *i64R = m_builder.CreateFPToSI(R, m_builder.getInt64Ty(), "rem_rhs_i64");
             Value *i64Rem = m_builder.CreateSRem(i64L, i64R, "rem_i64");
             res = m_builder.CreateSIToFP(i64Rem, m_doubleTy, "rem_d");
@@ -11434,14 +14301,14 @@ bool TzdCompiler::emitMemberIncDec(llvm::Value *&result, TzdLangParser::Expressi
     Value *obj = std::any_cast<Value *>(visit(memCtx->atom()));
     std::string memberName = memCtx->IDENTIFIER()->getText();
     Value *nameStr = m_builder.CreateGlobalStringPtr(memberName);
-    TzdSelector sel = internSelectorConstant(memberName);
+    Value *selVal = emitSelectorValue(memberName);
     Value *oldVal = m_builder.CreateCall(getRtFunc("rt_tzd_get_member"),
-                                         {obj, m_builder.getInt32((int32_t)sel), nameStr});
+                                         {obj, selVal, nameStr});
     Value *one = m_builder.CreateCall(getRtFunc("rt_create_num"), {ConstantFP::get(m_doubleTy, 1.0)});
     const char *opFunc = isInc ? "rt_op_add" : "rt_op_sub";
     Value *newVal = m_builder.CreateCall(getRtFunc(opFunc), {oldVal, one});
     m_builder.CreateCall(getRtFunc("rt_tzd_store_member"),
-                         {obj, m_builder.getInt32((int32_t)sel), nameStr, newVal});
+                         {obj, selVal, nameStr, newVal});
     result = isPrefix ? newVal : oldVal;
     return true;
 }
@@ -11547,9 +14414,9 @@ std::any TzdCompiler::visitPostfixExpr(TzdLangParser::PostfixExprContext *ctx)
     {
         Value *thisPtr = m_builder.CreateLoad(m_ptrTy, m_namedValues["this"]);
         Value *nameStr = m_builder.CreateGlobalStringPtr(name);
-        TzdSelector sel = internSelectorConstant(name);
+        Value *selVal = emitSelectorValue(name);
         m_builder.CreateCall(getRtFunc("rt_tzd_store_member"),
-                             {thisPtr, m_builder.getInt32((int32_t)sel), nameStr, boxedNew});
+                             {thisPtr, selVal, nameStr, boxedNew});
     }
     else
     {
@@ -11734,10 +14601,10 @@ std::any TzdCompiler::visitEqualityExpr(TzdLangParser::EqualityExprContext *ctx)
             return std::any((Value *)m_builder.CreateFCmpONE(dL, dR, "netmp"));
     }
 
-    // Fallback: boxed path for string/object comparison
+    // Fallback: boxed path for string/object comparison (direct i1 return, zero pool alloc)
     Value *boxedL = boxToTzdValue(L);
     Value *boxedR = boxToTzdValue(R);
-    const char *func = ctx->EEQ() ? "rt_op_eq" : "rt_op_ne";
+    const char *func = ctx->EEQ() ? "rt_op_eq_i1" : "rt_op_ne_i1";
     return (Value *)m_builder.CreateCall(getRtFunc(func), {boxedL, boxedR});
 }
 std::any TzdCompiler::visitLogicalAndExpr(TzdLangParser::LogicalAndExprContext *ctx)
@@ -11881,6 +14748,14 @@ std::any TzdCompiler::visitSuperExpr(TzdLangParser::SuperExprContext *ctx)
     Value *argCount = m_builder.getInt32((unsigned int)args.size() - 1);
     std::vector<Value *> callParams;
     callParams.push_back(thisPtr);
+    if (m_currentClassDef)
+    {
+        callParams.push_back(m_builder.CreateGlobalStringPtr(m_currentClassDef->parentName));
+        callParams.push_back(argCount);
+        for (size_t i = 1; i < args.size(); ++i)
+            callParams.push_back(args[i]);
+        return (Value *)m_builder.CreateCall(getRtFunc("rt_call_super_cls"), callParams);
+    }
     callParams.push_back(argCount);
     for (size_t i = 1; i < args.size(); ++i)
         callParams.push_back(args[i]);
@@ -12046,7 +14921,7 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
     {
         if (TzdClassDef *cls = TzdOopManager::getClass(targetClassName))
         {
-            if (ClassMethod *m = cls->findMethod(targetMethodName))
+            if (ClassMethod *m = cls->findMethod(targetMethodName, exprs.size()))
             {
                 if (m->body)
                 {
@@ -12094,7 +14969,7 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
                 }
                 if (cls)
                 {
-                    if (ClassMethod *m = cls->findMethod(methodName))
+                    if (ClassMethod *m = cls->findMethod(methodName, exprs.size()))
                     {
                         if (m->body)
                         {
@@ -12117,6 +14992,8 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
     }
 
     if (!found || !calleeVal.extra || !calleeVal.extra->funcBody)
+        return false;
+    if (calleeVal.extra->closureScope && !calleeVal.extra->closureScope->empty())
         return false;
 
     // 参数数量匹配校验
@@ -12228,6 +15105,9 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
     auto savedVarClassTypes = m_varClassTypes;
     auto savedClassDef = m_currentClassDef;
     auto savedVarFieldAllocas = m_varFieldAllocas;
+    auto savedLocalInstPtrs = m_localInstancePtrs;
+    auto savedLocalArrElems = m_localArrayElems;
+    auto savedLocalCompactInsts = m_localCompactInsts;
 
     if (!receiverVarName.empty())
     {
@@ -12235,6 +15115,13 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
         if (!slots.empty())
         {
             m_varFieldAllocas["this"] = slots;
+        }
+        auto instIt = savedLocalInstPtrs.find(receiverVarName);
+        if (instIt != savedLocalInstPtrs.end())
+        {
+            m_localInstancePtrs["this"] = instIt->second;
+            if (savedLocalCompactInsts.count(receiverVarName))
+                m_localCompactInsts.insert("this");
         }
     }
     for (size_t i = 0; i < exprs.size(); ++i)
@@ -12244,6 +15131,16 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
         if (!slots.empty() && i < calleeVal.extra->params.size())
         {
             m_varFieldAllocas[calleeVal.extra->params[i]] = slots;
+        }
+        if (i < calleeVal.extra->params.size())
+        {
+            auto instIt = savedLocalInstPtrs.find(argText);
+            if (instIt != savedLocalInstPtrs.end())
+            {
+                m_localInstancePtrs[calleeVal.extra->params[i]] = instIt->second;
+                if (savedLocalCompactInsts.count(argText))
+                    m_localCompactInsts.insert(calleeVal.extra->params[i]);
+            }
         }
     }
 
@@ -12293,20 +15190,32 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
         }
 
         Value *arg = evaluatedArgs[i];
-        bool isParamNumericType = (i < calleeVal.extra->paramTypes.size()) &&
-                                  (calleeVal.extra->paramTypes[i] == "int" || calleeVal.extra->paramTypes[i] == "float" ||
-                                   calleeVal.extra->paramTypes[i] == "double" || calleeVal.extra->paramTypes[i] == "number");
+        std::string pType = (i < calleeVal.extra->paramTypes.size()) ? calleeVal.extra->paramTypes[i] : "";
+        bool isParamNumericType = (pType == "int" || pType == "float" || pType == "double" || pType == "number" ||
+                                   isIntDeclaredType(pType));
         if (arg->getType()->isDoubleTy() || isParamNumericType)
         {
             Value *dArg = castToNativeDouble(arg);
+            if (isIntDeclaredType(pType))
+            {
+                Value *i64Val = m_builder.CreateFPToSI(dArg, m_builder.getInt64Ty(), "inl_param_trunc");
+                dArg = m_builder.CreateSIToFP(i64Val, m_doubleTy, "inl_param_i2d");
+            }
             AllocaInst *alloc = CreateEntryBlockAlloca(m_doubleTy, nullptr, mangled + "_d");
             m_builder.CreateStore(dArg, alloc);
             m_nativeDoubleLocals[pName] = alloc;
         }
         else
         {
+            Value *boxed = boxToTzdValue(arg);
+            if (!pType.empty())
+            {
+                Value *nameStr = m_builder.CreateGlobalStringPtr(pName);
+                Value *typeStr = m_builder.CreateGlobalStringPtr(pType);
+                m_builder.CreateCall(getRtFunc("rt_tzd_check_var_type"), {nameStr, typeStr, boxed});
+            }
             AllocaInst *alloc = CreateEntryBlockAlloca(m_ptrTy, nullptr, mangled);
-            m_builder.CreateStore(boxToTzdValue(arg), alloc);
+            m_builder.CreateStore(boxed, alloc);
             m_namedValues[pName] = alloc;
         }
     }
@@ -12314,10 +15223,14 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
     // 4. 创建内联返回汇合块与返回值槽
     BasicBlock *inlineRetBB = BasicBlock::Create(m_context, "inlined_ret_" + inlineKey, currentFunc);
     AllocaInst *retNativeDouble = CreateEntryBlockAlloca(m_doubleTy, nullptr, "inl_ret_d");
-    AllocaInst *retBoxed = CreateEntryBlockAlloca(m_ptrTy, nullptr, "inl_ret_boxed");
+    AllocaInst *retBoxed = nullptr;
     m_builder.CreateStore(ConstantFP::get(m_doubleTy, 0.0), retNativeDouble);
-    m_builder.CreateStore(m_builder.CreateCall(getRtFunc("rt_create_null")), retBoxed);
-    s_inlineReturnStack.push_back({inlineRetBB, retNativeDouble, retBoxed, returnsDouble});
+    if (!returnsDouble)
+    {
+        retBoxed = CreateEntryBlockAlloca(m_ptrTy, nullptr, "inl_ret_boxed");
+        m_builder.CreateStore(m_builder.CreateCall(getRtFunc("rt_create_null")), retBoxed);
+    }
+    s_inlineReturnStack.push_back({inlineRetBB, retNativeDouble, retBoxed, returnsDouble, s_tryJmpBufStack.size()});
 
     bool savedTail = s_inTailPosition;
     s_inTailPosition = false; // 被内联函数体绝不继承调用方的尾调用状态！
@@ -12328,10 +15241,13 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
     {
         s_currentNativeWorkerFunc = nullptr; // 被内联函数体不能误调用外层函数的 native worker 自递归！
     }
+    auto *savedFunctionBlock = s_currentFunctionBlock;
+    s_currentFunctionBlock = calleeVal.extra->funcBody;
 
     // 5. 遍历并生成被内联函数体 IR
     visit(calleeVal.extra->funcBody);
 
+    s_currentFunctionBlock = savedFunctionBlock;
     s_inTailPosition = savedTail;
     s_tailRecurseBB = savedTailBB;
     s_currentNativeWorkerFunc = savedNativeWorker;
@@ -12362,6 +15278,9 @@ bool TzdCompiler::tryInlineFunction(const std::string &funcName,
     m_varClassTypes = savedVarClassTypes;
     m_currentClassDef = savedClassDef;
     m_varFieldAllocas = savedVarFieldAllocas;
+    m_localInstancePtrs = savedLocalInstPtrs;
+    m_localArrayElems = savedLocalArrElems;
+    m_localCompactInsts = savedLocalCompactInsts;
 
     // 8. 汇合点加载返回值
     m_builder.SetInsertPoint(inlineRetBB);
@@ -12511,8 +15430,11 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
     bool canUseNativeWorker = (directNativeWorker && (int)directNativeWorker->arg_size() == argCount);
     if (canUseNativeWorker)
     {
+        FunctionType *nwFT = directNativeWorker->getFunctionType();
         for (int i = 0; i < argCount; ++i)
         {
+            if (nwFT->getParamType(i)->isPointerTy())
+                continue;
             if (dynamic_cast<TzdLangParser::ArrayLiteralExprContext *>(exprs[i]) ||
                 dynamic_cast<TzdLangParser::TupleLiteralExprContext *>(exprs[i]) ||
                 dynamic_cast<TzdLangParser::MapLiteralExprContext *>(exprs[i]) ||
@@ -12535,6 +15457,7 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
     }
     if (canUseNativeWorker)
     {
+        FunctionType *nwFT = directNativeWorker->getFunctionType();
         std::vector<Value *> callArgs;
         for (int i = 0; i < argCount; ++i)
         {
@@ -12542,7 +15465,10 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
             s_inTailPosition = false;
             Value *argRaw = std::any_cast<Value *>(visit(exprs[i]));
             s_inTailPosition = oldTail;
-            callArgs.push_back(castToNativeDouble(argRaw));
+            if (nwFT->getParamType(i)->isPointerTy())
+                callArgs.push_back(boxToTzdValue(argRaw));
+            else
+                callArgs.push_back(castToNativeDouble(argRaw));
         }
         CallInst *nativeCall = m_builder.CreateCall(directNativeWorker, callArgs);
         nativeCall->setCallingConv(llvm::CallingConv::Fast);
@@ -12555,11 +15481,52 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
                                                             m_builder.getInt32(ctx->getStart()->getCharPositionInLine())});
     }
 
+    if (funcName == "push" && exprs.size() == 2)
+    {
+        std::string arrName = exprs[0]->getText();
+        std::string elemCls = deduceExprClassName(exprs[1], m_varClassTypes, m_currentClassDef, &m_arrayElemClass);
+        if (!elemCls.empty())
+        {
+            auto aIt = m_arrayElemClass.find(arrName);
+            if (aIt == m_arrayElemClass.end())
+                m_arrayElemClass[arrName] = elemCls;
+            else if (aIt->second != elemCls)
+                aIt->second = "__MIXED__";
+        }
+        else
+        {
+            m_arrayElemClass[arrName] = "__MIXED__";
+        }
+        bool oldTail = s_inTailPosition;
+        s_inTailPosition = false;
+        Value *arrPtr = boxToTzdValue(std::any_cast<Value *>(visit(exprs[0])));
+        Value *valPtr = boxToTzdValue(std::any_cast<Value *>(visit(exprs[1])));
+        s_inTailPosition = oldTail;
+        m_builder.CreateCall(getRtFunc("rt_array_push"), {arrPtr, valPtr});
+        return std::any((Value *)arrPtr);
+    }
+
     // 0b. 成员方法与实例分发极速内联 / Direct Native Worker 优化
     if (auto memberCtx = dynamic_cast<TzdLangParser::MemberAccessExprContext *>(ctx->atom()))
     {
         std::string memberName = memberCtx->IDENTIFIER()->getText();
         std::string objText = memberCtx->atom()->getText();
+        if (memberName == "push" && exprs.size() == 1)
+        {
+            std::string elemCls = deduceExprClassName(exprs[0], m_varClassTypes, m_currentClassDef, &m_arrayElemClass);
+            if (!elemCls.empty())
+            {
+                auto aIt = m_arrayElemClass.find(objText);
+                if (aIt == m_arrayElemClass.end())
+                    m_arrayElemClass[objText] = elemCls;
+                else if (aIt->second != elemCls)
+                    aIt->second = "__MIXED__";
+            }
+            else
+            {
+                m_arrayElemClass[objText] = "__MIXED__";
+            }
+        }
         std::string targetClass = "";
         Value *receiverVal = nullptr;
 
@@ -12589,7 +15556,7 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
         }
         else
         {
-            targetClass = deduceExprClassName(memberCtx->atom(), m_varClassTypes, m_currentClassDef);
+            targetClass = deduceExprClassName(memberCtx->atom(), m_varClassTypes, m_currentClassDef, &m_arrayElemClass);
             if (!targetClass.empty())
             {
                 if (s_compilingNativeWorker)
@@ -12605,9 +15572,28 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
 
         if (!targetClass.empty())
         {
-            // 1. AST Inlining
+            TzdClassDef *tDef = TzdOopManager::getClass(targetClass);
+            ClassMethod *tMethod = tDef ? tDef->findMethod(memberName, (size_t)argCount) : nullptr;
+            const TzdClassDef *declCls = (tMethod && !tMethod->declaringClass.empty()) ? TzdOopManager::getClass(tMethod->declaringClass) : tDef;
+            bool canInlineAccess = !tMethod || TzdClassDef::canAccessMember(tMethod->isPrivate, tMethod->isProtected, declCls, m_currentClassDef);
+            bool hasSubclasses = false;
+            if (receiverVal != nullptr)
+            {
+                TzdClassDef *tDef = TzdOopManager::getClass(targetClass);
+                std::string tFull = tDef ? tDef->fullName : targetClass;
+                for (const auto &cp : TzdOopManager::getClasses())
+                {
+                    if (cp.second && !cp.second->parentName.empty() &&
+                        (cp.second->parentName == targetClass || cp.second->parentName == tFull))
+                    {
+                        hasSubclasses = true;
+                        break;
+                    }
+                }
+            }
+            // 1. AST Inlining (only statically devirtualize when class has no subclasses)
             Value *inlinedRes = nullptr;
-            if (tryInlineFunction(memberName, exprs, inlinedRes, receiverVal, targetClass, objText))
+            if (canInlineAccess && !hasSubclasses && tryInlineFunction(memberName, exprs, inlinedRes, receiverVal, targetClass, objText))
             {
                 return std::any((Value *)inlinedRes);
             }
@@ -12652,9 +15638,13 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
                 }
             }
             Value *nameStr = m_builder.CreateGlobalStringPtr(funcName);
-            TzdSelector sel = internSelectorConstant(funcName);
-            Value *resPtr = m_builder.CreateCall(getRtFunc("rt_tzd_call_method"),
-                                                 {thisVal, m_builder.getInt32((int32_t)sel), nameStr, m_builder.getInt32(argCount), argsArray});
+            Value *selVal = emitSelectorValue(funcName);
+            ArrayType *icArrTy = ArrayType::get(m_builder.getInt64Ty(), 8);
+            GlobalVariable *callIc = new GlobalVariable(*m_module, icArrTy, false,
+                                                        GlobalValue::InternalLinkage,
+                                                        ConstantAggregateZero::get(icArrTy), "call_ic");
+            Value *resPtr = m_builder.CreateCall(getRtFunc("rt_tzd_call_method_ic"),
+                                                 {thisVal, selVal, nameStr, m_builder.getInt32(argCount), argsArray, callIc});
             if (argCount > 0)
             {
                 m_builder.CreateCall(getRtFunc("rt_destruct_values"), {argsArray, m_builder.getInt32(argCount)});
@@ -12663,9 +15653,9 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
         }
     }
 
-    // 0c. 普通函数 AST 级别超强小函数内联展开 (消除一切调用开销)
+    // 0c. 普通函数 AST 级别超强小函数内联展开 (仅限非成员函数，成员函数由 0b / PIC 多态内联处理)
     Value *inlinedResult = nullptr;
-    if (tryInlineFunction(funcName, exprs, inlinedResult))
+    if (funcName.find('.') == std::string::npos && tryInlineFunction(funcName, exprs, inlinedResult))
     {
         return std::any((Value *)inlinedResult);
     }
@@ -12765,10 +15755,199 @@ std::any TzdCompiler::visitCallExpr(TzdLangParser::CallExprContext *ctx)
             Value *obj = castAnyToValue(visit(memberCtx->atom()), "visitCallExpr.memberObj");
             std::string memberName = memberCtx->IDENTIFIER()->getText();
             Value *nameStr = m_builder.CreateGlobalStringPtr(memberName);
-            TzdSelector sel = internSelectorConstant(memberName);
+            Value *selVal = emitSelectorValue(memberName);
             Value *objPtr = (obj && obj->getType()->isDoubleTy()) ? boxToTzdValue(obj) : obj;
-            Value *resPtr = m_builder.CreateCall(getRtFunc("rt_tzd_call_method"),
-                                                 {objPtr, m_builder.getInt32((int32_t)sel), nameStr, m_builder.getInt32(argCount), argsArray});
+
+            // Groundbreaking: Type-Guarded Polymorphic Devirtualization + Multi-Target AST Inlining!
+            if (TzdJitEngine::isAstInliningEnabled() && TzdJitEngine::getOptLevel() > 0 &&
+                argCount <= 4 && s_currentInlineDepth < TzdJitEngine::getConfig().maxInlineDepth &&
+                objPtr && objPtr->getType()->isPointerTy())
+            {
+                std::vector<TzdClassDef *> candClasses;
+                for (const auto &clsPair : TzdOopManager::getClasses())
+                {
+                    TzdClassDef *candCls = clsPair.second;
+                    if (!candCls)
+                        continue;
+                    ClassMethod *foundCm = candCls->findMethod(memberName, (size_t)argCount);
+                    if (!foundCm)
+                        continue;
+                    const ClassMethod &cm = *foundCm;
+                    if (cm.isStatic || (!cm.isVararg && (int)cm.params.size() != argCount))
+                        continue;
+                    if (cm.isNative || cm.isVararg || !cm.body)
+                    {
+                        candClasses.clear();
+                        break;
+                    }
+                    bool returnsDouble = !cm.returnType.empty()
+                                             ? isExplicitNumericType(cm.returnType)
+                                             : isBlockReturningDouble(cm.body);
+                    if (!returnsDouble)
+                    {
+                        candClasses.clear();
+                        break;
+                    }
+                    if (s_inlinedFunctionsInStack.count(candCls->fullName + "." + memberName))
+                        continue;
+                    // Check non-recursive
+                    bool isRec = false;
+                    std::function<void(antlr4::tree::ParseTree *)> checkRecFn = [&](antlr4::tree::ParseTree *n)
+                    {
+                        if (!n || isRec) return;
+                        if (auto *ce = dynamic_cast<TzdLangParser::CallExprContext *>(n))
+                        {
+                            if (ce->atom())
+                            {
+                                std::string ct = ce->atom()->getText();
+                                if (ct == memberName || ct == "this." + memberName || ct == candCls->simpleName + "." + memberName)
+                                {
+                                    isRec = true;
+                                    return;
+                                }
+                            }
+                        }
+                        for (size_t ci = 0; ci < n->children.size(); ++ci)
+                            checkRecFn(n->children[ci]);
+                    };
+                    checkRecFn(cm.body);
+                    if (!isRec)
+                        candClasses.push_back(candCls);
+                    if (candClasses.size() > 4)
+                        break;
+                }
+
+                if (!candClasses.empty() && candClasses.size() <= 4)
+                {
+                    Function *curFn = m_builder.GetInsertBlock()->getParent();
+                    AllocaInst *picResSlot = CreateEntryBlockAlloca(m_doubleTy, nullptr, "pic_res_slot");
+                    AllocaInst *picInstSlot = CreateEntryBlockAlloca(m_ptrTy, nullptr, "pic_inst_slot");
+                    BasicBlock *fallbackBB = BasicBlock::Create(m_context, "pic_fallback", curFn);
+                    BasicBlock *mergeBB = BasicBlock::Create(m_context, "pic_merge", curFn);
+                    BasicBlock *dispatch0BB = BasicBlock::Create(m_context, "pic_disp_0", curFn);
+
+                    std::string objText = memberCtx->atom()->getText();
+                    Value *instPtr = nullptr;
+                    if (m_localInstancePtrs.count(objText))
+                    {
+                        instPtr = m_builder.CreateLoad(m_ptrTy, m_localInstancePtrs[objText], "pic_inst_reg");
+                        m_builder.CreateStore(instPtr, picInstSlot);
+                        Value *instNN = m_builder.CreateICmpNE(instPtr, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), "pic_inst_nn");
+                        m_builder.CreateCondBr(instNN, dispatch0BB, fallbackBB);
+                    }
+                    else
+                    {
+                        BasicBlock *checkInstBB = BasicBlock::Create(m_context, "pic_chk_inst", curFn);
+                        Value *notNull = m_builder.CreateICmpNE(objPtr, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), "pic_nn");
+                        m_builder.CreateCondBr(notNull, checkInstBB, fallbackBB);
+
+                        m_builder.SetInsertPoint(checkInstBB);
+                        Value *typePtr = m_builder.CreateConstInBoundsGEP1_32(
+                            m_builder.getInt8Ty(), objPtr, (unsigned)offsetof(TzdValue, type), "pic_type_p");
+                        Value *typeVal = m_builder.CreateLoad(m_builder.getInt32Ty(), typePtr, "pic_type");
+                        Value *isInst = m_builder.CreateICmpEQ(typeVal, m_builder.getInt32((int32_t)TzdValue::INSTANCE), "pic_is_inst");
+
+                        BasicBlock *loadDefBB = BasicBlock::Create(m_context, "pic_load_def", curFn);
+                        m_builder.CreateCondBr(isInst, loadDefBB, fallbackBB);
+
+                        m_builder.SetInsertPoint(loadDefBB);
+                        Value *instPtrSlot = m_builder.CreateConstInBoundsGEP1_32(
+                            m_builder.getInt8Ty(), objPtr, (unsigned)offsetof(TzdValue, instanceVal), "pic_inst_p");
+                        instPtr = m_builder.CreateLoad(m_ptrTy, instPtrSlot, "pic_inst");
+                        m_builder.CreateStore(instPtr, picInstSlot);
+                        Value *instNN = m_builder.CreateICmpNE(instPtr, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), "pic_inst_nn");
+                        m_builder.CreateCondBr(instNN, dispatch0BB, fallbackBB);
+                    }
+
+                    m_builder.SetInsertPoint(dispatch0BB);
+                    Value *loadedInst = m_builder.CreateLoad(m_ptrTy, picInstSlot, "pic_inst_d");
+                    Value *defPtrSlot = m_builder.CreateConstInBoundsGEP1_32(
+                        m_builder.getInt8Ty(), loadedInst, (unsigned)offsetof(TzdInstance, definition), "pic_def_p");
+                    Value *defPtr = m_builder.CreateLoad(m_ptrTy, defPtrSlot, "pic_def");
+                    Value *defI64 = m_builder.CreatePtrToInt(defPtr, m_builder.getInt64Ty(), "pic_def_i64");
+
+                    for (size_t ci = 0; ci < candClasses.size(); ++ci)
+                    {
+                        TzdClassDef *candCls = candClasses[ci];
+                        GlobalVariable *clsCache = new GlobalVariable(
+                            *m_module, m_builder.getInt64Ty(), false,
+                            GlobalValue::InternalLinkage, m_builder.getInt64(0),
+                            "pic_cls_" + candCls->simpleName);
+                        Value *cachedDefI64 = m_builder.CreateLoad(m_builder.getInt64Ty(), clsCache, "pic_cached_def");
+                        Value *needInit = m_builder.CreateICmpEQ(cachedDefI64, m_builder.getInt64(0), "pic_need_init");
+                        BasicBlock *initClsBB = BasicBlock::Create(m_context, "pic_init_cls", curFn);
+                        BasicBlock *cmpClsBB = BasicBlock::Create(m_context, "pic_cmp_cls", curFn);
+                        BasicBlock *prevBB = m_builder.GetInsertBlock();
+                        m_builder.CreateCondBr(needInit, initClsBB, cmpClsBB);
+
+                        m_builder.SetInsertPoint(initClsBB);
+                        Value *clsNameStr = m_builder.CreateGlobalStringPtr(candCls->fullName);
+                        Value *rawDefPtr = m_builder.CreateCall(getRtFunc("rt_get_class_def_raw"), {clsNameStr});
+                        Value *rawDefI64 = m_builder.CreatePtrToInt(rawDefPtr, m_builder.getInt64Ty());
+                        m_builder.CreateStore(rawDefI64, clsCache);
+                        m_builder.CreateBr(cmpClsBB);
+
+                        m_builder.SetInsertPoint(cmpClsBB);
+                        Value *expDefI64 = m_builder.CreateLoad(m_builder.getInt64Ty(), clsCache, "pic_exp_def");
+
+                        Value *matched = m_builder.CreateICmpEQ(defI64, expDefI64, "pic_match");
+                        BasicBlock *hitBB = BasicBlock::Create(m_context, "pic_hit_" + candCls->simpleName, curFn);
+                        BasicBlock *nextBB = (ci + 1 < candClasses.size())
+                                                 ? BasicBlock::Create(m_context, "pic_disp_" + std::to_string(ci + 1), curFn)
+                                                 : fallbackBB;
+                        m_builder.CreateCondBr(matched, hitBB, nextBB);
+
+                        m_builder.SetInsertPoint(hitBB);
+                        m_localInstancePtrs["__pic_this"] = picInstSlot;
+                        Value *inlinedRes = nullptr;
+                        bool inlOk = tryInlineFunction(memberName, exprs, inlinedRes, objPtr, candCls->fullName, "__pic_this");
+                        m_localInstancePtrs.erase("__pic_this");
+                        if (inlOk)
+                        {
+                            Value *dRes = castToNativeDouble(inlinedRes);
+                            BasicBlock *hitEndBB = m_builder.GetInsertBlock();
+                            if (!hitEndBB->getTerminator())
+                            {
+                                m_builder.CreateStore(dRes, picResSlot);
+                                m_builder.CreateBr(mergeBB);
+                            }
+                        }
+                        else
+                        {
+                            m_builder.CreateBr(fallbackBB);
+                        }
+
+                        if (ci + 1 < candClasses.size())
+                            m_builder.SetInsertPoint(nextBB);
+                    }
+
+                    m_builder.SetInsertPoint(fallbackBB);
+                    ArrayType *icArrTy = ArrayType::get(m_builder.getInt64Ty(), 8);
+                    GlobalVariable *callIc = new GlobalVariable(*m_module, icArrTy, false,
+                                                                GlobalValue::InternalLinkage,
+                                                                ConstantAggregateZero::get(icArrTy), "call_ic");
+                    Value *fbResPtr = m_builder.CreateCall(getRtFunc("rt_tzd_call_method_ic"),
+                                                           {objPtr, selVal, nameStr, m_builder.getInt32(argCount), argsArray, callIc});
+                    if (argCount > 0)
+                    {
+                        m_builder.CreateCall(getRtFunc("rt_destruct_values"), {argsArray, m_builder.getInt32(argCount)});
+                    }
+                    Value *fbDouble = inlineToDoubleFast(fbResPtr);
+                    m_builder.CreateStore(fbDouble, picResSlot);
+                    m_builder.CreateBr(mergeBB);
+
+                    m_builder.SetInsertPoint(mergeBB);
+                    Value *mergedVal = m_builder.CreateLoad(m_doubleTy, picResSlot, "pic_res");
+                    return std::any((Value *)mergedVal);
+                }
+            }
+
+            ArrayType *icArrTy = ArrayType::get(m_builder.getInt64Ty(), 8);
+            GlobalVariable *callIc = new GlobalVariable(*m_module, icArrTy, false,
+                                                        GlobalValue::InternalLinkage,
+                                                        ConstantAggregateZero::get(icArrTy), "call_ic");
+            Value *resPtr = m_builder.CreateCall(getRtFunc("rt_tzd_call_method_ic"),
+                                                 {objPtr, selVal, nameStr, m_builder.getInt32(argCount), argsArray, callIc});
             if (argCount > 0)
             {
                 m_builder.CreateCall(getRtFunc("rt_destruct_values"), {argsArray, m_builder.getInt32(argCount)});
@@ -13129,7 +16308,665 @@ Value *TzdCompiler::inlineToDoubleFast(Value *src)
         return m_builder.CreateUIToFP(src, m_doubleTy, "bool2double");
     if (src->getType()->isIntegerTy())
         return m_builder.CreateSIToFP(src, m_doubleTy, "int2double");
-    return m_builder.CreateCall(getRtFunc("rt_to_double_fast"), {src}, "to_double");
+
+    Function *curFn = m_builder.GetInsertBlock()->getParent();
+    AllocaInst *resSlot = CreateEntryBlockAlloca(m_doubleTy, nullptr, "td_res");
+    BasicBlock *chkBB = BasicBlock::Create(m_context, "td_chk", curFn);
+    BasicBlock *dblBB = BasicBlock::Create(m_context, "td_dbl", curFn);
+    BasicBlock *chkIntBB = BasicBlock::Create(m_context, "td_chk_int", curFn);
+    BasicBlock *intBB = BasicBlock::Create(m_context, "td_int", curFn);
+    BasicBlock *slowBB = BasicBlock::Create(m_context, "td_slow", curFn);
+    BasicBlock *mergeBB = BasicBlock::Create(m_context, "td_merge", curFn);
+
+    Value *nn = m_builder.CreateICmpNE(src, ConstantPointerNull::get(cast<PointerType>(m_ptrTy)), "td_nn");
+    m_builder.CreateCondBr(nn, chkBB, slowBB);
+
+    m_builder.SetInsertPoint(chkBB);
+    Value *srcBytes = m_builder.CreateBitCast(src, PointerType::get(m_builder.getInt8Ty(), 0));
+    Value *tyPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), srcBytes, (uint32_t)offsetof(TzdValue, type));
+    Value *ty = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(tyPtr, PointerType::get(m_int32Ty, 0)), "td_ty");
+    Value *isDbl = m_builder.CreateICmpEQ(ty, m_builder.getInt32((uint32_t)TzdValue::DOUBLE));
+    m_builder.CreateCondBr(isDbl, dblBB, chkIntBB);
+
+    m_builder.SetInsertPoint(dblBB);
+    Value *dPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), srcBytes, (uint32_t)offsetof(TzdValue, dVal));
+    Value *dVal = m_builder.CreateLoad(m_doubleTy, m_builder.CreateBitCast(dPtr, PointerType::get(m_doubleTy, 0)), "td_d");
+    m_builder.CreateStore(dVal, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(chkIntBB);
+    Value *isInt = m_builder.CreateOr(
+        m_builder.CreateICmpEQ(ty, m_builder.getInt32((uint32_t)TzdValue::INT)),
+        m_builder.CreateICmpEQ(ty, m_builder.getInt32((uint32_t)TzdValue::LONG)));
+    m_builder.CreateCondBr(isInt, intBB, slowBB);
+
+    m_builder.SetInsertPoint(intBB);
+    Value *lPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), srcBytes, (uint32_t)offsetof(TzdValue, lVal));
+    Value *lVal = m_builder.CreateLoad(m_builder.getInt64Ty(), m_builder.CreateBitCast(lPtr, PointerType::get(m_builder.getInt64Ty(), 0)), "td_l");
+    m_builder.CreateStore(m_builder.CreateSIToFP(lVal, m_doubleTy, "td_l2d"), resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(slowBB);
+    Value *slowVal = m_builder.CreateCall(getRtFunc("rt_to_double_fast"), {src}, "to_double");
+    m_builder.CreateStore(slowVal, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(mergeBB);
+    return m_builder.CreateLoad(m_doubleTy, resSlot, "td_out");
+}
+
+llvm::Value *TzdCompiler::emitArenaAllocCompact(const std::string &className, int fieldCount, const std::vector<std::pair<int, llvm::Value *>> &fieldStores, uint32_t instanceFlags)
+{
+    const TzdCpuProfile &cpu = TzdJitEngine::getCpuProfile();
+    int alignBytes = (int)cpu.cacheLineBytes;
+    int rawBytes = 16 + fieldCount * 8;
+    int allocBytes = (rawBytes + alignBytes - 1) & ~(alignBytes - 1);
+    if (allocBytes < alignBytes)
+        allocBytes = alignBytes;
+
+    llvm::Function *curFn = m_builder.GetInsertBlock()->getParent();
+    if (!m_tlsArenaSlot)
+    {
+        m_tlsArenaSlot = CreateEntryBlockAlloca(m_ptrTy, nullptr, "tls_arena_slot");
+        llvm::BasicBlock *savedBB = m_builder.GetInsertBlock();
+        llvm::BasicBlock &entryBB = curFn->getEntryBlock();
+        llvm::Instruction *insertPt = &entryBB.front();
+        while (llvm::isa<llvm::AllocaInst>(insertPt))
+            insertPt = insertPt->getNextNode();
+        m_builder.SetInsertPoint(insertPt);
+        llvm::Value *tlsPtr = m_builder.CreateCall(getRtFunc("rt_tzd_get_tls_arena"), {}, "tls_arena");
+        m_builder.CreateStore(tlsPtr, m_tlsArenaSlot);
+        m_builder.SetInsertPoint(savedBB);
+    }
+    llvm::Value *tlsArena = m_builder.CreateLoad(m_ptrTy, m_tlsArenaSlot, "tls_arena_p");
+
+    llvm::GlobalVariable *defCache = new llvm::GlobalVariable(
+        *m_module, m_ptrTy, false, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy)), "arena_def_cache");
+
+    // Pre-resolve defCache once in entryBB if null, so the hot allocation path is 100% branchless!
+    {
+        llvm::BasicBlock *savedBB = m_builder.GetInsertBlock();
+        llvm::BasicBlock &entryBB = curFn->getEntryBlock();
+        llvm::Instruction *insertPt = &entryBB.front();
+        while (llvm::isa<llvm::AllocaInst>(insertPt))
+            insertPt = insertPt->getNextNode();
+        m_builder.SetInsertPoint(insertPt);
+        llvm::Value *nameStr = m_builder.CreateGlobalStringPtr(className);
+        m_builder.CreateCall(getRtFunc("rt_tzd_get_class_def"), {nameStr, defCache});
+        m_builder.SetInsertPoint(savedBB);
+    }
+
+    // Zero-Branch Guard-Page Arena Bump Allocation (3 instructions, zero end-ptr load, zero icmp, zero branch!)
+    llvm::Value *curPtrAddr = tlsArena;
+    llvm::Value *instPtr = m_builder.CreateLoad(m_ptrTy, curPtrAddr, "arena_cur");
+    llvm::Value *nextPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), instPtr, (uint32_t)allocBytes, "arena_next");
+    m_builder.CreateStore(nextPtr, curPtrAddr);
+
+    llvm::Value *cachedDef = m_builder.CreateLoad(m_ptrTy, defCache, "arena_def");
+    m_builder.CreateStore(cachedDef, instPtr);
+    llvm::Value *hdrMetaPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), instPtr, 8, "hdr_meta_p");
+    llvm::Value *hdrMetaTyped = m_builder.CreateBitCast(hdrMetaPtr, llvm::PointerType::get(m_builder.getInt64Ty(), 0));
+    uint64_t packedHdr = ((uint64_t)instanceFlags << 32) | 0xFFFFFFFFULL;
+    m_builder.CreateStore(m_builder.getInt64(packedHdr), hdrMetaTyped);
+    for (const auto &kv : fieldStores)
+    {
+        if (kv.first < 0)
+            continue;
+        uint32_t byteOff = 16u + (uint32_t)kv.first * 8u;
+        llvm::Value *fPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), instPtr, byteOff, "fld_p");
+        if (kv.second->getType()->isDoubleTy())
+        {
+            llvm::Value *fTyped = m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_doubleTy, 0));
+            m_builder.CreateStore(kv.second, fTyped);
+        }
+        else if (kv.second->getType()->isIntegerTy(64))
+        {
+            llvm::Value *fTyped = m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_builder.getInt64Ty(), 0));
+            m_builder.CreateStore(kv.second, fTyped);
+        }
+        else if (kv.second->getType()->isIntegerTy(1))
+        {
+            llvm::Value *zextVal = m_builder.CreateZExt(kv.second, m_builder.getInt64Ty(), "fld_b64");
+            llvm::Value *fTyped = m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_builder.getInt64Ty(), 0));
+            m_builder.CreateStore(zextVal, fTyped);
+        }
+        else if (kv.second->getType()->isPointerTy())
+        {
+            llvm::Value *fTyped = m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_ptrTy, 0));
+            m_builder.CreateStore(kv.second, fTyped);
+        }
+    }
+
+    // Wrap into pre-initialized per-thread tlsArena->ring[4096] slot (100% thread-safe, zero C++ call, zero memset)
+    llvm::Value *ringIdxPtr = m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), tlsArena, 16, "ring_idx_p"),
+        llvm::PointerType::get(m_int32Ty, 0));
+    llvm::Value *ringBasePtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), tlsArena, 24, "ring_base_p");
+
+    llvm::Value *idx = m_builder.CreateLoad(m_int32Ty, ringIdxPtr, "ring_idx");
+    llvm::Value *nextIdx = m_builder.CreateAnd(m_builder.CreateAdd(idx, m_builder.getInt32(1)), m_builder.getInt32(4095), "ring_next");
+    m_builder.CreateStore(nextIdx, ringIdxPtr);
+    llvm::Value *slotPtr = m_builder.CreateGEP(m_tzdValueTy, ringBasePtr, nextIdx, "ring_slot");
+
+    llvm::Value *slotBytes = m_builder.CreateBitCast(slotPtr, llvm::PointerType::get(m_builder.getInt8Ty(), 0));
+    llvm::Value *typePtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), slotBytes, (uint32_t)offsetof(TzdValue, type));
+    m_builder.CreateStore(m_builder.getInt32((uint32_t)TzdValue::INSTANCE),
+                          m_builder.CreateBitCast(typePtr, llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *instFieldPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), slotBytes, (uint32_t)offsetof(TzdValue, instanceVal));
+    m_builder.CreateStore(instPtr, m_builder.CreateBitCast(instFieldPtr, llvm::PointerType::get(m_ptrTy, 0)));
+    m_lastCompactInstPtr = instPtr;
+    return slotPtr;
+}
+
+void TzdCompiler::emitSimdCopy(llvm::Value *dstPtr, llvm::Value *srcPtr, uint32_t bytes)
+{
+    const TzdCpuProfile &cpu = TzdJitEngine::getCpuProfile();
+    uint32_t laneBytes = cpu.simdWidthBytes; // 64=AVX-512, 32=AVX/AVX2, 16=SSE2
+    uint32_t lanes = laneBytes / 8u;         // 8, 4, or 2 doubles
+    llvm::Align vecAlign((std::min)(laneBytes, cpu.cacheLineBytes));
+    llvm::VectorType *vecTy = llvm::FixedVectorType::get(m_doubleTy, lanes);
+    llvm::PointerType *vecPtrTy = llvm::PointerType::get(vecTy, 0);
+
+    uint32_t off = 0;
+    while (off + laneBytes <= bytes)
+    {
+        llvm::Value *sPtr = (off == 0) ? srcPtr : m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), srcPtr, off);
+        llvm::Value *dPtr = (off == 0) ? dstPtr : m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dstPtr, off);
+        llvm::LoadInst *v = m_builder.CreateAlignedLoad(
+            vecTy, m_builder.CreateBitCast(sPtr, vecPtrTy), vecAlign, "simd_ld");
+        m_builder.CreateAlignedStore(
+            v, m_builder.CreateBitCast(dPtr, vecPtrTy), vecAlign);
+        off += laneBytes;
+    }
+    while (off + 8u <= bytes)
+    {
+        llvm::Value *sPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), srcPtr, off);
+        llvm::Value *dPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dstPtr, off);
+        llvm::LoadInst *w = m_builder.CreateAlignedLoad(
+            m_builder.getInt64Ty(), m_builder.CreateBitCast(sPtr, llvm::PointerType::get(m_builder.getInt64Ty(), 0)), llvm::Align(8), "tail_ld");
+        m_builder.CreateAlignedStore(
+            w, m_builder.CreateBitCast(dPtr, llvm::PointerType::get(m_builder.getInt64Ty(), 0)), llvm::Align(8));
+        off += 8u;
+    }
+}
+
+void TzdCompiler::emitAvx2Copy64(llvm::Value *dstPtr, llvm::Value *srcPtr)
+{
+    emitSimdCopy(dstPtr, srcPtr, 64u);
+}
+
+llvm::Value *TzdCompiler::emitPackTaggedInstPtr(llvm::Value *rawInstPtr, uint16_t classId, bool isCompact)
+{
+    llvm::Value *addr = m_builder.CreatePtrToInt(rawInstPtr, m_builder.getInt64Ty(), "ptr_i64");
+    if (!TzdJitEngine::getCpuProfile().canBitFold48)
+        return addr;
+    uint64_t tagBits = ((uint64_t)(isCompact ? 1ULL : 0ULL) << 62) |
+                       (((uint64_t)classId & 0x3FFFULL) << 48);
+    llvm::Value *masked = m_builder.CreateAnd(addr, m_builder.getInt64(0x0000FFFFFFFFFFFFULL), "ptr_lo48");
+    return m_builder.CreateOr(masked, m_builder.getInt64(tagBits), "tagged_ptr");
+}
+
+llvm::Value *TzdCompiler::emitUntagInstPtr(llvm::Value *taggedPtr)
+{
+    if (!TzdJitEngine::getCpuProfile().canBitFold48)
+    {
+        return taggedPtr->getType()->isPointerTy()
+                   ? taggedPtr
+                   : m_builder.CreateIntToPtr(taggedPtr, m_ptrTy, "raw_ptr");
+    }
+    llvm::Value *i64Val = taggedPtr->getType()->isPointerTy()
+                              ? m_builder.CreatePtrToInt(taggedPtr, m_builder.getInt64Ty(), "tag_i64")
+                              : taggedPtr;
+    llvm::Value *shl = m_builder.CreateShl(i64Val, m_builder.getInt64(16), "untag_shl");
+    llvm::Value *lo48 = m_builder.CreateLShr(shl, m_builder.getInt64(16), "untag_lo48");
+    return m_builder.CreateIntToPtr(lo48, m_ptrTy, "untag_ptr");
+}
+
+llvm::Value *TzdCompiler::emitTaggedIsCompact(llvm::Value *taggedPtr)
+{
+    llvm::Value *i64Val = taggedPtr->getType()->isPointerTy()
+                              ? m_builder.CreatePtrToInt(taggedPtr, m_builder.getInt64Ty(), "tag_i64")
+                              : taggedPtr;
+    llvm::Value *bit = m_builder.CreateAnd(m_builder.CreateLShr(i64Val, m_builder.getInt64(62)), m_builder.getInt64(1), "tag_cmp_b");
+    return m_builder.CreateICmpNE(bit, m_builder.getInt64(0), "tag_is_compact");
+}
+
+llvm::Value *TzdCompiler::emitTaggedClassId(llvm::Value *taggedPtr)
+{
+    llvm::Value *i64Val = taggedPtr->getType()->isPointerTy()
+                              ? m_builder.CreatePtrToInt(taggedPtr, m_builder.getInt64Ty(), "tag_i64")
+                              : taggedPtr;
+    llvm::Value *shifted = m_builder.CreateLShr(i64Val, m_builder.getInt64(48), "tag_shr48");
+    return m_builder.CreateAnd(shifted, m_builder.getInt64(0x3FFFULL), "tag_clsid");
+}
+
+llvm::Value *TzdCompiler::emitFastGetFieldDoubleFromInst(llvm::Value *instPtr, llvm::Value *objValPtr, int fieldIdx, bool knownCompact)
+{
+    if (knownCompact && instPtr && fieldIdx >= 0)
+    {
+        llvm::Value *fPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), instPtr, 16u + (uint32_t)fieldIdx * 8u);
+        return m_builder.CreateLoad(m_doubleTy, m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_doubleTy, 0)), "fld_d_reg");
+    }
+    if (!instPtr || fieldIdx < 0)
+        return emitFastGetFieldDouble(objValPtr, fieldIdx);
+
+    llvm::Function *curFn = m_builder.GetInsertBlock()->getParent();
+    llvm::AllocaInst *resSlot = CreateEntryBlockAlloca(m_doubleTy, nullptr, "inst_gf_res");
+
+    llvm::BasicBlock *chkFlagBB = llvm::BasicBlock::Create(m_context, "igf_chk_flag", curFn);
+    llvm::BasicBlock *fastBB = llvm::BasicBlock::Create(m_context, "igf_fast", curFn);
+    llvm::BasicBlock *slowBB = llvm::BasicBlock::Create(m_context, "igf_slow", curFn);
+    llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(m_context, "igf_merge", curFn);
+
+    llvm::Value *notNull = m_builder.CreateICmpNE(instPtr, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy)));
+    m_builder.CreateCondBr(notNull, chkFlagBB, slowBB);
+
+    m_builder.SetInsertPoint(chkFlagBB);
+    llvm::Value *flagsPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), instPtr, (uint32_t)offsetof(TzdInstance, instanceFlags));
+    llvm::Value *flags = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(flagsPtr, llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *isCompact = m_builder.CreateICmpNE(m_builder.CreateAnd(flags, m_builder.getInt32(3)), m_builder.getInt32(0));
+    m_builder.CreateCondBr(isCompact, fastBB, slowBB);
+
+    m_builder.SetInsertPoint(fastBB);
+    llvm::Value *fPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), instPtr, 16u + (uint32_t)fieldIdx * 8u);
+    llvm::Value *dVal = m_builder.CreateLoad(m_doubleTy, m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_doubleTy, 0)));
+    m_builder.CreateStore(dVal, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(slowBB);
+    llvm::Value *slowVal = m_builder.CreateCall(getRtFunc("rt_tzd_get_field_d"), {objValPtr, m_builder.getInt32(fieldIdx)});
+    m_builder.CreateStore(slowVal, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(mergeBB);
+    return m_builder.CreateLoad(m_doubleTy, resSlot, "inst_fld_d");
+}
+
+void TzdCompiler::emitFastSetFieldDoubleFromInst(llvm::Value *instPtr, llvm::Value *objValPtr, int fieldIdx, llvm::Value *dVal, bool knownCompact)
+{
+    if (knownCompact && instPtr && fieldIdx >= 0)
+    {
+        llvm::Value *fPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), instPtr, 16u + (uint32_t)fieldIdx * 8u);
+        m_builder.CreateStore(dVal, m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_doubleTy, 0)));
+        return;
+    }
+    if (!instPtr || fieldIdx < 0)
+    {
+        emitFastSetFieldDouble(objValPtr, fieldIdx, dVal);
+        return;
+    }
+
+    llvm::Function *curFn = m_builder.GetInsertBlock()->getParent();
+    llvm::BasicBlock *chkFlagBB = llvm::BasicBlock::Create(m_context, "isf_chk_flag", curFn);
+    llvm::BasicBlock *fastBB = llvm::BasicBlock::Create(m_context, "isf_fast", curFn);
+    llvm::BasicBlock *slowBB = llvm::BasicBlock::Create(m_context, "isf_slow", curFn);
+    llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(m_context, "isf_merge", curFn);
+
+    llvm::Value *notNull = m_builder.CreateICmpNE(instPtr, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy)));
+    m_builder.CreateCondBr(notNull, chkFlagBB, slowBB);
+
+    m_builder.SetInsertPoint(chkFlagBB);
+    llvm::Value *flagsPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), instPtr, (uint32_t)offsetof(TzdInstance, instanceFlags));
+    llvm::Value *flags = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(flagsPtr, llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *isCompact = m_builder.CreateICmpNE(m_builder.CreateAnd(flags, m_builder.getInt32(3)), m_builder.getInt32(0));
+    m_builder.CreateCondBr(isCompact, fastBB, slowBB);
+
+    m_builder.SetInsertPoint(fastBB);
+    llvm::Value *fPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), instPtr, 16u + (uint32_t)fieldIdx * 8u);
+    m_builder.CreateStore(dVal, m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_doubleTy, 0)));
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(slowBB);
+    m_builder.CreateCall(getRtFunc("rt_tzd_set_field_d"), {objValPtr, m_builder.getInt32(fieldIdx), dVal});
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(mergeBB);
+}
+
+llvm::Value *TzdCompiler::emitFastGetFieldDouble(llvm::Value *objValPtr, int fieldIdx)
+{
+    if (!objValPtr || fieldIdx < 0)
+        return m_builder.CreateCall(getRtFunc("rt_tzd_get_field_d"), {objValPtr, m_builder.getInt32(fieldIdx)});
+
+    llvm::Function *curFn = m_builder.GetInsertBlock()->getParent();
+    llvm::AllocaInst *resSlot = CreateEntryBlockAlloca(m_doubleTy, nullptr, "fast_get_fld");
+
+    llvm::BasicBlock *checkTypeBB = llvm::BasicBlock::Create(m_context, "gf_chk_type", curFn);
+    llvm::BasicBlock *checkFlagBB = llvm::BasicBlock::Create(m_context, "gf_chk_flag", curFn);
+    llvm::BasicBlock *fastBB = llvm::BasicBlock::Create(m_context, "gf_fast", curFn);
+    llvm::BasicBlock *slowBB = llvm::BasicBlock::Create(m_context, "gf_slow", curFn);
+    llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(m_context, "gf_merge", curFn);
+
+    llvm::Value *notNull = m_builder.CreateICmpNE(objValPtr, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy)));
+    m_builder.CreateCondBr(notNull, checkTypeBB, slowBB);
+
+    m_builder.SetInsertPoint(checkTypeBB);
+    llvm::Value *rawVal = m_builder.CreateBitCast(objValPtr, llvm::PointerType::get(m_builder.getInt8Ty(), 0));
+    llvm::Value *tyPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), rawVal, (uint32_t)offsetof(TzdValue, type));
+    llvm::Value *ty = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(tyPtr, llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *instPtrField = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), rawVal, (uint32_t)offsetof(TzdValue, instanceVal));
+    llvm::Value *inst = m_builder.CreateLoad(m_ptrTy, m_builder.CreateBitCast(instPtrField, llvm::PointerType::get(m_ptrTy, 0)));
+    llvm::Value *isInst = m_builder.CreateAnd(
+        m_builder.CreateICmpEQ(ty, m_builder.getInt32((uint32_t)TzdValue::INSTANCE)),
+        m_builder.CreateICmpNE(inst, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy))));
+    m_builder.CreateCondBr(isInst, checkFlagBB, slowBB);
+
+    m_builder.SetInsertPoint(checkFlagBB);
+    llvm::Value *flagsPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), inst, (uint32_t)offsetof(TzdInstance, instanceFlags));
+    llvm::Value *flags = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(flagsPtr, llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *isCompact = m_builder.CreateICmpNE(m_builder.CreateAnd(flags, m_builder.getInt32(3)), m_builder.getInt32(0));
+    m_builder.CreateCondBr(isCompact, fastBB, slowBB);
+
+    m_builder.SetInsertPoint(fastBB);
+    llvm::Value *fPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), inst, 16u + (uint32_t)fieldIdx * 8u);
+    llvm::Value *dVal = m_builder.CreateLoad(m_doubleTy, m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_doubleTy, 0)));
+    m_builder.CreateStore(dVal, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(slowBB);
+    llvm::Value *slowVal = m_builder.CreateCall(getRtFunc("rt_tzd_get_field_d"), {objValPtr, m_builder.getInt32(fieldIdx)});
+    m_builder.CreateStore(slowVal, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(mergeBB);
+    return m_builder.CreateLoad(m_doubleTy, resSlot, "fld_d");
+}
+
+void TzdCompiler::emitFastSetFieldDouble(llvm::Value *objValPtr, int fieldIdx, llvm::Value *dVal)
+{
+    if (!objValPtr || fieldIdx < 0)
+    {
+        m_builder.CreateCall(getRtFunc("rt_tzd_set_field_d"), {objValPtr, m_builder.getInt32(fieldIdx), dVal});
+        return;
+    }
+
+    llvm::Function *curFn = m_builder.GetInsertBlock()->getParent();
+    llvm::BasicBlock *checkTypeBB = llvm::BasicBlock::Create(m_context, "sf_chk_type", curFn);
+    llvm::BasicBlock *checkFlagBB = llvm::BasicBlock::Create(m_context, "sf_chk_flag", curFn);
+    llvm::BasicBlock *fastBB = llvm::BasicBlock::Create(m_context, "sf_fast", curFn);
+    llvm::BasicBlock *slowBB = llvm::BasicBlock::Create(m_context, "sf_slow", curFn);
+    llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(m_context, "sf_merge", curFn);
+
+    llvm::Value *notNull = m_builder.CreateICmpNE(objValPtr, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy)));
+    m_builder.CreateCondBr(notNull, checkTypeBB, slowBB);
+
+    m_builder.SetInsertPoint(checkTypeBB);
+    llvm::Value *rawVal = m_builder.CreateBitCast(objValPtr, llvm::PointerType::get(m_builder.getInt8Ty(), 0));
+    llvm::Value *tyPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), rawVal, (uint32_t)offsetof(TzdValue, type));
+    llvm::Value *ty = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(tyPtr, llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *instPtrField = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), rawVal, (uint32_t)offsetof(TzdValue, instanceVal));
+    llvm::Value *inst = m_builder.CreateLoad(m_ptrTy, m_builder.CreateBitCast(instPtrField, llvm::PointerType::get(m_ptrTy, 0)));
+    llvm::Value *isInst = m_builder.CreateAnd(
+        m_builder.CreateICmpEQ(ty, m_builder.getInt32((uint32_t)TzdValue::INSTANCE)),
+        m_builder.CreateICmpNE(inst, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy))));
+    m_builder.CreateCondBr(isInst, checkFlagBB, slowBB);
+
+    m_builder.SetInsertPoint(checkFlagBB);
+    llvm::Value *flagsPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), inst, (uint32_t)offsetof(TzdInstance, instanceFlags));
+    llvm::Value *flags = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(flagsPtr, llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *isCompact = m_builder.CreateICmpNE(m_builder.CreateAnd(flags, m_builder.getInt32(3)), m_builder.getInt32(0));
+    m_builder.CreateCondBr(isCompact, fastBB, slowBB);
+
+    m_builder.SetInsertPoint(fastBB);
+    llvm::Value *fPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), inst, 16u + (uint32_t)fieldIdx * 8u);
+    m_builder.CreateStore(dVal, m_builder.CreateBitCast(fPtr, llvm::PointerType::get(m_doubleTy, 0)));
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(slowBB);
+    m_builder.CreateCall(getRtFunc("rt_tzd_set_field_d"), {objValPtr, m_builder.getInt32(fieldIdx), dVal});
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(mergeBB);
+}
+
+llvm::Value *TzdCompiler::emitFastArrayIndexPtr(llvm::Value *container, llvm::Value *idxI64, llvm::Value *indexRaw)
+{
+    static_assert(sizeof(std::vector<TzdValue>) == 3 * sizeof(void *), "Expected Release std::vector layout");
+    llvm::Function *curFn = m_builder.GetInsertBlock()->getParent();
+    llvm::AllocaInst *resSlot = CreateEntryBlockAlloca(m_ptrTy, nullptr, "arr_idx_res");
+
+    llvm::BasicBlock *chkTypeBB = llvm::BasicBlock::Create(m_context, "ai_chk_type", curFn);
+    llvm::BasicBlock *chkBoundsBB = llvm::BasicBlock::Create(m_context, "ai_chk_bounds", curFn);
+    llvm::BasicBlock *fastBB = llvm::BasicBlock::Create(m_context, "ai_fast", curFn);
+    llvm::BasicBlock *slowBB = llvm::BasicBlock::Create(m_context, "ai_slow", curFn);
+    llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(m_context, "ai_merge", curFn);
+
+    llvm::Value *notNull = m_builder.CreateICmpNE(container, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy)));
+    m_builder.CreateCondBr(notNull, chkTypeBB, slowBB);
+
+    m_builder.SetInsertPoint(chkTypeBB);
+    llvm::Value *rawArr = m_builder.CreateBitCast(container, llvm::PointerType::get(m_builder.getInt8Ty(), 0));
+    llvm::Value *tyPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), rawArr, (uint32_t)offsetof(TzdValue, type));
+    llvm::Value *ty = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(tyPtr, llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *isArr = m_builder.CreateICmpEQ(ty, m_builder.getInt32((uint32_t)TzdValue::ARRAY));
+    llvm::Value *natFlagPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), rawArr, (uint32_t)offsetof(TzdValue, isNativeDoubleArr));
+    llvm::Value *natFlag = m_builder.CreateLoad(m_builder.getInt8Ty(), natFlagPtr);
+    llvm::Value *notNat = m_builder.CreateICmpEQ(natFlag, m_builder.getInt8(0));
+    llvm::Value *isBoxedArr = m_builder.CreateAnd(isArr, notNat);
+    m_builder.CreateCondBr(isBoxedArr, chkBoundsBB, slowBB);
+
+    m_builder.SetInsertPoint(chkBoundsBB);
+    llvm::Value *vecBeginPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), rawArr, (uint32_t)offsetof(TzdValue, arrVal));
+    llvm::Value *vecEndPtr = m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), rawArr, (uint32_t)(offsetof(TzdValue, arrVal) + sizeof(void *)));
+    llvm::Value *beginPtr = m_builder.CreateLoad(m_ptrTy, m_builder.CreateBitCast(vecBeginPtr, llvm::PointerType::get(m_ptrTy, 0)));
+    llvm::Value *endPtr = m_builder.CreateLoad(m_ptrTy, m_builder.CreateBitCast(vecEndPtr, llvm::PointerType::get(m_ptrTy, 0)));
+    llvm::Value *beginInt = m_builder.CreatePtrToInt(beginPtr, m_builder.getInt64Ty());
+    llvm::Value *endInt = m_builder.CreatePtrToInt(endPtr, m_builder.getInt64Ty());
+    llvm::Value *byteDiff = m_builder.CreateSub(endInt, beginInt);
+    llvm::Value *elemCount = m_builder.CreateUDiv(byteDiff, m_builder.getInt64((uint64_t)sizeof(TzdValue)), "arr_len");
+    llvm::Value *nonNeg = m_builder.CreateICmpSGE(idxI64, m_builder.getInt64(0));
+    llvm::Value *inRange = m_builder.CreateICmpULT(idxI64, elemCount);
+    llvm::Value *ok = m_builder.CreateAnd(nonNeg, inRange);
+    m_builder.CreateCondBr(ok, fastBB, slowBB);
+
+    m_builder.SetInsertPoint(fastBB);
+    llvm::Value *byteOff = m_builder.CreateMul(idxI64, m_builder.getInt64((uint64_t)sizeof(TzdValue)), "arr_byte_off");
+    llvm::Value *elemPtr = m_builder.CreateGEP(m_builder.getInt8Ty(), beginPtr, byteOff, "arr_elem_p");
+    m_builder.CreateStore(elemPtr, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(slowBB);
+    llvm::Value *slowPtr = m_builder.CreateCall(getRtFunc("rt_get_index_fast"), {container, indexRaw});
+    m_builder.CreateStore(slowPtr, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(mergeBB);
+    return m_builder.CreateLoad(m_ptrTy, resSlot, "arr_elem");
+}
+
+llvm::Value *TzdCompiler::emitFastLoadInstFromArray(const std::string &containerName, llvm::Value *container, llvm::Value *idxI64, llvm::Value *indexRaw, const std::string &idxExprText)
+{
+    auto hIt = m_hoistedArrays.find(containerName);
+    if (hIt != m_hoistedArrays.end() && hIt->second.inFastLoop &&
+        (hIt->second.safeIndexVar.empty() || hIt->second.safeIndexVar == idxExprText))
+    {
+        llvm::Value *slotPtr = m_builder.CreateGEP(m_ptrTy, hIt->second.fastBuf, idxI64, "arr_inst_slot");
+        return m_builder.CreateLoad(m_ptrTy, slotPtr, "arr_inst_p");
+    }
+
+    llvm::Function *curFn = m_builder.GetInsertBlock()->getParent();
+    llvm::AllocaInst *resSlot = CreateEntryBlockAlloca(m_ptrTy, nullptr, "arr_inst_res");
+
+    llvm::Value *fastBuf = nullptr;
+    llvm::Value *fastLen = nullptr;
+    llvm::Value *hasInstBuf = nullptr;
+
+    if (hIt != m_hoistedArrays.end() && hIt->second.hasInstBuf)
+    {
+        fastBuf = hIt->second.fastBuf;
+        fastLen = hIt->second.fastLen;
+        hasInstBuf = hIt->second.hasInstBuf;
+    }
+    else
+    {
+        fastBuf = m_builder.CreateLoad(m_ptrTy, container, "arr_ibuf");
+        llvm::Value *lenPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, 8, "arr_ilen_p");
+        fastLen = m_builder.CreateLoad(m_builder.getInt64Ty(), lenPtr, "arr_ilen");
+        llvm::Value *nn = m_builder.CreateICmpNE(fastBuf, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy)));
+        llvm::Value *natPtr = m_builder.CreateConstInBoundsGEP1_32(m_builder.getInt8Ty(), container, (uint32_t)offsetof(TzdValue, isNativeDoubleArr));
+        llvm::Value *isNat = m_builder.CreateICmpNE(m_builder.CreateLoad(m_builder.getInt8Ty(), natPtr), m_builder.getInt8(0));
+        hasInstBuf = m_builder.CreateAnd(nn, m_builder.CreateNot(isNat));
+    }
+
+    llvm::Value *inBounds = m_builder.CreateICmpULT(idxI64, fastLen, "arr_inst_bounds");
+    llvm::Value *canFast = m_builder.CreateAnd(hasInstBuf, inBounds, "arr_inst_fast");
+
+    llvm::BasicBlock *fastBB = llvm::BasicBlock::Create(m_context, "ail_fast", curFn);
+    llvm::BasicBlock *slowBB = llvm::BasicBlock::Create(m_context, "ail_slow", curFn);
+    llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(m_context, "ail_merge", curFn);
+    m_builder.CreateCondBr(canFast, fastBB, slowBB);
+
+    m_builder.SetInsertPoint(fastBB);
+    llvm::Value *slotPtr = m_builder.CreateGEP(m_ptrTy, fastBuf, idxI64, "arr_inst_slot");
+    llvm::Value *instPtr = m_builder.CreateLoad(m_ptrTy, slotPtr, "arr_inst_p");
+    m_builder.CreateStore(instPtr, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(slowBB);
+    llvm::Value *elemVal = m_builder.CreateCall(getRtFunc("rt_get_index_fast"), {container, indexRaw});
+    llvm::Value *elemBytes = m_builder.CreateBitCast(elemVal, llvm::PointerType::get(m_builder.getInt8Ty(), 0));
+    llvm::Value *slowInst = m_builder.CreateLoad(m_ptrTy, m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), elemBytes, (uint32_t)offsetof(TzdValue, instanceVal)),
+        llvm::PointerType::get(m_ptrTy, 0)));
+    m_builder.CreateStore(slowInst, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(mergeBB);
+    return m_builder.CreateLoad(m_ptrTy, resSlot, "arr_inst_val");
+}
+
+llvm::Value *TzdCompiler::emitCachedGlobalVarPtr(const std::string &name, int line, int col)
+{
+    llvm::Function *curFn = m_builder.GetInsertBlock()->getParent();
+    if (s_compilingLambda || curFn->arg_size() == 0 || curFn->getArg(0)->getType() != m_ptrTy)
+    {
+        llvm::Value *nameStr = m_builder.CreateGlobalStringPtr(name);
+        return m_builder.CreateCall(getRtFunc("rt_get_var_ptr"),
+                                    {nameStr, m_builder.getInt32(line), m_builder.getInt32(col)},
+                                    name + "_dyn_ptr");
+    }
+    llvm::ArrayType *cacheArrTy = llvm::ArrayType::get(m_ptrTy, 2);
+    llvm::GlobalVariable *slotCache = nullptr;
+    auto cIt = m_globalSlotCaches.find(name);
+    if (cIt != m_globalSlotCaches.end())
+    {
+        slotCache = cIt->second;
+    }
+    else
+    {
+        slotCache = new llvm::GlobalVariable(
+            *m_module, cacheArrTy, false, llvm::GlobalValue::InternalLinkage,
+            llvm::ConstantAggregateZero::get(cacheArrTy),
+            "gvar_ic_" + name);
+        m_globalSlotCaches[name] = slotCache;
+    }
+
+    llvm::Value *curInterp = curFn->getArg(0);
+    llvm::AllocaInst *resSlot = CreateEntryBlockAlloca(m_ptrTy, nullptr, name + "_gptr_slot");
+    llvm::BasicBlock *hitBB = llvm::BasicBlock::Create(m_context, "gvar_hit", curFn);
+    llvm::BasicBlock *missBB = llvm::BasicBlock::Create(m_context, "gvar_miss", curFn);
+    llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(m_context, "gvar_merge", curFn);
+
+    llvm::Value *interpSlotPtr = m_builder.CreateConstInBoundsGEP2_32(cacheArrTy, slotCache, 0, 0, name + "_ginterp_p");
+    llvm::LoadInst *cachedInterp = m_builder.CreateLoad(m_ptrTy, interpSlotPtr, name + "_ginterp");
+    cachedInterp->setOrdering(llvm::AtomicOrdering::Acquire);
+    llvm::Value *hit = m_builder.CreateICmpEQ(cachedInterp, curInterp, "gcache_hit");
+    m_builder.CreateCondBr(hit, hitBB, missBB);
+
+    m_builder.SetInsertPoint(hitBB);
+    llvm::Value *valSlotPtr = m_builder.CreateConstInBoundsGEP2_32(cacheArrTy, slotCache, 0, 1, name + "_gval_p");
+    llvm::LoadInst *cachedPtr = m_builder.CreateLoad(m_ptrTy, valSlotPtr, name + "_gcache");
+    cachedPtr->setOrdering(llvm::AtomicOrdering::Acquire);
+    m_builder.CreateStore(cachedPtr, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(missBB);
+    llvm::Value *nameStr = m_builder.CreateGlobalStringPtr(name);
+    llvm::Value *fetched = m_builder.CreateCall(getRtFunc("rt_get_var_ptr_cached"), {nameStr, m_builder.getInt32(line), m_builder.getInt32(col), slotCache});
+    m_builder.CreateStore(fetched, resSlot);
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(mergeBB);
+    return m_builder.CreateLoad(m_ptrTy, resSlot, name + "_gptr");
+}
+
+void TzdCompiler::emitFastCopyInstanceValue(llvm::Value *dstPtr, llvm::Value *srcPtr)
+{
+    llvm::Function *curFn = m_builder.GetInsertBlock()->getParent();
+    llvm::BasicBlock *chkSrcBB = llvm::BasicBlock::Create(m_context, "fc_chk_src", curFn);
+    llvm::BasicBlock *chkSrcRefBB = llvm::BasicBlock::Create(m_context, "fc_chk_sref", curFn);
+    llvm::BasicBlock *chkDstBB = llvm::BasicBlock::Create(m_context, "fc_chk_dst", curFn);
+    llvm::BasicBlock *chkDstRefBB = llvm::BasicBlock::Create(m_context, "fc_chk_dref", curFn);
+    llvm::BasicBlock *fastBB = llvm::BasicBlock::Create(m_context, "fc_fast", curFn);
+    llvm::BasicBlock *slowBB = llvm::BasicBlock::Create(m_context, "fc_slow", curFn);
+    llvm::BasicBlock *mergeBB = llvm::BasicBlock::Create(m_context, "fc_merge", curFn);
+
+    llvm::Value *bothNotNull = m_builder.CreateAnd(
+        m_builder.CreateICmpNE(dstPtr, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy))),
+        m_builder.CreateICmpNE(srcPtr, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy))));
+    m_builder.CreateCondBr(bothNotNull, chkSrcBB, slowBB);
+
+    m_builder.SetInsertPoint(chkSrcBB);
+    llvm::Value *srcBytes = m_builder.CreateBitCast(srcPtr, llvm::PointerType::get(m_builder.getInt8Ty(), 0));
+    llvm::Value *srcTy = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), srcBytes, (uint32_t)offsetof(TzdValue, type)),
+        llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *srcInst = m_builder.CreateLoad(m_ptrTy, m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), srcBytes, (uint32_t)offsetof(TzdValue, instanceVal)),
+        llvm::PointerType::get(m_ptrTy, 0)));
+    llvm::Value *srcIsInst = m_builder.CreateAnd(
+        m_builder.CreateICmpEQ(srcTy, m_builder.getInt32((uint32_t)TzdValue::INSTANCE)),
+        m_builder.CreateICmpNE(srcInst, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy))));
+    m_builder.CreateCondBr(srcIsInst, chkSrcRefBB, slowBB);
+
+    m_builder.SetInsertPoint(chkSrcRefBB);
+    llvm::Value *srcRef = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), srcInst, (uint32_t)offsetof(TzdInstance, refCount)),
+        llvm::PointerType::get(m_int32Ty, 0)));
+    m_builder.CreateCondBr(m_builder.CreateICmpSLT(srcRef, m_builder.getInt32(0)), chkDstBB, slowBB);
+
+    m_builder.SetInsertPoint(chkDstBB);
+    llvm::Value *dstBytes = m_builder.CreateBitCast(dstPtr, llvm::PointerType::get(m_builder.getInt8Ty(), 0));
+    llvm::Value *dstTy = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dstBytes, (uint32_t)offsetof(TzdValue, type)),
+        llvm::PointerType::get(m_int32Ty, 0)));
+    llvm::Value *dstIsNone = m_builder.CreateICmpEQ(dstTy, m_builder.getInt32((uint32_t)TzdValue::NONE));
+    llvm::BasicBlock *chkDstInstBB = llvm::BasicBlock::Create(m_context, "fc_chk_dinst", curFn);
+    m_builder.CreateCondBr(dstIsNone, fastBB, chkDstInstBB);
+
+    m_builder.SetInsertPoint(chkDstInstBB);
+    llvm::Value *dstIsInst = m_builder.CreateICmpEQ(dstTy, m_builder.getInt32((uint32_t)TzdValue::INSTANCE));
+    m_builder.CreateCondBr(dstIsInst, chkDstRefBB, slowBB);
+
+    m_builder.SetInsertPoint(chkDstRefBB);
+    llvm::Value *dstInst = m_builder.CreateLoad(m_ptrTy, m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dstBytes, (uint32_t)offsetof(TzdValue, instanceVal)),
+        llvm::PointerType::get(m_ptrTy, 0)));
+    llvm::Value *dstInstNull = m_builder.CreateICmpEQ(dstInst, llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(m_ptrTy)));
+    llvm::BasicBlock *chkDstRefValBB = llvm::BasicBlock::Create(m_context, "fc_chk_drefv", curFn);
+    m_builder.CreateCondBr(dstInstNull, fastBB, chkDstRefValBB);
+
+    m_builder.SetInsertPoint(chkDstRefValBB);
+    llvm::Value *dstRef = m_builder.CreateLoad(m_int32Ty, m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dstInst, (uint32_t)offsetof(TzdInstance, refCount)),
+        llvm::PointerType::get(m_int32Ty, 0)));
+    m_builder.CreateCondBr(m_builder.CreateICmpSLT(dstRef, m_builder.getInt32(0)), fastBB, slowBB);
+
+    m_builder.SetInsertPoint(fastBB);
+    m_builder.CreateStore(m_builder.getInt32((uint32_t)TzdValue::INSTANCE), m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dstBytes, (uint32_t)offsetof(TzdValue, type)),
+        llvm::PointerType::get(m_int32Ty, 0)));
+    m_builder.CreateStore(srcInst, m_builder.CreateBitCast(
+        m_builder.CreateConstGEP1_32(m_builder.getInt8Ty(), dstBytes, (uint32_t)offsetof(TzdValue, instanceVal)),
+        llvm::PointerType::get(m_ptrTy, 0)));
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(slowBB);
+    m_builder.CreateCall(getRtFunc("rt_copy_value"), {dstPtr, srcPtr});
+    m_builder.CreateBr(mergeBB);
+
+    m_builder.SetInsertPoint(mergeBB);
 }
 
 llvm::Value *TzdCompiler::boxDouble(llvm::Value *nativeVal)

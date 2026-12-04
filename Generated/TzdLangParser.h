@@ -40,11 +40,11 @@ public:
     RuleMemberDecl = 11, RuleAnnotationUsage = 12, RuleAccessModifier = 13, 
     RuleFunctionDeclaration = 14, RuleNativeFunctionDeclaration = 15, RuleNativeAttrList = 16, 
     RuleNativeAttr = 17, RuleNativePropKey = 18, RuleVariableDeclaration = 19, 
-    RuleForInit = 20, RuleForEachInit = 21, RuleImportStatement = 22, RuleParamList = 23, 
-    RuleParam = 24, RuleBlock = 25, RuleExpression = 26, RuleAtom = 27, 
-    RuleClassOverrideBlock = 28, RulePrintFunction = 29, RuleExprList = 30, 
-    RuleMapEntryList = 31, RuleMapEntry = 32, RuleMapKey = 33, RuleGpuLaunchConfig = 34, 
-    RuleTypeType = 35
+    RuleForInit = 20, RuleForEachInit = 21, RuleModuleDeclaration = 22, 
+    RuleImportStatement = 23, RuleParamList = 24, RuleParam = 25, RuleBlock = 26, 
+    RuleExpression = 27, RuleAtom = 28, RuleClassOverrideBlock = 29, RulePrintFunction = 30, 
+    RuleExprList = 31, RuleMapEntryList = 32, RuleMapEntry = 33, RuleMapKey = 34, 
+    RuleGpuLaunchConfig = 35, RuleTypeType = 36
   };
 
   explicit TzdLangParser(antlr4::TokenStream *input);
@@ -86,6 +86,7 @@ public:
   class VariableDeclarationContext;
   class ForInitContext;
   class ForEachInitContext;
+  class ModuleDeclarationContext;
   class ImportStatementContext;
   class ParamListContext;
   class ParamContext;
@@ -193,6 +194,17 @@ public:
     BlockStmtContext(StatementContext *ctx);
 
     BlockContext *block();
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+  };
+
+  class  ModuleDeclStmtContext : public StatementContext {
+  public:
+    ModuleDeclStmtContext(StatementContext *ctx);
+
+    ModuleDeclarationContext *moduleDeclaration();
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
 
@@ -855,12 +867,32 @@ public:
 
   ForEachInitContext* forEachInit();
 
+  class  ModuleDeclarationContext : public antlr4::ParserRuleContext {
+  public:
+    ModuleDeclarationContext(antlr4::ParserRuleContext *parent, size_t invokingState);
+    virtual size_t getRuleIndex() const override;
+    antlr4::tree::TerminalNode *IDENTIFIER();
+    QualifiedNameContext *qualifiedName();
+    BlockContext *block();
+
+    virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
+    virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
+
+    virtual std::any accept(antlr4::tree::ParseTreeVisitor *visitor) override;
+   
+  };
+
+  ModuleDeclarationContext* moduleDeclaration();
+
   class  ImportStatementContext : public antlr4::ParserRuleContext {
   public:
     ImportStatementContext(antlr4::ParserRuleContext *parent, size_t invokingState);
     virtual size_t getRuleIndex() const override;
     antlr4::tree::TerminalNode *KW_IMPORT();
     antlr4::tree::TerminalNode *STRING();
+    std::vector<antlr4::tree::TerminalNode *> IDENTIFIER();
+    antlr4::tree::TerminalNode* IDENTIFIER(size_t i);
+    QualifiedNameContext *qualifiedName();
 
     virtual void enterRule(antlr4::tree::ParseTreeListener *listener) override;
     virtual void exitRule(antlr4::tree::ParseTreeListener *listener) override;
@@ -1578,6 +1610,7 @@ public:
 
   bool sempred(antlr4::RuleContext *_localctx, size_t ruleIndex, size_t predicateIndex) override;
 
+  bool moduleDeclarationSempred(ModuleDeclarationContext *_localctx, size_t predicateIndex);
   bool expressionSempred(ExpressionContext *_localctx, size_t predicateIndex);
   bool atomSempred(AtomContext *_localctx, size_t predicateIndex);
   bool typeTypeSempred(TypeTypeContext *_localctx, size_t predicateIndex);

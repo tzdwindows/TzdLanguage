@@ -2,6 +2,7 @@
  * TzdLang 网络标准库 - URL 解析与编解码
  */
 
+module net.Url {
 class Url {
     var string protocol;
     var string host;
@@ -63,4 +64,6 @@ class Url {
         }
         return s;
     }
+}
+
 }

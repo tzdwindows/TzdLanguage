@@ -31,6 +31,7 @@ private:
     static void regEncoding(TzdInterpreter* interp);
     static void regByteBuffer(TzdInterpreter* interp);
     static void regGpu(TzdInterpreter* interp);
+    static void regProgress(TzdInterpreter* interp);
 
     // ���?���
     static Eigen::MatrixXd toEigen(const TzdValue& arr);

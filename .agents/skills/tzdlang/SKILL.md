@@ -57,7 +57,7 @@ var Rational fraction = 1 / 3;
 ### 2.3 Built-in Primitive Types
 1. **`int`**: 64-bit signed integer.
 2. **`float` / `double`**: 64-bit IEEE 754 floating-point.
-3. **`string`**: UTF-8 string with automatic concatenation.
+3. **`string`**: UTF-8 string with automatic concatenation. Supports double quotes `"..."` and single quotes `'...'`, as well as standard escape sequences (`\"`, `\'`, `\\`, `\n`, `\r`, `\t`).
 4. **`bool`**: `true` or `false`.
 5. **`null`**: Null / None value.
 6. **`BigInt`**: Arbitrary-precision integer supporting `+`, `-`, `*`, `/`, `%`, `^`.
@@ -187,7 +187,13 @@ fun logStatus(string msg) -> void {
 ```
 
 > [!TIP]
-> **JIT Acceleration Advantage**: Supplying explicit return types like `-> int`, `-> float`, `-> double`, or `-> long` immediately instructs the JIT engine to bypass full AST traversal of the function body. The JIT directly generates an unboxed fast-calling-convention worker (`_worker_native`) passing arguments in hardware registers and returning via XMM0 / RAX, completely eliminating boxing overhead and enabling instant AST inlining!
+> **JIT Acceleration & Syntax Best Practices**:
+> 1. **Explicit Return Types (`-> int`, `-> float`, `-> double`, `-> long`, `-> void`)**: Supplying explicit numeric return types and parameter types enables the JIT to generate an unboxed fast-calling-convention worker (`_worker_native`) passing arguments in hardware registers and returning via XMM0 / RAX, eliminating boxing overhead and enabling AST inlining.
+> 2. **Pure Numeric Functions**: Functions that only use local numeric variables, parameters, and math intrinsics (without accessing globals, class members, arrays, or throwing) are inferred as pure numeric and receive LLVM `DoesNotAccessMemory` + `WillReturn` + `NoUnwind` optimizations.
+> 3. **Typed Class Fields (`var float x;`)**: Declaring explicit numeric types on class fields enables compact object layout (`isCompactLayout`) and direct unboxed field loads/stores in both CPU JIT methods and `gpu.inject()` kernels.
+> 4. **Typed / Numeric Loops & Arrays**: `for` loops with local numeric induction variables and contiguous numeric arrays (`double[]` / `int[]`) use fast-path bounds-checked direct pointer indexing without boxed `TzdValue` allocation.
+> 5. **JIT Lambdas & Closures**: Typed lambdas (e.g. `fun(Vec2 v) -> float { ... }`) are JIT-compiled and capture enclosing local scopes cleanly without affecting global variables.
+> 6. **Module JIT Cache**: Standard library and cached modules persist compiled machine code in `jit_cache/*.tzdjit` for instant warm startup.
 
 ### 4.2 First-class Functions, Lambdas & Closures
 Lambdas can also declare explicit return types:
@@ -396,8 +402,9 @@ torch_optimizer_zero_grad(optimizer);
    - Every statement requires a trailing semicolon `;`.
 3. **Always use `this.` for member access**:
    - Inside class methods, access member variables as `this.myField`.
-4. **Use forward slashes in string paths**:
-   - In Windows paths, raw backslashes like `"D:\tools"` have `\t` interpreted as a tab character. Use `"D:/tools"` or `"D:\\tools"`.
+4. **String escapes and paths**:
+   - Standard escape sequences (`\"`, `\'`, `\\`, `\n`, `\r`, `\t`) are supported in both `"..."` and `'...'` string literals (e.g. `print("\"");`).
+   - In Windows paths, raw backslashes like `"D:\tools"` have `\t` interpreted as a tab character. Use forward slashes `"D:/tools"` or escaped backslashes `"D:\\tools"`.
 5. **Constructors**:
    - Constructor name is identical to the class name: `Stopwatch() { ... }`, not `constructor()` or `__init__`.
 6. **Stopwatch & DateTime are in `time/DateTime.tzd`**:

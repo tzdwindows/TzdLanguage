@@ -4,6 +4,7 @@
 
 import "torch/Module.tzd";
 
+module torch.AMP {
 fun enableAmp(device) {
     var dev = "cpu";
     if (device != null) { dev = device; }
@@ -69,4 +70,6 @@ fun checkpoint(module, x) {
 
 fun emptyCache() {
     return torch_cuda_empty_cache();
+}
+
 }

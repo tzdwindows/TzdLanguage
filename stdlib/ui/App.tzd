@@ -2,6 +2,7 @@
  * TzdLang UI 标准库 - 应用程序生命周期
  */
 
+module ui.App {
 class App {
     static fun run(window) {
         if (window != null) {
@@ -43,4 +44,6 @@ class App {
     static fun setShowErrorDialog(show) {
         ui_set_show_error_dialog(show);
     }
+}
+
 }

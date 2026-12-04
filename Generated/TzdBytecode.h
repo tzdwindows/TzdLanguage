@@ -104,6 +104,9 @@ enum class OpCode : uint8_t {
     LOCAL_GT_LOCAL_JF = 0xA3, // arg1 = slot1, arg2 = slot2, cache = target
     LOCAL_GE_LOCAL_JF = 0xA4, // arg1 = slot1, arg2 = slot2, cache = target
 
+    LOAD_LOCAL_MEMBER = 0xA5, // arg1 = local slot, arg2 = member name const idx; push locals[arg1].<name>
+    STORE_LOCAL_MEMBER_LOCAL = 0xA6, // arg1 = obj local slot, arg2 = val local slot, cache = member name const idx
+
     HALT = 0xFF,
 };
 
@@ -140,6 +143,7 @@ struct BytecodeFunc {
     std::vector<LocalType> localTypes;   // inferred type per local slot
     std::vector<std::string> localDeclaredTypes; // declared type per local slot
     std::vector<std::string> localNames;         // name per local slot
+    std::string returnType;                      // declared return type (empty if untyped)
     bool hasDeclaredTypes = false;               // true if any local/param has a declared type
 };
 
@@ -163,13 +167,15 @@ public:
 
     // Compile a script AST to bytecode
     BytecodeModule compile(TzdLangParser::ProgramContext* tree, const std::string& sourceCode = "");
+    // Incrementally compile a script AST into an existing BytecodeModule (for REPL / imports)
+    void compileInto(BytecodeModule& targetMod, TzdLangParser::ProgramContext* tree, const std::string& sourceCode = "");
 
     // Bytecode verifier: validates jump targets, constant indices, stack underflow,
     // and computes maxStackDepth for each function. Returns false on error.
-    bool verifyModule(BytecodeModule& mod, std::string* errMsg = nullptr);
+    bool verifyModule(BytecodeModule& mod, std::string* errMsg = nullptr, size_t startFuncIdx = 0);
 
     // Peephole optimizer: fuses common patterns into superinstructions
-    void peepholeOptimize(BytecodeModule& mod);
+    void peepholeOptimize(BytecodeModule& mod, size_t startFuncIdx = 0);
 
     // Save bytecode to .tzdc file
     bool saveToFile(const BytecodeModule& module, const std::string& path);
@@ -180,6 +186,7 @@ public:
     // ---- Statement visitors ----
     virtual std::any visitProgram(TzdLangParser::ProgramContext* ctx) override;
     virtual std::any visitBlockStmt(TzdLangParser::BlockStmtContext* ctx) override;
+    virtual std::any visitModuleDeclStmt(TzdLangParser::ModuleDeclStmtContext* ctx) override;
     virtual std::any visitFunDeclStmt(TzdLangParser::FunDeclStmtContext* ctx) override;
     virtual std::any visitVarDeclStmt(TzdLangParser::VarDeclStmtContext* ctx) override;
     virtual std::any visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext* ctx) override;
@@ -360,4 +367,5 @@ private:
                        const std::vector<TzdValue>& args);
     TzdValue getMember(const TzdValue& obj, const std::string& name) const;
     void setMember(const TzdValue& obj, const std::string& name, const TzdValue& val) const;
+    friend class TzdInterpreter;
 };

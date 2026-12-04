@@ -83,6 +83,68 @@ function fileExistsSafe(filePath) {
  *    - TzdTools.exe 所在目录及其子/父 stdlib 目录
  *    - 插件自身打包内置的 stdlib 目录
  */
+const packageManifestCache = new Map(); // manifestPath -> { mtimeMs, manifest }
+let packagesIndexBuilt = false;
+
+function readCachedPackageManifest(manifestPath) {
+  try {
+    const norm = path.normalize(manifestPath);
+    const stat = fs.statSync(norm);
+    const prev = packageManifestCache.get(norm);
+    if (prev && prev.mtimeMs === stat.mtimeMs) return prev.manifest;
+    const raw = fs.readFileSync(norm, "utf8");
+    const parsed = JSON.parse(raw);
+    packageManifestCache.set(norm, { mtimeMs: stat.mtimeMs, manifest: parsed });
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+}
+
+function getPackageRoots(docUri) {
+  const roots = [];
+  const seen = new Set();
+  const addRoot = (dir) => {
+    if (!dir) return;
+    const norm = path.normalize(dir);
+    const key = norm.toLowerCase();
+    if (!seen.has(key) && fileExistsSafe(norm)) {
+      try {
+        if (fs.statSync(norm).isDirectory()) {
+          seen.add(key);
+          roots.push(norm);
+        }
+      } catch (_) {}
+    }
+  };
+
+  const docFsPath = uriToFsPath(docUri);
+  if (docFsPath) {
+    let cur = path.dirname(docFsPath);
+    for (let i = 0; i < 6; i++) {
+      addRoot(path.join(cur, "tzd_packages"));
+      const parent = path.dirname(cur);
+      if (!parent || parent === cur) break;
+      cur = parent;
+    }
+  }
+  for (const ws of workspaceRoots) {
+    if (ws) addRoot(path.join(ws, "tzd_packages"));
+  }
+  if (configuredToolsPath) {
+    const toolsDir = path.dirname(configuredToolsPath);
+    addRoot(path.join(toolsDir, "tzd_packages"));
+    addRoot(path.join(toolsDir, "..", "tzd_packages"));
+    addRoot(path.join(toolsDir, "..", "..", "tzd_packages"));
+  }
+  if (configuredExtensionPath) {
+    addRoot(path.join(configuredExtensionPath, "tzd_packages"));
+    addRoot(path.join(configuredExtensionPath, "..", "..", "tzd_packages"));
+  }
+  addRoot(path.resolve(__dirname, "..", "..", "..", "tzd_packages"));
+  return roots;
+}
+
 function resolveImportPath(importStr, docUri) {
   if (!importStr || typeof importStr !== "string") return null;
 
@@ -195,6 +257,39 @@ function resolveImportPath(importStr, docUri) {
           if (fs.statSync(fullPath).isFile()) {
             return path.normalize(fullPath);
           }
+        } catch (_) {}
+      }
+    }
+  }
+
+  // 6b. 检索已安装的 tzdpkg 包目录 (tzd_packages/<pkg>/tzdpkg.json entry & src/)
+  const pkgRoots = getPackageRoots(docUri);
+  for (const pkgRoot of pkgRoots) {
+    const normRaw = raw.replace(/\//g, path.sep);
+    const pkgDir = path.join(pkgRoot, normRaw);
+    const manifestPath = path.join(pkgDir, "tzdpkg.json");
+    if (fileExistsSafe(manifestPath)) {
+      const m = readCachedPackageManifest(manifestPath);
+      if (m && m.entry) {
+        const entryFile = path.resolve(pkgDir, String(m.entry).replace(/\//g, path.sep));
+        if (fileExistsSafe(entryFile)) {
+          try {
+            if (fs.statSync(entryFile).isFile()) return path.normalize(entryFile);
+          } catch (_) {}
+        }
+      }
+      const fallbackSrc = path.join(pkgDir, "src", normRaw + ".tzd");
+      if (fileExistsSafe(fallbackSrc)) {
+        try {
+          if (fs.statSync(fallbackSrc).isFile()) return path.normalize(fallbackSrc);
+        } catch (_) {}
+      }
+    }
+    for (const c of candidates) {
+      const fullPkgFile = path.resolve(pkgRoot, c.replace(/\//g, path.sep));
+      if (fileExistsSafe(fullPkgFile)) {
+        try {
+          if (fs.statSync(fullPkgFile).isFile()) return path.normalize(fullPkgFile);
         } catch (_) {}
       }
     }
@@ -855,8 +950,9 @@ function extractTopLevelFunctions(text, uri) {
     cleanLine = cleanLine.replace(/\/\/.*/, "");
     if (!cleanLine.trim()) continue;
 
-    // 只有处于顶层全局作用域 (braceDepth === 0) 时，声明的函数才是真正的全局函数
-    if (braceDepth === 0) {
+    // 只有处于顶层全局作用域 (braceDepth === 0) 或 module 顶层时，声明的函数才是全局函数
+    const isModuleOpen = /^\s*module\s+[a-zA-Z_][\w.]*\s*\{/.test(cleanLine);
+    if (braceDepth === 0 || (braceDepth === 1 && /\bmodule\b/.test(text))) {
       const m = cleanLine.match(
         /^\s*(?:(?:public|private|protected|static|abstract|native)\s+)*fun\s+([a-zA-Z_]\w*)\s*\((.*?)\)(?:\s*->\s*([a-zA-Z_]\w*(?:\[\])?))?/
       );
@@ -983,6 +1079,105 @@ function extractTopLevelVariables(text, uri) {
 /**
  * 递归加载并分析 import 的所有文件及其子 import
  */
+const indexedFilesMtime = new Map(); // normFsPath -> mtimeMs
+let stdlibIndexBuilt = false;
+
+function indexSingleTzdFile(resolvedPath, visited = new Set()) {
+  if (!resolvedPath || !fileExistsSafe(resolvedPath)) return;
+  const normResolved = path.normalize(resolvedPath).toLowerCase();
+  if (visited.has(normResolved)) return;
+  visited.add(normResolved);
+
+  try {
+    const mtimeMs = fs.statSync(resolvedPath).mtimeMs;
+    if (indexedFilesMtime.get(normResolved) === mtimeMs) {
+      return; // Already indexed and unchanged
+    }
+    const fileContent = fs.readFileSync(resolvedPath, "utf-8");
+    const fileUri = fsPathToUri(resolvedPath);
+
+    extractTopLevelFunctions(fileContent, fileUri);
+    extractTopLevelVariables(fileContent, fileUri);
+
+    const { tree } = parseTzd(fileContent);
+    const defs = extractClassDefs(tree, fileContent, fileUri);
+    for (const def of defs) {
+      classCache.set(def.className, def);
+    }
+    classCache.set(resolvedPath, { _file: true });
+    indexedFilesMtime.set(normResolved, mtimeMs);
+
+    loadImportClasses(fileContent, fileUri, visited);
+  } catch (_) {}
+}
+
+function buildPackagesIndex(force = false) {
+  if (packagesIndexBuilt && !force) return;
+  packagesIndexBuilt = true;
+  const pkgRoots = getPackageRoots(null);
+  const visited = new Set();
+  for (const pkgRoot of pkgRoots) {
+    try {
+      const entries = fs.readdirSync(pkgRoot, { withFileTypes: true });
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const pkgDir = path.join(pkgRoot, ent.name);
+        const manifestPath = path.join(pkgDir, "tzdpkg.json");
+        if (fileExistsSafe(manifestPath)) {
+          const m = readCachedPackageManifest(manifestPath);
+          if (m && m.entry) {
+            const entryFile = path.resolve(pkgDir, String(m.entry).replace(/\//g, path.sep));
+            if (fileExistsSafe(entryFile)) indexSingleTzdFile(entryFile, visited);
+          }
+        }
+        const srcDir = path.join(pkgDir, "src");
+        if (fileExistsSafe(srcDir)) {
+          const walkPkg = (dir) => {
+            try {
+              for (const se of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, se.name);
+                if (se.isDirectory()) walkPkg(full);
+                else if (se.isFile() && se.name.endsWith(".tzd")) indexSingleTzdFile(full, visited);
+              }
+            } catch (_) {}
+          };
+          walkPkg(srcDir);
+        }
+      }
+    } catch (_) {}
+  }
+}
+
+function buildStdlibIndex() {
+  if (stdlibIndexBuilt) return;
+  stdlibIndexBuilt = true;
+  const candidateDirs = [];
+  if (configuredStdlibPath && fileExistsSafe(configuredStdlibPath)) {
+    candidateDirs.push(configuredStdlibPath);
+  }
+  for (const ws of workspaceRoots) {
+    const wsStd = path.join(ws, "stdlib");
+    if (fileExistsSafe(wsStd)) candidateDirs.push(wsStd);
+  }
+  if (configuredExtensionPath) {
+    const extStd = path.join(configuredExtensionPath, "stdlib");
+    if (fileExistsSafe(extStd)) candidateDirs.push(extStd);
+  }
+  const visited = new Set();
+  const walk = (dir) => {
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const ent of entries) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) walk(full);
+        else if (ent.isFile() && ent.name.endsWith(".tzd")) indexSingleTzdFile(full, visited);
+      }
+    } catch (_) {}
+  };
+  for (const d of candidateDirs) walk(d);
+  buildPackagesIndex(false);
+}
+
 function loadImportClasses(docText, docUri, visited = new Set()) {
   if (!docText) return;
   const docFsPath = uriToFsPath(docUri);
@@ -992,30 +1187,7 @@ function loadImportClasses(docText, docUri, visited = new Set()) {
   for (const item of importStmts) {
     const resolved = resolveImportPath(item.rawPath, docUri);
     if (!resolved || !fileExistsSafe(resolved)) continue;
-
-    const normResolved = path.normalize(resolved).toLowerCase();
-    if (visited.has(normResolved)) continue;
-    visited.add(normResolved);
-
-    try {
-      const fileContent = fs.readFileSync(resolved, "utf-8");
-      const fileUri = fsPathToUri(resolved);
-
-      // 提取顶层函数与变量
-      extractTopLevelFunctions(fileContent, fileUri);
-      extractTopLevelVariables(fileContent, fileUri);
-
-      // 提取类定义与成员
-      const { tree } = parseTzd(fileContent);
-      const defs = extractClassDefs(tree, fileContent, fileUri);
-      for (const def of defs) {
-        classCache.set(def.className, def);
-      }
-      classCache.set(resolved, { _file: true });
-
-      // 递归解析该被导入文件内部的子 import
-      loadImportClasses(fileContent, fileUri, visited);
-    } catch (_) {}
+    indexSingleTzdFile(resolved, visited);
   }
 }
 
@@ -1162,9 +1334,10 @@ function extractVisibleLocals(text, cursorLine = -1) {
       }
     }
 
-    // 1. var / let / const [type] name
-    m = line.match(/\b(?:var|let|const)\s+(?:([a-zA-Z_]\w*(?:\[\])?)\s+)?([a-zA-Z_]\w*)\b/);
-    if (m) addVar(m[2], { kind: "variable", type: m[1] || undefined, line: i });
+    // 1. var / let / const [type] name (support multiple declarations on the same line)
+    for (const vm of line.matchAll(/\b(?:var|let|const)\s+(?:([a-zA-Z_]\w*(?:\[\])?)\s+)?([a-zA-Z_]\w*)\b/g)) {
+      addVar(vm[2], { kind: "variable", type: vm[1] || undefined, line: i });
+    }
 
     // 2. Tuple destructuring: (a, b, c) = ... or var (a, b, c) = ...
     const tupM = line.match(/^\s*(?:var\s+)?\(([^)]+)\)\s*=/);
@@ -1250,6 +1423,39 @@ function findClassAtLine(docUri, lineNum) {
       return def;
     }
   }
+  // 6b. 检索已安装的 tzdpkg 包目录 (tzd_packages/<pkg>/tzdpkg.json entry & src/)
+  const pkgRoots = getPackageRoots(docUri);
+  for (const pkgRoot of pkgRoots) {
+    const normRaw = raw.replace(/\//g, path.sep);
+    const pkgDir = path.join(pkgRoot, normRaw);
+    const manifestPath = path.join(pkgDir, "tzdpkg.json");
+    if (fileExistsSafe(manifestPath)) {
+      const m = readCachedPackageManifest(manifestPath);
+      if (m && m.entry) {
+        const entryFile = path.resolve(pkgDir, String(m.entry).replace(/\//g, path.sep));
+        if (fileExistsSafe(entryFile)) {
+          try {
+            if (fs.statSync(entryFile).isFile()) return path.normalize(entryFile);
+          } catch (_) {}
+        }
+      }
+      const fallbackSrc = path.join(pkgDir, "src", normRaw + ".tzd");
+      if (fileExistsSafe(fallbackSrc)) {
+        try {
+          if (fs.statSync(fallbackSrc).isFile()) return path.normalize(fallbackSrc);
+        } catch (_) {}
+      }
+    }
+    for (const c of candidates) {
+      const fullPkgFile = path.resolve(pkgRoot, c.replace(/\//g, path.sep));
+      if (fileExistsSafe(fullPkgFile)) {
+        try {
+          if (fs.statSync(fullPkgFile).isFile()) return path.normalize(fullPkgFile);
+        } catch (_) {}
+      }
+    }
+  }
+
   return null;
 }
 
@@ -1260,18 +1466,22 @@ function resolveVarType(varName, text, docUri, lineNum) {
   if (varName === "super")
     return findClassAtLine(docUri, lineNum)?.parentName || null;
 
+  // Reject non-identifier expressions (e.g. arbitrary call arguments) before building RegExp
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) return null;
+  const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
   // ⭐ 核心修复：如果 varName 本身就是已知类名（例如静态方法/属性访问 MathToolkit.square），直接解析为其自身类型
   if (classCache.has(varName)) return varName;
-  if (new RegExp(`\\bclass\\s+${varName}\\b`).test(text)) return varName;
+  if (new RegExp(`\\bclass\\s+${escapedVar}\\b`).test(text)) return varName;
 
   const lines = text.split("\n");
 
 
   // 1. 显式类型声明 (例如: int a = ... / TestError erro = ... / a: f32[])
   const exactPattern = new RegExp(
-    `^\\s*([A-Z][A-Za-z0-9_]*|int|float|double|long|short|byte|char|string|bool|ptr|pointer|hwnd|function|fn|f32|f64|i32|i64|Map)(?:\\[\\])?\\s+${varName}\\b`,
+    `^\\s*([A-Z][A-Za-z0-9_]*|int|float|double|long|short|byte|char|string|bool|ptr|pointer|hwnd|function|fn|f32|f64|i32|i64|Map)(?:\\[\\])?\\s+${escapedVar}\\b`,
   );
-  const colonPattern = new RegExp(`\\b${varName}\\s*:\\s*([A-Za-z_][A-Za-z0-9_]*(?:\\[\\])?)`);
+  const colonPattern = new RegExp(`\\b${escapedVar}\\s*:\\s*([A-Za-z_][A-Za-z0-9_]*(?:\\[\\])?)`);
   for (let i = Math.min(lineNum, lines.length - 1); i >= 0; i--) {
     let m = lines[i].match(exactPattern);
     if (m) return m[1];
@@ -1281,7 +1491,7 @@ function resolveVarType(varName, text, docUri, lineNum) {
 
   // 2. new 实例化推断 (例如: var err = new TestError / err = new TestError)
   const newPattern = new RegExp(
-    `\\b(?:var|let|const|)\\s*${varName}\\s*=\\s*new\\s+([A-Z][A-Za-z0-9_]*)`,
+    `\\b(?:var|let|const|)\\s*${escapedVar}\\s*=\\s*new\\s+([A-Z][A-Za-z0-9_]*)`,
   );
   for (let i = Math.min(lineNum, lines.length - 1); i >= 0; i--) {
     let m = lines[i].match(newPattern);
@@ -1290,7 +1500,7 @@ function resolveVarType(varName, text, docUri, lineNum) {
 
   // 3. 字面量或表达式赋值推断 (例如: x = "100" / x = 12.3 / x = fn<<<...>>>(...) / x = new Test().a())
   const assignRegex = new RegExp(
-    `\\b(?:var|let|const|)\\s*${varName}\\s*=\\s*(.*);?`,
+    `\\b(?:var|let|const|)\\s*${escapedVar}\\s*=\\s*(.*);?`,
   );
   for (let i = Math.min(lineNum, lines.length - 1); i >= 0; i--) {
     let m = lines[i].match(assignRegex);
@@ -1322,6 +1532,39 @@ function resolveVarType(varName, text, docUri, lineNum) {
     if (tupAssignM) {
       const rhs = tupAssignM[1].trim();
       if (/<<<[\s\S]*?>>>/.test(rhs)) return "array";
+    }
+  }
+
+  // 6b. 检索已安装的 tzdpkg 包目录 (tzd_packages/<pkg>/tzdpkg.json entry & src/)
+  const pkgRoots = getPackageRoots(docUri);
+  for (const pkgRoot of pkgRoots) {
+    const normRaw = raw.replace(/\//g, path.sep);
+    const pkgDir = path.join(pkgRoot, normRaw);
+    const manifestPath = path.join(pkgDir, "tzdpkg.json");
+    if (fileExistsSafe(manifestPath)) {
+      const m = readCachedPackageManifest(manifestPath);
+      if (m && m.entry) {
+        const entryFile = path.resolve(pkgDir, String(m.entry).replace(/\//g, path.sep));
+        if (fileExistsSafe(entryFile)) {
+          try {
+            if (fs.statSync(entryFile).isFile()) return path.normalize(entryFile);
+          } catch (_) {}
+        }
+      }
+      const fallbackSrc = path.join(pkgDir, "src", normRaw + ".tzd");
+      if (fileExistsSafe(fallbackSrc)) {
+        try {
+          if (fs.statSync(fallbackSrc).isFile()) return path.normalize(fallbackSrc);
+        } catch (_) {}
+      }
+    }
+    for (const c of candidates) {
+      const fullPkgFile = path.resolve(pkgRoot, c.replace(/\//g, path.sep));
+      if (fileExistsSafe(fullPkgFile)) {
+        try {
+          if (fs.statSync(fullPkgFile).isFile()) return path.normalize(fullPkgFile);
+        } catch (_) {}
+      }
     }
   }
 
@@ -1570,6 +1813,39 @@ function inferMethodReturnType(member, className, docUri, text, seen = new Set()
     }
   }
 
+  // 6b. 检索已安装的 tzdpkg 包目录 (tzd_packages/<pkg>/tzdpkg.json entry & src/)
+  const pkgRoots = getPackageRoots(docUri);
+  for (const pkgRoot of pkgRoots) {
+    const normRaw = raw.replace(/\//g, path.sep);
+    const pkgDir = path.join(pkgRoot, normRaw);
+    const manifestPath = path.join(pkgDir, "tzdpkg.json");
+    if (fileExistsSafe(manifestPath)) {
+      const m = readCachedPackageManifest(manifestPath);
+      if (m && m.entry) {
+        const entryFile = path.resolve(pkgDir, String(m.entry).replace(/\//g, path.sep));
+        if (fileExistsSafe(entryFile)) {
+          try {
+            if (fs.statSync(entryFile).isFile()) return path.normalize(entryFile);
+          } catch (_) {}
+        }
+      }
+      const fallbackSrc = path.join(pkgDir, "src", normRaw + ".tzd");
+      if (fileExistsSafe(fallbackSrc)) {
+        try {
+          if (fs.statSync(fallbackSrc).isFile()) return path.normalize(fallbackSrc);
+        } catch (_) {}
+      }
+    }
+    for (const c of candidates) {
+      const fullPkgFile = path.resolve(pkgRoot, c.replace(/\//g, path.sep));
+      if (fileExistsSafe(fullPkgFile)) {
+        try {
+          if (fs.statSync(fullPkgFile).isFile()) return path.normalize(fullPkgFile);
+        } catch (_) {}
+      }
+    }
+  }
+
   return null;
 }
 
@@ -1676,8 +1952,12 @@ function evaluateChainType(exprStr, docUri, line, text, seen = new Set()) {
   return currentType;
 }
 
+let lastLocalCacheUri = "";
+let lastLocalCacheText = "";
+
 function refreshLocalClassCache(text, docUri) {
   if (!text || !docUri) return;
+  if (docUri === lastLocalCacheUri && text === lastLocalCacheText) return;
   try {
     loadImportClasses(text, docUri);
     const { tree } = parseTzd(text);
@@ -1685,6 +1965,8 @@ function refreshLocalClassCache(text, docUri) {
     for (const def of localDefs) classCache.set(def.className, def);
     extractTopLevelFunctions(text, docUri);
     extractTopLevelVariables(text, docUri);
+    lastLocalCacheUri = docUri;
+    lastLocalCacheText = text;
   } catch (_) {}
 }
 
@@ -1780,9 +2062,25 @@ function buildCompletions(text, line, col, docUri) {
       insertTextFormat: 2, insertText: " * $0\n */", sortText: "0" }];
   }
 
-  // ─── 3.5 @ 注解补全 (@JitToGpu 等) ───────────────────────────────────────
+  // ─── 3.5 @ 注解补全 (@JitToGpu, @JitCache 等) ────────────────────────────────
   if (/@\s*$/.test(beforePrefix)) {
     return filterItems([
+      {
+        label: "JitCache",
+        kind: 15 /*Snippet*/,
+        insertTextFormat: 2,
+        insertText: "JitCache\nfun ${1:func_name}(${2:x}) {\n\t$0\n}",
+        detail: "@JitCache — Enable method-level JIT compilation cache (.tzdjit)",
+        sortText: "0",
+      },
+      {
+        label: "CompileCache",
+        kind: 15 /*Snippet*/,
+        insertTextFormat: 2,
+        insertText: "CompileCache\nfun ${1:func_name}(${2:x}) {\n\t$0\n}",
+        detail: "@CompileCache — Alias for @JitCache (method-level JIT cache)",
+        sortText: "0",
+      },
       {
         label: "JitToGpu",
         kind: 15 /*Snippet*/,
@@ -2363,6 +2661,39 @@ connection.onSignatureHelp((params) => {
     }
   }
 
+  // 6b. 检索已安装的 tzdpkg 包目录 (tzd_packages/<pkg>/tzdpkg.json entry & src/)
+  const pkgRoots = getPackageRoots(docUri);
+  for (const pkgRoot of pkgRoots) {
+    const normRaw = raw.replace(/\//g, path.sep);
+    const pkgDir = path.join(pkgRoot, normRaw);
+    const manifestPath = path.join(pkgDir, "tzdpkg.json");
+    if (fileExistsSafe(manifestPath)) {
+      const m = readCachedPackageManifest(manifestPath);
+      if (m && m.entry) {
+        const entryFile = path.resolve(pkgDir, String(m.entry).replace(/\//g, path.sep));
+        if (fileExistsSafe(entryFile)) {
+          try {
+            if (fs.statSync(entryFile).isFile()) return path.normalize(entryFile);
+          } catch (_) {}
+        }
+      }
+      const fallbackSrc = path.join(pkgDir, "src", normRaw + ".tzd");
+      if (fileExistsSafe(fallbackSrc)) {
+        try {
+          if (fs.statSync(fallbackSrc).isFile()) return path.normalize(fallbackSrc);
+        } catch (_) {}
+      }
+    }
+    for (const c of candidates) {
+      const fullPkgFile = path.resolve(pkgRoot, c.replace(/\//g, path.sep));
+      if (fileExistsSafe(fullPkgFile)) {
+        try {
+          if (fs.statSync(fullPkgFile).isFile()) return path.normalize(fullPkgFile);
+        } catch (_) {}
+      }
+    }
+  }
+
   return null;
 });
 
@@ -2402,6 +2733,10 @@ connection.onHover((params) => {
   if (/@\s*$/.test(beforeHover) && word === "JitToGpu") {
     const docMd = getBuiltinDocMarkdown("JitToGpu") ||
       "```tzdlang\n@JitToGpu\n```\nCompile this function into a GPU kernel (supports `<<<grid: G, block: B>>>` launch and direct CPU-style calls).";
+    return { contents: { kind: MarkupKind.Markdown, value: docMd } };
+  }
+  if (/@\s*$/.test(beforeHover) && (word === "JitCache" || word === "CompileCache")) {
+    const docMd = "```tzdlang\n@" + word + "\n```\n为当前函数或类方法开启方法级 JIT 编译缓存（`.tzdjit`）：首次编译后持久化机器码，后续启动直接加载复用。";
     return { contents: { kind: MarkupKind.Markdown, value: docMd } };
   }
   const isMemberHover = /\.\s*$/.test(beforeHover);
@@ -2572,6 +2907,39 @@ connection.onHover((params) => {
     };
   }
 
+  // 6b. 检索已安装的 tzdpkg 包目录 (tzd_packages/<pkg>/tzdpkg.json entry & src/)
+  const pkgRoots = getPackageRoots(docUri);
+  for (const pkgRoot of pkgRoots) {
+    const normRaw = raw.replace(/\//g, path.sep);
+    const pkgDir = path.join(pkgRoot, normRaw);
+    const manifestPath = path.join(pkgDir, "tzdpkg.json");
+    if (fileExistsSafe(manifestPath)) {
+      const m = readCachedPackageManifest(manifestPath);
+      if (m && m.entry) {
+        const entryFile = path.resolve(pkgDir, String(m.entry).replace(/\//g, path.sep));
+        if (fileExistsSafe(entryFile)) {
+          try {
+            if (fs.statSync(entryFile).isFile()) return path.normalize(entryFile);
+          } catch (_) {}
+        }
+      }
+      const fallbackSrc = path.join(pkgDir, "src", normRaw + ".tzd");
+      if (fileExistsSafe(fallbackSrc)) {
+        try {
+          if (fs.statSync(fallbackSrc).isFile()) return path.normalize(fallbackSrc);
+        } catch (_) {}
+      }
+    }
+    for (const c of candidates) {
+      const fullPkgFile = path.resolve(pkgRoot, c.replace(/\//g, path.sep));
+      if (fileExistsSafe(fullPkgFile)) {
+        try {
+          if (fs.statSync(fullPkgFile).isFile()) return path.normalize(fullPkgFile);
+        } catch (_) {}
+      }
+    }
+  }
+
   return null;
 });
 
@@ -2585,12 +2953,22 @@ function checkUndeclared(text, docUri) {
   const allowed = new Set([
     ...KEYWORDS,
     "JitToGpu",
+    "JitCache",
+    "CompileCache",
     "gpu",
     "f32",
     "f64",
     "i32",
     "i64",
     "Map",
+    "Array",
+    "String",
+    "Number",
+    "Int",
+    "Float",
+    "Bool",
+    "Object",
+    "Function",
   ]);
 
   for (const cls of classCache.keys()) {
@@ -2640,8 +3018,9 @@ function checkUndeclared(text, docUri) {
       .replace(/"(?:[^"\\]|\\.)*"/g, '""')
       .replace(/\/\/.*/, "");
 
-    // 如果整行是 import 语句，忽略该行的变量误报
+    // 如果整行是 import 语句或 module 声明，忽略该行的变量误报
     const isImportLine = /^\s*import\b/.test(cleanLine);
+    const isModuleDeclLine = /^\s*module\s+[a-zA-Z_][\w.]*\s*\{?/.test(cleanLine);
 
     let fnRegex = /(?:^|[^\w\.])([a-zA-Z_]\w*)\s*\(/g;
     let match;
@@ -2682,7 +3061,7 @@ function checkUndeclared(text, docUri) {
       }
     }
 
-    if (isImportLine) continue;
+    if (isImportLine || isModuleDeclLine) continue;
 
     let varRegex = /(?:^|[^\w\.])([a-zA-Z_]\w*)(?![\w\(\.:])/g;
     while ((match = varRegex.exec(cleanLine)) !== null) {
@@ -2800,6 +3179,7 @@ connection.onInitialize((params) => {
   if (configuredToolsPath) {
     fetchRuntimeSymbolsFromCpp(configuredToolsPath);
   }
+  setTimeout(() => buildStdlibIndex(), 10);
   return {
     capabilities: {
       textDocumentSync: { openClose: true, change: TextDocumentSyncKind.Full },
@@ -3070,6 +3450,39 @@ function findDefinition(docUri, text, line, col) {
     if (v && v.location) return v.location;
   }
 
+  // 6b. 检索已安装的 tzdpkg 包目录 (tzd_packages/<pkg>/tzdpkg.json entry & src/)
+  const pkgRoots = getPackageRoots(docUri);
+  for (const pkgRoot of pkgRoots) {
+    const normRaw = raw.replace(/\//g, path.sep);
+    const pkgDir = path.join(pkgRoot, normRaw);
+    const manifestPath = path.join(pkgDir, "tzdpkg.json");
+    if (fileExistsSafe(manifestPath)) {
+      const m = readCachedPackageManifest(manifestPath);
+      if (m && m.entry) {
+        const entryFile = path.resolve(pkgDir, String(m.entry).replace(/\//g, path.sep));
+        if (fileExistsSafe(entryFile)) {
+          try {
+            if (fs.statSync(entryFile).isFile()) return path.normalize(entryFile);
+          } catch (_) {}
+        }
+      }
+      const fallbackSrc = path.join(pkgDir, "src", normRaw + ".tzd");
+      if (fileExistsSafe(fallbackSrc)) {
+        try {
+          if (fs.statSync(fallbackSrc).isFile()) return path.normalize(fallbackSrc);
+        } catch (_) {}
+      }
+    }
+    for (const c of candidates) {
+      const fullPkgFile = path.resolve(pkgRoot, c.replace(/\//g, path.sep));
+      if (fileExistsSafe(fullPkgFile)) {
+        try {
+          if (fs.statSync(fullPkgFile).isFile()) return path.normalize(fullPkgFile);
+        } catch (_) {}
+      }
+    }
+  }
+
   return null;
 }
 
@@ -3085,5 +3498,9 @@ connection.onDefinition(async (params) => {
 });
 
 documents.listen(connection);
+connection.onNotification("tzdlang/refreshPackages", () => {
+  buildPackagesIndex(true);
+});
+
 connection.listen();
 console.log("TzdLang Language Server started");

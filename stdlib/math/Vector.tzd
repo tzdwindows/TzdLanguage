@@ -4,6 +4,7 @@
  * 支持点积、叉积、模长、单位化、欧氏距离、夹角计算与空间变换
  */
 
+module math.Vector {
 class Vector {
     var any data;
 
@@ -284,4 +285,6 @@ class Vector3D {
     fun toString() {
         return "(" + str(this.x) + ", " + str(this.y) + ", " + str(this.z) + ")";
     }
+}
+
 }

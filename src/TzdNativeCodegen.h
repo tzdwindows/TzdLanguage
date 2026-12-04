@@ -38,7 +38,9 @@ public:
     virtual std::any visitIfStmt(TzdLangParser::IfStmtContext* ctx) override;
     virtual std::any visitWhileStmt(TzdLangParser::WhileStmtContext* ctx) override;
     virtual std::any visitForStmt(TzdLangParser::ForStmtContext* ctx) override;
+    virtual std::any visitForEachStmt(TzdLangParser::ForEachStmtContext* ctx) override;
     virtual std::any visitForInit(TzdLangParser::ForInitContext* ctx) override;
+    virtual std::any visitTupleUnpackStmt(TzdLangParser::TupleUnpackStmtContext* ctx) override;
     virtual std::any visitReturnStmt(TzdLangParser::ReturnStmtContext* ctx) override;
     virtual std::any visitBreakStmt(TzdLangParser::BreakStmtContext* ctx) override;
     virtual std::any visitContinueStmt(TzdLangParser::ContinueStmtContext* ctx) override;
@@ -51,6 +53,12 @@ public:
     virtual std::any visitSwitchDefault(TzdLangParser::SwitchDefaultContext* ctx) override;
     virtual std::any visitFunctionDeclaration(TzdLangParser::FunctionDeclarationContext* ctx) override;
     virtual std::any visitClassDeclaration(TzdLangParser::ClassDeclarationContext* ctx) override;
+    virtual std::any visitEnumDeclStmt(TzdLangParser::EnumDeclStmtContext* ctx) override;
+    virtual std::any visitEnumDeclaration(TzdLangParser::EnumDeclarationContext* ctx) override;
+    virtual std::any visitAnnotationDeclStmt(TzdLangParser::AnnotationDeclStmtContext* ctx) override;
+    virtual std::any visitAnnotationDeclaration(TzdLangParser::AnnotationDeclarationContext* ctx) override;
+    virtual std::any visitNativeFunDeclStmt(TzdLangParser::NativeFunDeclStmtContext* ctx) override;
+    virtual std::any visitNativeFunctionDeclaration(TzdLangParser::NativeFunctionDeclarationContext* ctx) override;
     virtual std::any visitImportStmt(TzdLangParser::ImportStmtContext* ctx) override;
 
     // ---- Expression visitors ----
@@ -62,11 +70,14 @@ public:
     virtual std::any visitNullExpr(TzdLangParser::NullExprContext* ctx) override;
     virtual std::any visitIdExpr(TzdLangParser::IdExprContext* ctx) override;
     virtual std::any visitParenExpr(TzdLangParser::ParenExprContext* ctx) override;
+    virtual std::any visitTupleLiteralExpr(TzdLangParser::TupleLiteralExprContext* ctx) override;
     virtual std::any visitArrayLiteralExpr(TzdLangParser::ArrayLiteralExprContext* ctx) override;
+    virtual std::any visitMapLiteralExpr(TzdLangParser::MapLiteralExprContext* ctx) override;
     virtual std::any visitSuperExpr(TzdLangParser::SuperExprContext* ctx) override;
     virtual std::any visitPrintFunExpr(TzdLangParser::PrintFunExprContext* ctx) override;
     virtual std::any visitPrintFunction(TzdLangParser::PrintFunctionContext* ctx) override;
     virtual std::any visitCallExpr(TzdLangParser::CallExprContext* ctx) override;
+    virtual std::any visitGpuLaunchExpr(TzdLangParser::GpuLaunchExprContext* ctx) override;
     virtual std::any visitMemberAccessExpr(TzdLangParser::MemberAccessExprContext* ctx) override;
     virtual std::any visitIndexExpr(TzdLangParser::IndexExprContext* ctx) override;
     virtual std::any visitNewExpr(TzdLangParser::NewExprContext* ctx) override;
@@ -74,6 +85,10 @@ public:
     virtual std::any visitAdditiveExpr(TzdLangParser::AdditiveExprContext* ctx) override;
     virtual std::any visitMultiplicativeExpr(TzdLangParser::MultiplicativeExprContext* ctx) override;
     virtual std::any visitPowerExpr(TzdLangParser::PowerExprContext* ctx) override;
+    virtual std::any visitBitAndExpr(TzdLangParser::BitAndExprContext* ctx) override;
+    virtual std::any visitBitOrExpr(TzdLangParser::BitOrExprContext* ctx) override;
+    virtual std::any visitBitXorExpr(TzdLangParser::BitXorExprContext* ctx) override;
+    virtual std::any visitShiftExpr(TzdLangParser::ShiftExprContext* ctx) override;
     virtual std::any visitRelationalExpr(TzdLangParser::RelationalExprContext* ctx) override;
     virtual std::any visitEqualityExpr(TzdLangParser::EqualityExprContext* ctx) override;
     virtual std::any visitLogicalAndExpr(TzdLangParser::LogicalAndExprContext* ctx) override;
@@ -97,9 +112,13 @@ private:
 
     std::unordered_set<std::string> m_declaredClasses;
     std::unordered_set<std::string> m_declaredFuncs;
+    std::unordered_set<std::string> m_gpuFuncs;
+    std::unordered_set<std::string> m_localVars;
+    int m_tempCounter = 0;
     std::string m_currentClass;
     bool m_inClass = false;
     bool m_inMethod = false;
+    bool m_inGpuKernel = false;
     bool m_cpuOnly = false;
 };
 

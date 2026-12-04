@@ -76,13 +76,73 @@ bool TzdExeCompiler::sourceUsesTorch(const std::string& sourceCode) {
     return false;
 }
 
+bool TzdExeCompiler::sourceUsesCudaApi(const std::string& sourceCode) {
+    static const std::vector<std::string> k_cudaApiKeywords = {
+        "@JitToGpu", "<<<", "gpu.inject", "gpu.global_id", "gpu.call_cpu", "gpu.math",
+        "bigint_gpu_", "torch_to_cuda", ".cuda(", "toGpu(", "toCuda(",
+        "cudaDevice", "gpuAvailable(", "isCudaAvailable(", "tensorCuda("
+    };
+    for (const auto& kw : k_cudaApiKeywords) {
+        if (sourceCode.find(kw) != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
 bool TzdExeCompiler::sourceUsesGpu(const std::string& sourceCode) {
+    if (sourceUsesCudaApi(sourceCode)) return true;
     if (!sourceUsesTorch(sourceCode)) return false;
     for (const auto& kw : k_gpuKeywords) {
         if (sourceCode.find(kw) != std::string::npos)
             return true;
     }
     return false;
+}
+
+bool TzdExeCompiler::exportCudaRuntimeDlls(const std::string& targetExeDir, bool includeTorch) {
+    if (targetExeDir.empty()) return false;
+    std::error_code ec;
+    fs::path dstDir(targetExeDir);
+    fs::create_directories(dstDir, ec);
+
+    std::vector<fs::path> searchDirs;
+    wchar_t currentExe[MAX_PATH];
+    if (GetModuleFileNameW(NULL, currentExe, MAX_PATH)) {
+        searchDirs.push_back(fs::path(currentExe).parent_path());
+    }
+    searchDirs.push_back(fs::path("C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\bin"));
+    searchDirs.push_back(fs::path("External\\libtorch\\lib"));
+
+    static const std::vector<std::string> k_coreCudaDlls = {
+        "cudart64_12.dll",
+        "nvrtc64_120_0.dll",
+        "nvrtc-builtins64_126.dll",
+        "nvrtc-builtins64_121.dll",
+        "nvJitLink_120_0.dll"
+    };
+
+    int copied = 0;
+    for (const auto& dllName : k_coreCudaDlls) {
+        fs::path dst = dstDir / dllName;
+        for (const auto& dir : searchDirs) {
+            fs::path src = dir / dllName;
+            if (fs::exists(src, ec)) {
+                fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+                if (!ec) ++copied;
+                break;
+            }
+        }
+    }
+
+    if (includeTorch) {
+        copyTorchDependencies(targetExeDir, true);
+    }
+
+    if (copied > 0) {
+        std::cout << "\n  [CUDA 导出] 已导出并复制 " << copied << " 个 CUDA API 运行库 DLL 至输出目录: "
+                  << dstDir.string() << std::endl;
+    }
+    return copied > 0;
 }
 
 // ============================================================================
@@ -292,6 +352,7 @@ bool TzdExeCompiler::copyRuntimeDependencies(const std::string& stubExeDir,
 
 std::string TzdExeCompiler::findMsvcVcvars() {
     static const std::vector<std::string> searchPaths = {
+        "D:\\vs\\VC\\Auxiliary\\Build\\vcvars64.bat",
         "C:\\Program Files\\Microsoft Visual Studio\\18\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
         "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
         "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat",
@@ -302,6 +363,24 @@ std::string TzdExeCompiler::findMsvcVcvars() {
     };
     for (const auto& p : searchPaths) {
         if (fs::exists(p)) return p;
+    }
+    const char* pf86 = std::getenv("ProgramFiles(x86)");
+    if (pf86) {
+        fs::path vswhere = fs::path(pf86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe";
+        if (fs::exists(vswhere)) {
+            std::string cmd = "\"" + vswhere.string() + "\" -prerelease -latest -property installationPath 2>nul";
+            FILE* pipe = _popen(cmd.c_str(), "r");
+            if (pipe) {
+                char buf[512];
+                if (fgets(buf, sizeof(buf), pipe)) {
+                    std::string inst(buf);
+                    while (!inst.empty() && (inst.back() == '\r' || inst.back() == '\n')) inst.pop_back();
+                    fs::path vc = fs::path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat";
+                    if (fs::exists(vc)) { _pclose(pipe); return vc.string(); }
+                }
+                _pclose(pipe);
+            }
+        }
     }
     return "";
 }
@@ -568,6 +647,13 @@ bool TzdExeCompiler::compileCppToExe(
                     linkLibs += " /LIBPATH:\"" + (libtorchDir / "lib").string() + "\" torch.lib torch_cpu.lib torch_cuda.lib c10.lib c10_cuda.lib";
                 } else {
                     linkLibs += " /LIBPATH:\"" + (libtorchDir / "lib").string() + "\" torch.lib torch_cpu.lib c10.lib";
+                }
+            } else if (opts.forceCuda && !opts.cpuOnly) {
+                fs::path cudaInc("C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\include");
+                fs::path cudaLib("C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.6\\lib\\x64");
+                if (fs::exists(cudaInc, ec) && fs::exists(cudaLib, ec)) {
+                    extraDefs += " /DWITH_CUDA /I\"" + cudaInc.string() + "\"";
+                    linkLibs += " /LIBPATH:\"" + cudaLib.string() + "\" cudart.lib cuda.lib nvrtc.lib";
                 }
             }
 
@@ -995,8 +1081,14 @@ ExeCompileResult TzdExeCompiler::compileSource(
         cppFile << cppCode;
         cppFile.close();
 
+        ExeCompileOptions effectiveOpts = options;
+        if (!effectiveOpts.cpuOnly) {
+            if (sourceUsesCudaApi(sourceCode)) effectiveOpts.forceCuda = true;
+            if (sourceUsesTorch(sourceCode)) effectiveOpts.forceTorch = true;
+        }
+
         std::string compileErr;
-        bool ok = compileCppToExe(cppPath, targetExe, options, compileErr);
+        bool ok = compileCppToExe(cppPath, targetExe, effectiveOpts, compileErr);
 
         if (!options.keepCpp && fs::exists(cppPath)) {
             std::error_code ec;
@@ -1007,6 +1099,10 @@ ExeCompileResult TzdExeCompiler::compileSource(
             std::cout << std::endl;
             res.errorMessage = "Native machine code compilation failed: " + compileErr;
             return res;
+        }
+
+        if (!effectiveOpts.cpuOnly && (effectiveOpts.forceCuda || effectiveOpts.forceTorch)) {
+            exportCudaRuntimeDlls(outDir.string(), effectiveOpts.forceTorch);
         }
 
         printProgressBar(100, "独立原生机器码可执行文件生成完成！");

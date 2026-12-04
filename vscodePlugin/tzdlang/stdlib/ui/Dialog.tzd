@@ -2,6 +2,7 @@
  * TzdLang UI 标准库 - 原生系统对话框
  */
 
+module ui.Dialog {
 class Dialog {
     static fun alert(title, message, iconType) {
         var t = "提示";
@@ -84,4 +85,6 @@ class Dialog {
         }
         return ui_choose_color(h);
     }
+}
+
 }

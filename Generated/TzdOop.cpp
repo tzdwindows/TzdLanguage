@@ -31,16 +31,70 @@ std::string tzdGetSelectorName(TzdSelector selector) {
 std::unordered_map<std::string, TzdClassDef*> TzdOopManager::classMap;
 std::unordered_map<std::string, std::vector<TzdClassDef*>> TzdOopManager::simpleNameCache;
 
+void TzdClassDef::addMethod(const ClassMethod& method) {
+    auto& overloads = methodOverloads[method.name];
+    bool replaced = false;
+    for (auto& existing : overloads) {
+        if (existing.isVararg == method.isVararg && existing.params.size() == method.params.size()) {
+            existing = method;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        overloads.push_back(method);
+    }
+
+    auto mIt = methods.find(method.name);
+    if (mIt == methods.end() ||
+        (mIt->second.isVararg == method.isVararg && mIt->second.params.size() == method.params.size())) {
+        methods[method.name] = method;
+    }
+}
+
 // 【性能优化】：废弃基于 Map 的缓存，对 1-3 层的继承树直接迭代查表最快 (无需字符串哈希插入开销)
 ClassMethod* TzdClassDef::findMethod(const std::string& methodName) {
     TzdClassDef* cur = this;
     while (cur) {
+        auto ovIt = cur->methodOverloads.find(methodName);
+        if (ovIt != cur->methodOverloads.end() && !ovIt->second.empty()) {
+            return &ovIt->second.front();
+        }
         auto it = cur->methods.find(methodName);
         if (it != cur->methods.end()) return &it->second;
         if (cur->parentName.empty()) break;
         cur = TzdOopManager::getClass(cur->parentName);
     }
     return nullptr;
+}
+
+ClassMethod* TzdClassDef::findMethod(const std::string& methodName, size_t argCount) {
+    TzdClassDef* cur = this;
+    while (cur) {
+        auto ovIt = cur->methodOverloads.find(methodName);
+        if (ovIt != cur->methodOverloads.end() && !ovIt->second.empty()) {
+            for (auto& m : ovIt->second) {
+                if (!m.isVararg && m.params.size() == argCount) {
+                    return &m;
+                }
+            }
+            for (auto& m : ovIt->second) {
+                if (m.isVararg) {
+                    size_t minArgs = m.params.empty() ? 0 : (m.params.size() - 1);
+                    if (argCount >= minArgs) return &m;
+                }
+            }
+        }
+        auto it = cur->methods.find(methodName);
+        if (it != cur->methods.end()) {
+            if ((!it->second.isVararg && it->second.params.size() == argCount) || it->second.isVararg) {
+                return &it->second;
+            }
+        }
+        if (cur->parentName.empty()) break;
+        cur = TzdOopManager::getClass(cur->parentName);
+    }
+    return findMethod(methodName);
 }
 
 ClassField* TzdClassDef::findField(const std::string& fieldName) {
@@ -125,7 +179,24 @@ struct TzdInstancePool {
             inst->refCount.store(0, std::memory_order_relaxed);
             inst->clearCompression();
             if (def) {
-                inst->fieldValues = def->defaultFieldValues;
+                const size_t n = def->defaultFieldValues.size();
+                if (inst->fieldValues.size() != n) {
+                    inst->fieldValues.resize(n);
+                }
+                for (size_t i = 0; i < n; ++i) {
+                    const TzdValue& src = def->defaultFieldValues[i];
+                    TzdValue& dst = inst->fieldValues[i];
+                    if (src.type <= TzdValue::DOUBLE && !src.instanceVal && !src.extra && !src.ptrVal &&
+                        dst.type <= TzdValue::DOUBLE && !dst.instanceVal && !dst.extra && !dst.ptrVal) {
+                        dst.type = src.type;
+                        dst.dVal = src.dVal;
+                        dst.lVal = src.lVal;
+                        dst.ulVal = src.ulVal;
+                        dst.bVal = src.bVal;
+                    } else {
+                        dst = src;
+                    }
+                }
             } else {
                 inst->fieldValues.clear();
             }
@@ -136,12 +207,19 @@ struct TzdInstancePool {
 
     inline void put(TzdInstance* inst) {
         if (!inst) return;
-        inst->fieldValues.clear();
         inst->clearCompression();
         inst->definition = nullptr;
         if (count < POOL_CAP) {
+            for (auto& fv : inst->fieldValues) {
+                if (fv.type <= TzdValue::DOUBLE && !fv.instanceVal && !fv.extra && !fv.ptrVal) {
+                    fv.type = TzdValue::NONE;
+                } else {
+                    fv = TzdValue();
+                }
+            }
             slots[count++] = inst;
         } else {
+            inst->fieldValues.clear();
             delete inst;
         }
     }
@@ -471,6 +549,9 @@ struct TzdValue TzdInstance::getMember(TzdSelector selector, const std::string& 
         const TzdMemberSlot* slot = definition->tzdDispatch.find(selector);
         if (slot) {
             if (slot->fieldIndex >= 0) {
+                if (isCompactLayout()) {
+                    return getCompactSlotAsValue(slot->fieldIndex);
+                }
                 if (m_isCompressed) {
                     if (m_compressed) {
                         for (const auto& entry : m_compressed->fields) {
@@ -549,7 +630,7 @@ struct TzdValue TzdInstance::getMember(const std::string& name) {
 }
 
 TzdValue* TzdInstance::getMemberPtr(TzdSelector selector) {
-    if (!definition || selector == 0) return nullptr;
+    if (!definition || selector == 0 || isCompactLayout()) return nullptr;
     if (m_isCompressed) ensureDecompressed();
     const TzdMemberSlot* slot = definition->tzdDispatch.find(selector);
     if (slot) {
@@ -859,7 +940,7 @@ bool isTzdValueCompatibleWithType(const std::string& expectedType, const TzdValu
 
 void TzdInstance::setMember(TzdSelector selector, const std::string& name, const struct TzdValue& val) {
     if (!definition) throw std::runtime_error("Instance definition is null");
-    if (m_isCompressed) ensureDecompressed();
+    if (!isCompactLayout() && m_isCompressed) ensureDecompressed();
     if (selector == 0) {
         if (!name.empty()) selector = tzdInternSelector(name);
     }
@@ -877,10 +958,16 @@ void TzdInstance::setMember(TzdSelector selector, const std::string& name, const
     if (selector != 0) {
         const TzdMemberSlot* slot = definition->tzdDispatch.find(selector);
         if (slot) {
-            if (slot->fieldIndex >= 0 && slot->fieldIndex < (int)fieldValues.size()) {
-                TzdGarbageCollector::getInstance().writeBarrier(this, &fieldValues[slot->fieldIndex], fieldValues[slot->fieldIndex]);
-                fieldValues[slot->fieldIndex] = finalVal;
-                return;
+            if (slot->fieldIndex >= 0) {
+                if (isCompactLayout()) {
+                    setCompactSlotFromValue(slot->fieldIndex, finalVal);
+                    return;
+                }
+                if (slot->fieldIndex < (int)fieldValues.size()) {
+                    TzdGarbageCollector::getInstance().writeBarrier(this, &fieldValues[slot->fieldIndex], fieldValues[slot->fieldIndex]);
+                    fieldValues[slot->fieldIndex] = finalVal;
+                    return;
+                }
             }
             if (slot->staticValue) {
                 *slot->staticValue = finalVal;
@@ -955,29 +1042,38 @@ void TzdOopManager::registerClass(TzdClassDef* cls) {
         }
     }
 
-    int currentFieldIndex = 0; // 字段在数组中的物理位置
-    for (auto* parentCls : hierarchy) {
-        for (auto const& [name, field] : parentCls->fields) {
-            if (field.isStatic) continue;
+    auto makeDefaultValForField = [](const ClassField& field) -> TzdValue {
+        const std::string& t = field.type;
+        if (t == "int" || t == "i32") return TzdValue((int)0);
+        if (t == "byte" || t == "u8") return TzdValue((unsigned char)0);
+        if (t == "ptr" || t == "pointer" || t == "hwnd") return TzdValue((void*)nullptr);
+        if (t == "ulong" || t == "u64") return TzdValue(0ULL);
+        if (t == "float" || t == "double") return TzdValue(0.0);
+        if (t == "bool") return TzdValue(false);
+        if (t == "string") return TzdValue("");
+        if (t.find("[]") != std::string::npos) return TzdValue(std::vector<TzdValue>{});
+        if (t == "map") return TzdValue(std::unordered_map<std::string, TzdValue>{});
+        return TzdValue();
+    };
 
-            // 记录索引
-            cls->fieldIndices.push_back({ name, currentFieldIndex++ });
-
-            // 推入默认值
-            const std::string& t = field.type;
-            TzdValue defVal;
-            if (t == "int" || t == "i32") defVal = TzdValue((int)0);
-            else if (t == "byte" || t == "u8") defVal = TzdValue((unsigned char)0);
-            else if (t == "ptr" || t == "pointer" || t == "hwnd") defVal = TzdValue((void*)nullptr);
-            else if (t == "ulong" || t == "u64") defVal = TzdValue(0ULL);
-            else if (t == "float" || t == "double") defVal = TzdValue(0.0);
-            else if (t == "bool") defVal = TzdValue(false);
-            else if (t == "string") defVal = TzdValue("");
-            else if (t.find("[]") != std::string::npos) defVal = TzdValue(std::vector<TzdValue>{});
-            else if (t == "map") defVal = TzdValue(std::unordered_map<std::string, TzdValue>{});
-            else defVal = TzdValue();
-
-            cls->defaultFieldValues.push_back(defVal);
+    if (!cls->fieldIndices.empty()) {
+        std::sort(cls->fieldIndices.begin(), cls->fieldIndices.end(),
+                  [](const auto& a, const auto& b) { return a.second < b.second; });
+        cls->defaultFieldValues.clear();
+        cls->defaultFieldValues.reserve(cls->fieldIndices.size());
+        for (const auto& [fname, fidx] : cls->fieldIndices) {
+            (void)fidx;
+            ClassField* fld = cls->findField(fname);
+            cls->defaultFieldValues.push_back(fld ? makeDefaultValForField(*fld) : TzdValue());
+        }
+    } else {
+        int currentFieldIndex = 0; // 字段在数组中的物理位置
+        for (auto* parentCls : hierarchy) {
+            for (auto const& [name, field] : parentCls->fields) {
+                if (field.isStatic) continue;
+                cls->fieldIndices.push_back({ name, currentFieldIndex++ });
+                cls->defaultFieldValues.push_back(makeDefaultValForField(field));
+            }
         }
     }
 
@@ -1030,7 +1126,13 @@ void TzdOopManager::registerClass(TzdClassDef* cls) {
     for (auto* parentCls : hierarchy) {
         for (auto& [sName, sVal] : parentCls->staticValues) {
             TzdSelector sel = tzdInternSelector(sName);
-            cls->tzdDispatch.add(sel).staticValue = &sVal;
+            TzdMemberSlot& slot = cls->tzdDispatch.add(sel);
+            slot.staticValue = &sVal;
+            if (ClassField* f = parentCls->findField(sName)) {
+                slot.isPrivate = f->isPrivate;
+                slot.isProtected = f->isProtected;
+                slot.declaringCls = (f->declaringClass.empty() || f->declaringClass == parentCls->fullName) ? parentCls : getClass(f->declaringClass);
+            }
         }
     }
 
@@ -1039,21 +1141,38 @@ void TzdOopManager::registerClass(TzdClassDef* cls) {
         for (auto& [mName, m] : parentCls->methods) {
             TzdSelector sel = tzdInternSelector(mName);
             ClassMethod* targetMethod = cls->methods.count(mName) ? &cls->methods[mName] : &m;
-            cls->tzdDispatch.add(sel).method = targetMethod;
+            TzdMemberSlot& slot = cls->tzdDispatch.add(sel);
+            slot.method = targetMethod;
+            slot.isPrivate = targetMethod->isPrivate;
+            slot.isProtected = targetMethod->isProtected;
+            const TzdClassDef* ownerCls = (targetMethod == &m) ? parentCls : cls;
+            slot.declaringCls = (targetMethod->declaringClass.empty() || targetMethod->declaringClass == ownerCls->fullName) ? ownerCls : getClass(targetMethod->declaringClass);
         }
     }
 
     // 3. 实例字段索引全量展平
     for (const auto& [fname, fidx] : cls->fieldIndices) {
         TzdSelector sel = tzdInternSelector(fname);
-        cls->tzdDispatch.add(sel).fieldIndex = fidx;
+        TzdMemberSlot& slot = cls->tzdDispatch.add(sel);
+        slot.fieldIndex = fidx;
+        if (ClassField* f = cls->findField(fname)) {
+            slot.isPrivate = f->isPrivate;
+            slot.isProtected = f->isProtected;
+            slot.declaringCls = (f->declaringClass.empty() || f->declaringClass == cls->fullName) ? cls : getClass(f->declaringClass);
+        }
     }
     cls->rebuildFieldIndexMap();
 
     // 4. 当前类静态变量最终绑定
     for (auto& [sName, sVal] : cls->staticValues) {
         TzdSelector sel = tzdInternSelector(sName);
-        cls->tzdDispatch.add(sel).staticValue = &sVal;
+        TzdMemberSlot& slot = cls->tzdDispatch.add(sel);
+        slot.staticValue = &sVal;
+        if (ClassField* f = cls->findField(sName)) {
+            slot.isPrivate = f->isPrivate;
+            slot.isProtected = f->isProtected;
+            slot.declaringCls = (f->declaringClass.empty() || f->declaringClass == cls->fullName) ? cls : getClass(f->declaringClass);
+        }
     }
 
     // 注册到系统全局变量
@@ -1164,8 +1283,21 @@ ClassMethod* TzdClassDef::getMethodByIndex(int index) const {
 
 void TzdClassDef::rebuildFieldIndexMap() {
     fieldNameToIndex.clear();
+    compactSlotKinds.assign(fieldIndices.size(), (uint8_t)CompactSlotKind::VAL_PTR);
     for (const auto& [fname, fidx] : fieldIndices) {
         fieldNameToIndex[fname] = fidx;
+        if (fidx >= 0 && fidx < (int)compactSlotKinds.size()) {
+            ClassField* fld = findField(fname);
+            if (fld) {
+                if (fld->type == "float" || fld->type == "double")
+                    compactSlotKinds[fidx] = (uint8_t)CompactSlotKind::DOUBLE;
+                else if (fld->type == "int" || fld->type == "long" || fld->type == "i64" ||
+                         fld->type == "i32" || fld->type == "short" || fld->type == "byte")
+                    compactSlotKinds[fidx] = (uint8_t)CompactSlotKind::INT64;
+                else if (fld->type == "bool" || fld->type == "boolean")
+                    compactSlotKinds[fidx] = (uint8_t)CompactSlotKind::BOOL;
+            }
+        }
     }
 }
 
@@ -1179,13 +1311,96 @@ int TzdClassDef::getFieldIndex(const std::string& fieldName) const {
 // TzdInstance flat field access implementation
 // ============================================================================
 
+TzdValue TzdInstance::getCompactSlotAsValue(int index) const {
+    if (!definition || index < 0 || index >= (int)definition->fieldIndices.size())
+        return TzdValue();
+    if (isCompactNumeric()) {
+        return TzdValue(compactDoubles()[index]);
+    }
+    uint8_t kind = (index < (int)definition->compactSlotKinds.size())
+                       ? definition->compactSlotKinds[index]
+                       : (uint8_t)TzdClassDef::CompactSlotKind::VAL_PTR;
+    uint64_t raw = compactSlots()[index];
+    if (kind == (uint8_t)TzdClassDef::CompactSlotKind::DOUBLE) {
+        double d = 0.0;
+        std::memcpy(&d, &raw, sizeof(double));
+        return TzdValue(d);
+    }
+    if (kind == (uint8_t)TzdClassDef::CompactSlotKind::INT64) {
+        return TzdValue((long long)(int64_t)raw);
+    }
+    if (kind == (uint8_t)TzdClassDef::CompactSlotKind::BOOL) {
+        return TzdValue(raw != 0);
+    }
+    TzdValue* vp = reinterpret_cast<TzdValue*>(static_cast<uintptr_t>(raw));
+    return vp ? *vp : TzdValue();
+}
+
+void TzdInstance::setCompactSlotFromValue(int index, const TzdValue& val) {
+    if (!definition || index < 0 || index >= (int)definition->fieldIndices.size())
+        return;
+    if (isCompactNumeric()) {
+        double d = (val.type == TzdValue::DOUBLE || val.type == TzdValue::FLOAT) ? val.dVal
+                 : (val.type == TzdValue::ULONG || val.type == TzdValue::UINT) ? (double)val.ulVal
+                 : (val.type == TzdValue::BOOL) ? (val.bVal ? 1.0 : 0.0)
+                 : (double)val.lVal;
+        compactDoubles()[index] = d;
+        return;
+    }
+    uint8_t kind = (index < (int)definition->compactSlotKinds.size())
+                       ? definition->compactSlotKinds[index]
+                       : (uint8_t)TzdClassDef::CompactSlotKind::VAL_PTR;
+    if (kind == (uint8_t)TzdClassDef::CompactSlotKind::DOUBLE) {
+        double d = (val.type == TzdValue::DOUBLE || val.type == TzdValue::FLOAT) ? val.dVal
+                 : (val.type == TzdValue::ULONG || val.type == TzdValue::UINT) ? (double)val.ulVal
+                 : (val.type == TzdValue::BOOL) ? (val.bVal ? 1.0 : 0.0)
+                 : (double)val.lVal;
+        uint64_t raw = 0;
+        std::memcpy(&raw, &d, sizeof(double));
+        compactSlots()[index] = raw;
+        return;
+    }
+    if (kind == (uint8_t)TzdClassDef::CompactSlotKind::INT64) {
+        int64_t iv = (val.type == TzdValue::INT || val.type == TzdValue::LONG) ? (int64_t)val.lVal
+                   : (val.type == TzdValue::DOUBLE || val.type == TzdValue::FLOAT) ? (int64_t)val.dVal
+                   : (val.type == TzdValue::BOOL) ? (val.bVal ? 1 : 0)
+                   : (int64_t)val.ulVal;
+        compactSlots()[index] = (uint64_t)iv;
+        return;
+    }
+    if (kind == (uint8_t)TzdClassDef::CompactSlotKind::BOOL) {
+        bool bv = (val.type == TzdValue::BOOL) ? val.bVal
+                : (val.type == TzdValue::DOUBLE || val.type == TzdValue::FLOAT) ? (val.dVal != 0.0)
+                : (val.lVal != 0);
+        compactSlots()[index] = bv ? 1ULL : 0ULL;
+        return;
+    }
+    TzdValue* vp = reinterpret_cast<TzdValue*>(static_cast<uintptr_t>(compactSlots()[index]));
+    if (vp) {
+        *vp = val;
+    } else {
+        vp = new TzdValue(val);
+        compactSlots()[index] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vp));
+    }
+}
+
 TzdValue* TzdInstance::getMemberPtrByIndex(int index) {
+    if (isCompactLayout()) {
+        if (isCompactMixed() && definition && index >= 0 && index < (int)definition->compactSlotKinds.size() &&
+            definition->compactSlotKinds[index] == (uint8_t)TzdClassDef::CompactSlotKind::VAL_PTR) {
+            return reinterpret_cast<TzdValue*>(static_cast<uintptr_t>(compactSlots()[index]));
+        }
+        return nullptr;
+    }
     if (m_isCompressed) ensureDecompressed();
     if (index >= 0 && index < (int)fieldValues.size()) return &fieldValues[index];
     return nullptr;
 }
 
 TzdValue TzdInstance::getMemberByIndex(int index) {
+    if (isCompactLayout()) {
+        return getCompactSlotAsValue(index);
+    }
     if (m_isCompressed) {
         if (m_compressed) {
             for (const auto& entry : m_compressed->fields) {
@@ -1205,7 +1420,34 @@ TzdValue TzdInstance::getMemberByIndex(int index) {
     return TzdValue();
 }
 
+bool TzdClassDef::isSubclassOf(const std::string& baseName) const {
+    const TzdClassDef* cur = this;
+    int depth = 0;
+    while (cur && depth++ < 64) {
+        if (cur->fullName == baseName || cur->name == baseName || cur->simpleName == baseName)
+            return true;
+        if (cur->parentName.empty())
+            break;
+        cur = TzdOopManager::getClass(cur->parentName);
+    }
+    return false;
+}
+
+bool TzdClassDef::canAccessMember(bool isPrivate, bool isProtected, const TzdClassDef* declCls, const TzdClassDef* callerCls) {
+    if (!isPrivate && !isProtected)
+        return true;
+    if (!callerCls || !declCls)
+        return false;
+    if (isPrivate)
+        return callerCls == declCls || callerCls->fullName == declCls->fullName;
+    return callerCls == declCls || callerCls->fullName == declCls->fullName || callerCls->isSubclassOf(declCls->fullName);
+}
+
 void TzdInstance::setMemberByIndex(int index, const TzdValue& val) {
+    if (isCompactLayout()) {
+        setCompactSlotFromValue(index, val);
+        return;
+    }
     if (m_isCompressed) ensureDecompressed();
     if (index >= 0 && index < (int)fieldValues.size() && definition) {
         TzdValue finalVal = val;

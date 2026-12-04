@@ -3,6 +3,7 @@ import "ui/Control.tzd";
 /**
  * TzdLang UI 标准库 - 原生桌面窗口与控件布局
  */
+module ui.Window {
 class Window {
     var ptr handle;
     var string title;
@@ -212,4 +213,6 @@ class Window {
     fun run() {
         ui_run_loop(this.handle);
     }
+}
+
 }

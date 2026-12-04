@@ -2,6 +2,7 @@
  * TzdLang 文件系统标准库 - File 文件操作
  */
 
+module fs.File {
 class File {
     static fun readAllText(path) {
         return readFile(path);
@@ -42,4 +43,6 @@ class File {
     static fun size(path) {
         return fileSize(path);
     }
+}
+
 }

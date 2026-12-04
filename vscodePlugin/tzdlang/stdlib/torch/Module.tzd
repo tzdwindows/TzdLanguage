@@ -4,6 +4,7 @@
 
 import "torch/Init.tzd";
 
+module torch.Module {
 class Module {
     var int _training;
     var map _params;
@@ -162,4 +163,6 @@ class Module {
             subMod.loadStateDict(subDict);
         }
     }
+}
+
 }

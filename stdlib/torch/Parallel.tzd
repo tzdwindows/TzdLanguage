@@ -5,6 +5,7 @@
 import "torch/Module.tzd";
 import "torch/Init.tzd";
 
+module torch.Parallel {
 class ColumnParallelLinear extends Module {
     var int in_features;
     var int out_features_per_partition;
@@ -110,4 +111,6 @@ class ShardedDataParallel extends Module {
     fun forward(x) {
         return this.module.forward(x);
     }
+}
+
 }

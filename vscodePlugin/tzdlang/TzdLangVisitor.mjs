@@ -1,4 +1,4 @@
-// Generated from Grammar/TzdLang.g4 by ANTLR 4.13.1
+﻿// Generated from Grammar/TzdLang.g4 by ANTLR 4.13.1
 // jshint ignore: start
 import antlr4 from 'antlr4';
 
@@ -26,6 +26,12 @@ export default class TzdLangVisitor extends antlr4.tree.ParseTreeVisitor {
 
 	// Visit a parse tree produced by TzdLangParser#ClassDeclStmt.
 	visitClassDeclStmt(ctx) {
+	  return this.visitChildren(ctx);
+	}
+
+
+	// Visit a parse tree produced by TzdLangParser#ModuleDeclStmt.
+	visitModuleDeclStmt(ctx) {
 	  return this.visitChildren(ctx);
 	}
 
@@ -290,6 +296,12 @@ export default class TzdLangVisitor extends antlr4.tree.ParseTreeVisitor {
 
 	// Visit a parse tree produced by TzdLangParser#forEachInit.
 	visitForEachInit(ctx) {
+	  return this.visitChildren(ctx);
+	}
+
+
+	// Visit a parse tree produced by TzdLangParser#moduleDeclaration.
+	visitModuleDeclaration(ctx) {
 	  return this.visitChildren(ctx);
 	}
 

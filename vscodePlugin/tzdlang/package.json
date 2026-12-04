@@ -2,7 +2,7 @@
     "name": "tzdlang",
     "displayName": "TzdLang",
     "description": "现代化、高性能面向对象编程语言 TzdLang 官方插件，支持语法高亮、LSP代码补全、DAP可视化交互断点调试",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "publisher": "tzdwindows7",
     "repository": {
         "type": "git",
@@ -25,6 +25,13 @@
         "onCommand:tzdlang.showJitStatus",
         "onCommand:tzdlang.listJitFunctions",
         "onCommand:tzdlang.dumpJitIR",
+        "onCommand:tzdlang.tzdpkgInit",
+        "onCommand:tzdlang.tzdpkgAddNative",
+        "onCommand:tzdlang.tzdpkgPack",
+        "onCommand:tzdlang.tzdpkgInstall",
+        "onCommand:tzdlang.tzdpkgCache",
+        "onCommand:tzdlang.tzdpkgManage",
+        "onCommand:tzdlang.cacheStdlib",
         "onCommand:tzdlang.helloWorld"
     ],
     "main": "./extension.js",
@@ -282,6 +289,34 @@
                 "title": "TzdLang: 导出函数 LLVM IR (:jit ir)"
             },
             {
+                "command": "tzdlang.tzdpkgInit",
+                "title": "tzdpkg: 快速新建包模板 (Pure / Native DLL)"
+            },
+            {
+                "command": "tzdlang.tzdpkgAddNative",
+                "title": "tzdpkg: 添加原生 DLL/SO/DYLIB 依赖"
+            },
+            {
+                "command": "tzdlang.tzdpkgPack",
+                "title": "tzdpkg: 打包构建为 .tzdpkg"
+            },
+            {
+                "command": "tzdlang.tzdpkgInstall",
+                "title": "tzdpkg: 安装包并自动预热缓存"
+            },
+            {
+                "command": "tzdlang.tzdpkgCache",
+                "title": "tzdpkg: 预热已安装包 JIT 缓存"
+            },
+            {
+                "command": "tzdlang.tzdpkgManage",
+                "title": "tzdpkg: 包管理面板 (查看 / 预热 / 卸载)"
+            },
+            {
+                "command": "tzdlang.cacheStdlib",
+                "title": "TzdLang: 一键缓存全部标准库 (cache-stdlib)"
+            },
+            {
                 "command": "tzdlang.helloWorld",
                 "title": "Hello World"
             }
@@ -302,6 +337,28 @@
                     "command": "tzdlang.runCurrentFileInTerminal",
                     "group": "navigation@3",
                     "when": "editorLangId == tzdlang"
+                }
+            ],
+            "explorer/context": [
+                {
+                    "command": "tzdlang.tzdpkgInit",
+                    "group": "7_tzdpkg@1",
+                    "when": "explorerResourceIsFolder"
+                },
+                {
+                    "command": "tzdlang.tzdpkgAddNative",
+                    "group": "7_tzdpkg@2",
+                    "when": "explorerResourceIsFolder || resourceFilename == tzdpkg.json"
+                },
+                {
+                    "command": "tzdlang.tzdpkgPack",
+                    "group": "7_tzdpkg@3",
+                    "when": "explorerResourceIsFolder || resourceFilename == tzdpkg.json"
+                },
+                {
+                    "command": "tzdlang.tzdpkgInstall",
+                    "group": "7_tzdpkg@4",
+                    "when": "explorerResourceIsFolder || resourceExtname == .tzdpkg || resourceFilename == tzdpkg.json"
                 }
             ]
         },

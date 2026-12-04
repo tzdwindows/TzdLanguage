@@ -2,6 +2,7 @@
 // FFT.tzd - Signal Processing & Frequency Domain Operations (Category 1)
 // ============================================================================
 
+module torch.FFT {
 fun fft(input, n, dim) {
     return torch_fft_fft(input, n, dim);
 }
@@ -72,4 +73,6 @@ fun spectrogram(input, n_fft, hop_length, win_length) {
 
 fun haarWavelet1d(input) {
     return torch_wavelet_haar_1d(input);
+}
+
 }

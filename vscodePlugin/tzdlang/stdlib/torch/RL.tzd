@@ -2,6 +2,7 @@
 // RL.tzd - Reinforcement Learning Distributions & Losses (Category 11)
 // ============================================================================
 
+module torch.RL {
 fun multinomial(probs, num_samples, replacement) {
     var rep = false;
     if (replacement != null) { rep = replacement; }
@@ -76,4 +77,6 @@ fun ppoClipLoss(new_log_probs, old_log_probs, advantages, clip_eps) {
     var surr2 = torch_mul(clamped_ratio, advantages);
     var loss = torch_mul(torch_minimum(surr1, surr2), -1.0);
     return torch_mean(loss);
+}
+
 }

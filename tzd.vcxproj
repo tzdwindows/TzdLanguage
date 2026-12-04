@@ -189,6 +189,8 @@ exit /B 0</Command>
     <ClCompile Include="src\SymbolDemangler.cpp" />
     <ClCompile Include="src\TzdCommandSystem.cpp" />
     <ClCompile Include="src\TzdExeCompiler.cpp" />
+    <ClCompile Include="src\TzdJitCache.cpp" />
+    <ClCompile Include="src\TzdProgressBar.cpp" />
     <ClCompile Include="src\TzdNativeCodegen.cpp" />
     <ClCompile Include="src\TzdFuncScanner.cpp" />
     <ClCompile Include="src\TzdMemoryAsm.cpp" />
@@ -264,6 +266,8 @@ exit /B 0</Command>
     <ClInclude Include="src\SymbolDemangler.h" />
     <ClInclude Include="src\TzdCommandSystem.h" />
     <ClInclude Include="src\TzdExeCompiler.h" />
+    <ClInclude Include="src\TzdJitCache.h" />
+    <ClInclude Include="src\TzdProgressBar.h" />
     <ClInclude Include="src\TzdNativeCodegen.h" />
     <ClInclude Include="src\TzdNativeRuntime.hpp" />
     <ClInclude Include="src\TzdFuncScanner.h" />

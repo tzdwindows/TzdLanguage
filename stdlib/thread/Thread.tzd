@@ -3,6 +3,7 @@
  * 支持线程生命周期管理、状态追踪、堆栈追踪、事件审计日志、直接邮箱通信与调试
  */
 
+module thread.Thread {
 class Thread {
     var any id;
     var any name;
@@ -274,4 +275,5 @@ class Thread {
     static fun detectDeadlocks() {
         return sys_thread_detect_deadlock();
     }
+}
 }

@@ -7,6 +7,7 @@
 
 #include <string>
 #include <vector>
+#include <deque>
 #include <functional>
 
 #ifdef _WIN32
@@ -69,8 +70,11 @@ private:
 
     // Multi-line tracking
     int m_braceCount;
+    int m_parenCount = 0;
+    int m_bracketCount = 0;
     bool m_inString;
     bool m_inBlockComment;
+    std::deque<std::string> m_pasteQueue;
 
     // Clipboard
     std::string clipboardPaste();
@@ -79,6 +83,11 @@ private:
     // Syntax highlighting
     std::string highlightLine(const std::string& line);
     void renderLine(const std::string& prompt, const std::string& line, size_t cursor);
+    void renderBlock(const std::string& prompt, const std::string& continuePrompt,
+                     const std::vector<std::string>& lines, size_t cursorRow, size_t cursorCol,
+                     int& prevRenderedLines, int& prevCursorRow);
+    static bool isBlockComplete(const std::vector<std::string>& lines);
+    static size_t utf8DisplayWidth(const std::string& s, size_t byteLimit);
 
     // Key handling
     bool handleKey(int ch, bool isControl, const std::string& prompt);
@@ -86,7 +95,7 @@ private:
     // Tokenizer for highlighting
     enum class TokenType {
         Keyword, Type, String, Number, Operator,
-        Comment, Function, Identifier, Whitespace, Unknown
+        Comment, Function, Annotation, Identifier, Whitespace, Unknown
     };
 
     struct Token {

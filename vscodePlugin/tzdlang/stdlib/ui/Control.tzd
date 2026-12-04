@@ -2,6 +2,7 @@
  * TzdLang UI 标准库 - 原生控件系统 (Button, Label, TextBox, CheckBox, RadioButton, GroupBox, ProgressBar, Slider, ComboBox, ListBox)
  */
 
+module ui.Control {
 class Control {
     var ptr handle;
 
@@ -90,6 +91,20 @@ class Control {
 
     fun setAccent(isAccent) {
         return this.setPrimary(isAccent);
+    }
+
+    fun setAnimState(hoverAlpha, isPressed) {
+        if (this.handle != null) {
+            ui_set_button_anim(this.handle, hoverAlpha, isPressed);
+        }
+        return this;
+    }
+
+    fun sendMessage(msg, wParam, lParam) {
+        if (this.handle != null) {
+            return ui_send_message(this.handle, msg, wParam, lParam);
+        }
+        return 0;
     }
 }
 
@@ -467,4 +482,6 @@ class ImageView extends Control {
         }
         return this;
     }
+}
+
 }

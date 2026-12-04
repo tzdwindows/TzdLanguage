@@ -2,6 +2,7 @@
  * TzdLang 集合标准库 - Set 互斥集合
  */
 
+module collections.Set {
 class Set {
     var ptr data;
     var int count;
@@ -97,4 +98,6 @@ class Set {
         }
         return res;
     }
+}
+
 }

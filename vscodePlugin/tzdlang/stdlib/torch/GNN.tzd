@@ -5,6 +5,7 @@
 import "torch/Module.tzd";
 import "torch/Init.tzd";
 
+module torch.GNN {
 class MessagePassing extends Module {
     var string aggr;
 
@@ -116,4 +117,6 @@ class GraphSAGE extends Module {
         var h_neigh = torch_linear(neigh_aggr, this._params["weight_neigh"], null);
         return torch_relu(torch_add(h_self, h_neigh));
     }
+}
+
 }

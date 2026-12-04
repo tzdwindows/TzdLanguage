@@ -33,6 +33,8 @@
 #include <ATen/ops/_sparse_mm.h>
 #include <ATen/ops/_sparse_sparse_matmul.h>
 #include <ATen/ops/affine_grid_generator.h>
+#include <ATen/ops/_fused_adam.h>
+#include <ATen/ops/_fused_adamw.h>
 #include <ATen/ops/grid_sampler.h>
 #include <ATen/autocast_mode.h>
 #include <ATen/CPUGeneratorImpl.h>
@@ -216,22 +218,90 @@ struct TzdOptimizer {
     int step_count = 0;
     // SGD state
     std::vector<at::Tensor> momentum_buffers;
+    at::Tensor fused_step_dev;
 
     void step() {
         step_count++;
         at::NoGradGuard no_grad; // Disable gradient tracking during optimizer step
+        if ((type == ADAM || type == ADAMW) && !params.empty()) {
+            bool canFusedCuda = true;
+            c10::Device dev(at::kCPU);
+            bool hasDev = false;
+            for (size_t i = 0; i < params.size(); i++) {
+                const auto& p = params[i];
+                if (!p.requires_grad() || !p.grad().defined()) continue;
+                if (!p.is_cuda() || !p.grad().is_cuda() || p.scalar_type() != at::kFloat || p.grad().scalar_type() != at::kFloat) {
+                    canFusedCuda = false;
+                    break;
+                }
+                if (!hasDev) { dev = p.device(); hasDev = true; }
+                else if (p.device() != dev) { canFusedCuda = false; break; }
+            }
+            if (canFusedCuda && hasDev) {
+                if (!fused_step_dev.defined() || fused_step_dev.device() != dev) {
+                    fused_step_dev = at::zeros({}, at::TensorOptions().dtype(at::kFloat).device(dev));
+                }
+                fused_step_dev.fill_((float)step_count);
+                if (m_state.size() < params.size()) {
+                    size_t oldSz = m_state.size();
+                    m_state.resize(params.size());
+                    v_state.resize(params.size());
+                    for (size_t i = oldSz; i < params.size(); i++) {
+                        m_state[i] = at::zeros_like(params[i]);
+                        v_state[i] = at::zeros_like(params[i]);
+                    }
+                }
+                std::vector<at::Tensor> p_list, g_list, m_list, v_list, s_list;
+                p_list.reserve(params.size());
+                g_list.reserve(params.size());
+                m_list.reserve(params.size());
+                v_list.reserve(params.size());
+                s_list.reserve(params.size());
+                for (size_t i = 0; i < params.size(); i++) {
+                    if (!params[i].requires_grad() || !params[i].grad().defined()) continue;
+                    p_list.push_back(params[i]);
+                    g_list.push_back(params[i].grad());
+                    m_list.push_back(m_state[i]);
+                    v_list.push_back(v_state[i]);
+                    s_list.push_back(fused_step_dev);
+                }
+                if (!p_list.empty()) {
+                    if (type == ADAMW) {
+                        at::_fused_adamw_(p_list, g_list, m_list, v_list, {}, s_list,
+                                          lr, beta1, beta2, weight_decay, eps, false, false);
+                    } else {
+                        at::_fused_adam_(p_list, g_list, m_list, v_list, {}, s_list,
+                                         lr, beta1, beta2, weight_decay, eps, false, false);
+                    }
+                }
+                return;
+            }
+        }
+        const double bc1 = 1.0 - std::pow(beta1, step_count);
+        const double bc2 = 1.0 - std::pow(beta2, step_count);
+        const double step_size = lr / bc1;
+        const double sqrt_bc2 = std::sqrt(bc2);
         for (size_t i = 0; i < params.size(); i++) {
             auto& param = params[i];
             if (!param.requires_grad() || !param.grad().defined()) continue;
-            auto grad = param.grad();
-            if (weight_decay != 0.0) grad = grad + weight_decay * param;
+            at::Tensor grad = param.grad();
+            if (weight_decay != 0.0) {
+                if (type == ADAMW) {
+                    param.mul_(1.0 - lr * weight_decay);
+                } else {
+                    grad = grad.add(param, weight_decay);
+                }
+            }
             switch (type) {
             case SGD: {
                 if (momentum != 0.0) {
                     if ((int)momentum_buffers.size() <= (int)i) momentum_buffers.resize(i + 1);
-                    if (!momentum_buffers[i].defined()) momentum_buffers[i] = at::zeros_like(grad);
-                    momentum_buffers[i] = momentum * momentum_buffers[i] + grad;
-                    param.add_(momentum_buffers[i], -lr * 1.0);
+                    if (!momentum_buffers[i].defined()) {
+                        momentum_buffers[i] = grad.clone();
+                    } else {
+                        momentum_buffers[i].mul_(momentum).add_(grad);
+                    }
+                    param.add_(momentum_buffers[i], -lr);
                 } else {
                     param.add_(grad, -lr);
                 }
@@ -246,23 +316,17 @@ struct TzdOptimizer {
                     m_state[i] = at::zeros_like(grad);
                     v_state[i] = at::zeros_like(grad);
                 }
-                m_state[i] = beta1 * m_state[i] + (1.0 - beta1) * grad;
-                v_state[i] = beta2 * v_state[i] + (1.0 - beta2) * grad * grad;
-                double m_hat = 0.0, v_hat = 0.0;
-                double bc1 = 1.0 - std::pow(beta1, step_count);
-                double bc2 = 1.0 - std::pow(beta2, step_count);
+                m_state[i].mul_(beta1).add_(grad, 1.0 - beta1);
                 if (type == ADAMAX) {
-                    v_state[i] = at::max(v_state[i], (1.0 - beta2) * grad.abs());
-                    param.add_(m_state[i] / (v_state[i] + eps), -lr / bc1);
+                    v_state[i].mul_(beta2);
+                    at::max_out(v_state[i], v_state[i], grad.abs());
+                    at::Tensor denom = v_state[i].add(eps);
+                    param.addcdiv_(m_state[i], denom, -step_size);
                 } else {
-                    at::Tensor m_hat_t = m_state[i] / bc1;
-                    at::Tensor v_hat_t = v_state[i] / bc2;
-                    if (type == ADAMW) {
-                        param.add_(grad * weight_decay, -lr);
-                        param.add_(m_hat_t / (at::sqrt(v_hat_t) + eps), -lr);
-                    } else {
-                        param.add_(m_hat_t / (at::sqrt(v_hat_t) + eps), -lr);
-                    }
+                    v_state[i].mul_(beta2).addcmul_(grad, grad, 1.0 - beta2);
+                    at::Tensor denom = v_state[i].sqrt();
+                    denom.div_(sqrt_bc2).add_(eps);
+                    param.addcdiv_(m_state[i], denom, -step_size);
                 }
                 break;
             }
@@ -271,8 +335,10 @@ struct TzdOptimizer {
                     v_state.resize(i + 1);
                     v_state[i] = at::zeros_like(grad);
                 }
-                v_state[i] = alpha * v_state[i] + (1.0 - alpha) * grad * grad;
-                param.add_(grad / (at::sqrt(v_state[i]) + eps), -lr);
+                v_state[i].mul_(alpha).addcmul_(grad, grad, 1.0 - alpha);
+                at::Tensor denom = v_state[i].sqrt();
+                denom.add_(eps);
+                param.addcdiv_(grad, denom, -lr);
                 break;
             }
             case ADAGRAD: {
@@ -280,8 +346,10 @@ struct TzdOptimizer {
                     v_state.resize(i + 1);
                     v_state[i] = at::zeros_like(grad);
                 }
-                v_state[i] = v_state[i] + grad * grad;
-                param.add_(grad / (at::sqrt(v_state[i]) + eps), -lr);
+                v_state[i].addcmul_(grad, grad, 1.0);
+                at::Tensor denom = v_state[i].sqrt();
+                denom.add_(eps);
+                param.addcdiv_(grad, denom, -lr);
                 break;
             }
             }

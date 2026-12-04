@@ -6,5 +6,6 @@ fun cpu_only_helper(x) {
 @JitToGpu
 fun bad_gpu_kernel(gpu, a: f32[]) -> f32 {
     var i = gpu.global_id();
+    gpu.call_cpu(cpu_only_helper, a[i]);
     return cpu_only_helper(a[i]);
 }

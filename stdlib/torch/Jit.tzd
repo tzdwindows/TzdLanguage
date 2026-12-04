@@ -4,6 +4,7 @@
 
 import "torch/Module.tzd";
 
+module torch.Jit {
 var _CUSTOM_OPS = jsonParse("{}");
 
 fun registerCustomOp(op_name, custom_func) {
@@ -61,4 +62,6 @@ fun saveScript(model, path) {
 
 fun loadScript(path) {
     return torch_load(path);
+}
+
 }

@@ -2,6 +2,7 @@
  * TzdLang UI 标准库 - 原生控件系统 (Button, Label, TextBox, CheckBox, RadioButton, GroupBox, ProgressBar, Slider, ComboBox, ListBox)
  */
 
+module ui.Control {
 class Control {
     var ptr handle;
 
@@ -481,4 +482,6 @@ class ImageView extends Control {
         }
         return this;
     }
+}
+
 }

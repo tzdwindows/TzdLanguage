@@ -3,6 +3,7 @@
 // ============================================================================
 
 // Initialize tensor with normal distribution
+module torch.Init {
 fun initNormal(tensor, mean, std) {
     var m = 0.0;
     var s = 0.02;
@@ -81,4 +82,6 @@ fun torch_max(tensor, dim) {
         return torch_max_t(tensor, dim);
     }
     return torch_max_t(tensor);
+}
+
 }

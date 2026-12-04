@@ -40,6 +40,7 @@
   - **官方 Java 语言绑定**：提供基于 JNI 的 `com.tzd.TzdLanguage` 与面向对象的 `com.tzd.TzdContext`，无缝嵌入 Java 应用。
   - **多线程纳管与死锁检测**：全方位线程生命周期状态追踪、堆栈 Dump 及死锁自动探测 API。
 - 📦 **自动规整的发布产物结构 (`dist/`)**：构建流水线自动打包归类至 `dist/`，清晰分离 `bin/`、`include/`、`lib/`、`licenses/` 与 `libs/`，拒绝文件混杂。
+- 📦 **`tzdpkg` 包管理器与跨平台 Native FFI 体系**：提供 `.tzdpkg` 包管理（`init`、`add-native` 多 DLL 依赖、`pack`、`install`、`cache`）、模块化跨平台 `native fun`（`dll_win`/`dll_linux`/`dll_macos`）、`Load_TzdNative` 初始化钩子、类方法按参数个数重载、`cache-stdlib` 一键预热与 HMAC-SHA256 + DPAPI 签名 `.tzdjit`（支持跳过 ANTLR4 解析）缓存（详见 [Wiki](wiki/Package-Manager-and-Native-FFI-zh.md)）。
 - 📦 **双构建体系支持**：原生 Visual Studio 工程（`.sln` / `.vcxproj`）与独立的跨平台 `CMakeLists.txt`。
 
 ---

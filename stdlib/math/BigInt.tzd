@@ -3,6 +3,7 @@
  * 支持面向对象大数运算、高精度模幂、数论算法、二进制位运算与操作符重载互通
  */
 
+module math.BigInt {
 class BigInt {
     var BigInt val;
 
@@ -167,4 +168,6 @@ class BigInt {
     static fun getMaxDigits() {
         return getBigIntMaxDigits();
     }
+}
+
 }

@@ -25,6 +25,7 @@ namespace std
 #endif
 
 #include "../Res/TzdStrings.h"
+#include "../src/TzdProgressBar.h"
 
 #include "fintamath/expressions/Expression.hpp"
 #include "fintamath/expressions/ExpressionFunctions.hpp"
@@ -39,6 +40,7 @@ namespace std
 #include "TzdCryptoModule.h"
 #include "TzdSysModule.h"
 #include "../src/TzdGpuJit.h"
+#include "../src/TzdPolicy.h"
 
 #include <iostream>
 #include <fstream>
@@ -348,6 +350,7 @@ void TzdNativeModule::init(TzdInterpreter *interp)
     regEncoding(interp);
     regByteBuffer(interp);
     regGpu(interp);
+    regProgress(interp);
     TzdNetModule::init(interp);
     TzdGlModule::init(interp);
     TzdUiModule::init(interp);
@@ -4870,6 +4873,7 @@ void TzdNativeModule::regGpu(TzdInterpreter* interp) {
     };
 
     addStatic("inject", [](const std::vector<TzdValue>& args) -> TzdValue {
+        tzd_policy::enforceFeature(tzd_policy::POLICY_GPU_INJECT, "gpu.inject 上下文注入");
         if (args.size() < 2) {
             throw std::runtime_error("gpu.inject(name, value) 需要 2 个参数");
         }
@@ -4880,4 +4884,71 @@ void TzdNativeModule::regGpu(TzdInterpreter* interp) {
 
     TzdOopManager::registerClass(gpuCls);
     interp->setGlobalVariable("gpu", TzdValue(gpuCls));
+}
+
+// =========================================================================
+// 20. CLI Progress Bar Standard Functions
+// =========================================================================
+void TzdNativeModule::regProgress(TzdInterpreter* interp) {
+    interp->registerNativeFunction("progress_create", [](const std::vector<TzdValue>& args) -> TzdValue {
+        size_t total = 100;
+        if (!args.empty()) {
+            long long t = TzdInterpreter::getAsInt64Internal(args[0]);
+            total = (t > 0) ? static_cast<size_t>(t) : 0;
+        }
+        std::string title = (args.size() >= 2) ? TzdInterpreter::getAsString(std::any(args[1])) : "";
+        size_t width = 32;
+        if (args.size() >= 3) {
+            long long w = TzdInterpreter::getAsInt64Internal(args[2]);
+            if (w >= 8) width = static_cast<size_t>(w);
+        }
+        std::string theme = (args.size() >= 4) ? TzdInterpreter::getAsString(std::any(args[3])) : "cyan";
+        return TzdValue(static_cast<long long>(tzd_progress::create(total, title, width, theme)));
+    });
+
+    interp->registerNativeFunction("progress_update", [](const std::vector<TzdValue>& args) -> TzdValue {
+        if (args.size() < 2) throw std::runtime_error("progress_update(id, current, label?) 需要至少 2 个参数");
+        int64_t id = TzdInterpreter::getAsInt64Internal(args[0]);
+        long long cur = TzdInterpreter::getAsInt64Internal(args[1]);
+        std::string label = (args.size() >= 3) ? TzdInterpreter::getAsString(std::any(args[2])) : "";
+        tzd_progress::update(id, cur > 0 ? static_cast<size_t>(cur) : 0, label);
+        return TzdValue();
+    });
+
+    interp->registerNativeFunction("progress_tick", [](const std::vector<TzdValue>& args) -> TzdValue {
+        if (args.empty()) throw std::runtime_error("progress_tick(id, step?, label?) 需要至少 1 个参数");
+        int64_t id = TzdInterpreter::getAsInt64Internal(args[0]);
+        size_t step = 1;
+        if (args.size() >= 2) {
+            long long s = TzdInterpreter::getAsInt64Internal(args[1]);
+            if (s > 0) step = static_cast<size_t>(s);
+        }
+        std::string label = (args.size() >= 3) ? TzdInterpreter::getAsString(std::any(args[2])) : "";
+        tzd_progress::tick(id, step, label);
+        return TzdValue();
+    });
+
+    interp->registerNativeFunction("progress_set_theme", [](const std::vector<TzdValue>& args) -> TzdValue {
+        if (args.size() < 2) throw std::runtime_error("progress_set_theme(id, theme) 需要 2 个参数");
+        int64_t id = TzdInterpreter::getAsInt64Internal(args[0]);
+        std::string theme = TzdInterpreter::getAsString(std::any(args[1]));
+        tzd_progress::setTheme(id, theme);
+        return TzdValue();
+    });
+
+    interp->registerNativeFunction("progress_finish", [](const std::vector<TzdValue>& args) -> TzdValue {
+        if (args.empty()) throw std::runtime_error("progress_finish(id, message?) 需要至少 1 个参数");
+        int64_t id = TzdInterpreter::getAsInt64Internal(args[0]);
+        std::string msg = (args.size() >= 2) ? TzdInterpreter::getAsString(std::any(args[1])) : "";
+        tzd_progress::finish(id, msg);
+        return TzdValue();
+    });
+
+    interp->registerNativeFunction("progress_fail", [](const std::vector<TzdValue>& args) -> TzdValue {
+        if (args.empty()) throw std::runtime_error("progress_fail(id, message?) 需要至少 1 个参数");
+        int64_t id = TzdInterpreter::getAsInt64Internal(args[0]);
+        std::string msg = (args.size() >= 2) ? TzdInterpreter::getAsString(std::any(args[1])) : "";
+        tzd_progress::fail(id, msg);
+        return TzdValue();
+    });
 }
